@@ -1,0 +1,671 @@
+# -*- coding: utf-8 -*-
+"""Плагін Rozpack. Sunsoft: LZ із читанням потоку від кінця (The Pirates of Dark Water, Mega Drive);
+RLE з байтом прапорців (Batman, Trip World, Game Boy); RLE з прапорцями серій (Blaster Master: Enemy Below, GBC).
+
+Інтерфейс плагінів описано в README.txt у цій теці."""
+from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
+
+API = 1
+NAME = 'Sunsoft (The Pirates of Dark Water, Batman GB, Trip World, Blaster Master: Enemy Below)'
+PLATFORMS = ('md', 'gb')
+ORDER = 80
+FORMATS = {'snlz': 'Sunsoft LZ (від кінця)', 'snfr': 'Sunsoft RLE прапорців (GB)',
+           'snrl': 'Sunsoft RLE серій (Blaster Master: Enemy Below)'}
+
+
+# =====================================================================
+#  Блок: [довжина решти (слово LE)] + потік, який розпаковувач читає від кінця: останні 4 байти —
+#  [байт бітів][к-сть ще не прочитаних бітів у ньому][розмір розпакованого (слово LE)]. Біти — старшим
+#  уперед, нові байти бітів і байти літер беруться послідовно назад; вивід теж заповнюється від кінця.
+#  Цикл: біт 1 — літери (2 біти: 0–2 → 1–3 байти; 3 → ще 1–2 біти вибирають поле 4/8/16 бітів, +4),
+#  байти літер лежать у прямому порядку; після літер — завжди повтор. Біт 0 — одразу повтор.
+#  Повтор: 1 → довжина 2, відстань 8 бітів; 0 → [0 — довжина 3 | 1 + біт + 4/8 бітів (+4)], далі біт
+#  вибирає 8/16 бітів відстані. Джерело — уже розпаковане: вивід + відстань − 1.
+#  Більшість блоків має 32-бітні адреси (LEA, таблиці); решту можна замінювати лише на місці.
+# =====================================================================
+_SN_SIG = bytes.fromhex('7e001e20e14f1e20d3c778007a0018201a205388')
+
+
+def _sn_tab(r):
+    i = r.find(_SN_SIG)
+    if i < 0:
+        return None
+    for k in range(i + len(_SN_SIG), i + len(_SN_SIG) + 16, 2):
+        if r[k:k + 2] == b'\x4b\xf9':
+            a = int.from_bytes(r[k + 2:k + 6], 'big')
+            if a + 3 <= len(r):
+                return tuple(r[a:a + 3])
+    return (3, 7, 15)
+
+
+def sn_decode(r,o,TAB=(3,7,15),maxo=0x10000):
+    try:
+        cl=r[o]|r[o+1]<<8
+        if cl<5: return None
+        end=o+2+cl
+        if end>len(r): return None
+        n=r[end-1]<<8|r[end-2]
+        if not 0<n<=maxo: return None
+        st={'k':r[end-3],'b':r[end-4],'a':end-5}
+        if st['k']>8: return None
+        out=bytearray(n); w=n; done=0
+        def bit2():
+            if st['k']==0:
+                if st['a']<o+2: raise IndexError
+                st['b']=r[st['a']]; st['a']-=1; st['k']=8
+            c=(st['b']>>7)&1; st['b']=(st['b']<<1)&0xFF; st['k']-=1
+            return c
+        def bits(m):
+            v=0
+            for _ in range(m): v=v<<1|bit2()
+            return v
+        while True:
+            if bit2():
+                v=bits(2)
+                if v<3: cnt=v+1
+                else:
+                    i=(1+bit2()) if bit2() else 0
+                    cnt=bits(TAB[i]+1)+4
+                a=st['a']-cnt
+                if a+1<o+2 or cnt>w: return None
+                w-=cnt; out[w:w+cnt]=r[a+1:a+1+cnt]; st['a']=a
+                done+=cnt
+                if done==n: break
+            # match
+            if bit2():
+                L=2; off=bits(TAB[1]+1)
+            else:
+                if bit2():
+                    i=bit2(); L=bits(TAB[i]+1)+4
+                else: L=3
+                i=bit2()+1; off=bits(TAB[i]+1)
+            s=w+off-1
+            if L>w or off<1 or s+L>n: return None
+            w-=L
+            for k in range(L): out[w+k]=out[s+k]
+            done+=L
+            if done==n: break
+        if w!=0: return None
+        return bytes(out), cl+2, st['a']-(o+1)
+    except IndexError:
+        return None
+
+
+def sn_encode(data, TAB=(3,7,15), maxc=384):
+    D=bytes(data); n=len(D)
+    if not 0<n<=0xFFFF:
+        raise ValueError('Розмір даних — від 1 до 65 535 байт.')
+    if tuple(TAB)!=(3,7,15):
+        raise ValueError('Невідома таблиця довжин полів — пакування не підтримується.')
+    RV=D[::-1]
+    INF=1<<40
+    heads={}
+    mi=[None]*n
+    for j in range(n):
+        if j+2<=n:
+            lst=heads.get(RV[j:j+2],())
+            k=bisect.bisect_right(lst,j-2)
+            qs=lst[max(0,k-maxc):k]
+            q16=None;M16=1;iv=[]
+            for q in reversed(qs):
+                if j-q>65535: break
+                lim=min(259,n-j,j-q)
+                L=0
+                while L<lim and RV[q+L]==RV[j+L]: L+=1
+                if L<2: continue
+                if L>M16: M16,q16=L,q
+                lo=max(2,j-q-254)
+                if lo<=L: iv.append((lo,L,q))
+            mi[j]=(M16,q16,iv)
+        k2=RV[j:j+2]
+        if len(k2)==2: heads.setdefault(k2,[]).append(j)
+    def lcost(c):
+        if c<=3: return 2
+        if c<=19: return 7
+        if c<=259: return 12
+        return 20
+    hA=[INF]*(n+1); hB=[INF]*(n+1); hA[n]=hB[n]=0
+    cA=[None]*(n+1); cB=[None]*(n+1)
+    nextm=[n]*(n+2)
+    for j in range(n-1,-1,-1):
+        bm=INF;bmo=None
+        if mi[j] and mi[j][1] is not None:
+            M16,q16,iv=mi[j]
+            ok8=bytearray(M16+1);q8=[None]*(M16+1)
+            for lo,hi,q in iv:
+                for L in range(lo,hi+1):
+                    if not ok8[L]: ok8[L]=1;q8[L]=q
+            for L in range(2,M16+1):
+                if ok8[L]:
+                    mc=9 if L==2 else (11 if L==3 else (16 if L<=19 else 20)); q=q8[L]
+                else:
+                    if L==2: continue
+                    mc=19 if L==3 else (24 if L<=19 else 28); q=q16
+                v=mc+hA[j+L]
+                if v<bm: bm,bmo=v,('m',L,j-q-L+1)
+        hB[j]=bm;cB[j]=bmo
+        nextm[j]=j if bm<INF else nextm[j+1]
+        best=INF if bm>=INF else 1+bm; bo=('x',) if bm>=INF else bmo
+        for c in range(1,min(259,n-j)+1):
+            t=j+c
+            v=1+lcost(c)+8*c+(hB[t] if t<n else 0)
+            if v<best: best,bo=v,('l',c)
+        if n-j>259:
+            for t in ((nextm[j+260] if j+260<=n else n), n):
+                c=t-j
+                if 259<c<=65539:
+                    v=1+lcost(c)+8*c+(hB[t] if t<n else 0)
+                    if v<best: best,bo=v,('l',c)
+        hA[j]=best;cA[j]=bo
+    C=bytearray(); st={'slot':-1,'k':8}; hdr=[0]
+    def pb(b):
+        if st['k']==0:
+            C.append(0); st['slot']=len(C)-1; st['k']=8
+        st['k']-=1
+        if b:
+            if st['slot']<0: hdr[0]|=1<<st['k']
+            else: C[st['slot']]|=1<<st['k']
+    def pbits(v,m):
+        for i in range(m-1,-1,-1): pb(v>>i&1)
+    j=0; state='A'
+    while j<n:
+        op=cA[j] if state=='A' else cB[j]
+        if op[0]=='l':
+            c=op[1]; pb(1)
+            if c<=3: pbits(c-1,2)
+            else:
+                pbits(3,2)
+                if c<=19: pb(0); pbits(c-4,4)
+                elif c<=259: pb(1); pb(0); pbits(c-4,8)
+                else: pb(1); pb(1); pbits(c-4,16)
+            C.extend(RV[j:j+c]); j+=c; state='B'
+        else:
+            _,L,off=op
+            if state=='A': pb(0)
+            if L==2 and off<=255: pb(1); pbits(off,8)
+            else:
+                pb(0)
+                if L==3: pb(0)
+                else:
+                    pb(1)
+                    if L<=19: pb(0); pbits(L-4,4)
+                    else: pb(1); pbits(L-4,8)
+                if off<=255: pb(0); pbits(off,8)
+                else: pb(1); pbits(off,16)
+            j+=L; state='A'
+    body=bytes(C[::-1])+bytes((hdr[0],8,n&0xFF,n>>8))
+    cl=len(body)
+    return bytes((cl&0xFF,cl>>8))+body
+
+
+def sn_scan(rom):
+    r = bytes(rom)
+    tab = _sn_tab(r)
+    if tab is None:
+        return []
+    n = len(r)
+    refs = {}
+    for st in (0, 2):
+        a = array('I')
+        a.frombytes(r[st:st + ((n - st) & ~3)])
+        if sys.byteorder == 'little':
+            a.byteswap()
+        for k, v in enumerate(a):
+            if 0x200 <= v < n - 8 and not v & 1:
+                refs.setdefault(v, []).append(st + 4 * k)
+    res = []
+    end = 0
+    for o in range(0x200, n - 8, 2):
+        cl = r[o] | r[o + 1] << 8
+        if cl < 5 or o + 2 + cl > n or r[o + 1 + cl - 2] > 8:
+            continue
+        if o < end:
+            continue
+        x = sn_decode(r, o, tab)
+        if x and x[2] == 0:
+            res.append([o, len(x[0]), x[1], 'snlz', {'refs': tuple(sorted(refs.get(o, ()))), 'tab': tab}])
+            end = o + x[1]
+    return res
+
+
+def sn_unpack(rom, e):
+    tab = e[4].get('tab', (3, 7, 15)) if len(e) > 4 and isinstance(e[4], dict) else (3, 7, 15)
+    x = sn_decode(rom, e[0], tab)
+    return (x[0], x[1]) if x and x[2] == 0 else None
+
+
+class SNFmt(Fmt):
+    """Блоки з 32-бітними адресами можна переносити, решту — лише на місці."""
+    WARN_BIGGER = True
+
+    def pointers(self, app, e):
+        return list(e[4]['refs'])
+
+    def go_check(self, dlg, tgt, blob):
+        e = dlg.entry
+        if e[4]['refs']:
+            return None
+        if tgt != e[0]:
+            return ('Не можна перенести', 'Вказівника на цей блок не знайдено: гра не знатиме нової адреси. '
+                    'Блок можна замінити лише на тому ж місці.')
+        if len(blob) > e[2]:
+            return ('Не поміщається', 'Стиснені дані на %d байт довші за оригінальний блок, а перенести його не можна '
+                    '(вказівника не знайдено). Спростіть графіку.' % (len(blob) - e[2]))
+        return None
+
+    def target_problem(self, dlg, tgt):
+        if tgt & 1:
+            return ('Блок має починатися з парної адреси.', True)
+        if tgt != dlg.entry[0] and not dlg.entry[4]['refs']:
+            return ('Вказівника на блок не знайдено: замінити можна лише на тому ж місці.', True)
+        return None
+
+    def repoint(self, app, entry, target, ptrs):
+        k = 0
+        for p in entry[4]['refs']:
+            if p in ptrs:
+                struct.pack_into('>I', app.rom, p, target)
+                k += 1
+        return k
+
+    def reprobe(self, app, e):
+        x = sn_unpack(app.rom, e)
+        return [e[0], len(x[0]), x[1], 'snlz', e[4]] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        x = sn_unpack(app.rom, [target] + list(entry[1:]))
+        return [[target, len(x[0]), x[1], 'snlz', entry[4]]] if x else []
+
+
+# =====================================================================
+#  Game Boy (Batman, 1990): групи по 8 байтів — [прапорці, старший біт першим] + нові байти.
+#  Біт 1 — береться наступний байт, 0 — повторюється попередній. Прапорці 0 — кінець.
+#  (На початку групи «попередній» — сам байт прапорців, тож перший біт пакувальник завжди ставить.)
+#  Адреси: таблиці на початку банків 3–5 — записи [куди (слово)][звідки (слово)]; блоки — лише на місці.
+#  Trip World: таблиця груп [банк][перший номер][адреса BE], у кожній групі — такі самі записи [куди][звідки].
+# =====================================================================
+_SNGB_SIG = bytes.fromhex('1aa728104f0608cb213001131a2205')
+_SNGB_GRP = _re.compile(rb'\x21(..)\x19\x2a\x47\x2a\x5f\x2a\x6e\x67', _re.S)
+
+
+def snfr_decode(r, o, maxo=0x8000):
+    out = bytearray()
+    q = o
+    try:
+        while True:
+            f = r[q]
+            if not f:
+                return bytes(out), q + 1 - o
+            for b in range(8):
+                if f & (0x80 >> b):
+                    q += 1
+                out.append(r[q])
+            q += 1
+            if len(out) > maxo:
+                return None
+    except IndexError:
+        return None
+
+
+def snfr_encode(data):
+    d = bytes(data)
+    if not d or len(d) % 8:
+        raise ValueError('Розмір даних має бути кратним 8 байтам.')
+    out = bytearray()
+    for g in range(0, len(d), 8):
+        f = 0x80
+        body = bytearray((d[g],))
+        for b in range(1, 8):
+            if d[g + b] != d[g + b - 1]:
+                f |= 0x80 >> b
+                body.append(d[g + b])
+        out.append(f)
+        out += body
+    out.append(0)
+    return bytes(out)
+
+
+def snfr_scan(rom):
+    r = bytes(rom)
+    if r.find(_SNGB_SIG, 0, 0x4000) < 0:
+        return []
+    nb = len(r) // 0x4000
+    found = {}
+    for bk in range(1, nb):
+        base = bk * 0x4000
+        k = 0
+        while base + 4 * k + 4 <= len(r):
+            p = base + 4 * k
+            dst = r[p] | r[p + 1] << 8
+            src = r[p + 2] | r[p + 3] << 8
+            if not (0x4000 <= src < 0x8000 and (0x8000 <= dst < 0xA000 or 0xC000 <= dst < 0xE000)):
+                break
+            o = base + src - 0x4000
+            x = snfr_decode(r, o)
+            if not x or (o & 0x3FFF) + x[1] > 0x4000:
+                break
+            found.setdefault(o, (x, []))[1].append(p + 2)
+            k += 1
+    # Trip World: таблиця груп [банк][перший номер][адреса BE] → записи [куди][звідки] у банку групи
+    for m in _SNGB_GRP.finditer(r, 0, 0x4000):
+        t = m.group(1)[0] | m.group(1)[1] << 8
+        b = _re.search(rb'\x3e(.)(?:\xe0.)?\xea\x00[\x20-\x3f]', r[max(0, m.start() - 0x18):m.start()], _re.S)
+        if not b or not 0x4000 <= t < 0x8000:
+            continue
+        tb = b.group(1)[0]
+        if not 0 < tb < nb:
+            continue
+        T = tb * 0x4000 + t - 0x4000
+        grp = []
+        for i in range(256):
+            q = T + 4 * i
+            if q + 4 > len(r) or q >= (tb + 1) * 0x4000:
+                break
+            bk, first, ah, al = r[q:q + 4]
+            a = ah << 8 | al
+            if not (0 < bk < nb and 0x4000 <= a < 0x8000) or first > i or (grp and first < grp[-1][1]):
+                break
+            if not grp or grp[-1][:3] != (bk, first, a):
+                grp.append([bk, first, a, i])
+            else:
+                grp[-1][3] = i
+        for bk, first, a, last in grp:
+            cnt = last + 1 - first
+            for k in range(cnt):
+                p = bk * 0x4000 + a - 0x4000 + 4 * k
+                if p + 4 > (bk + 1) * 0x4000:
+                    break
+                dst = r[p] | r[p + 1] << 8
+                src = r[p + 2] | r[p + 3] << 8
+                if not (0x4000 <= src < 0x8000 and (0x8000 <= dst < 0xA000 or 0xC000 <= dst < 0xE000)):
+                    continue
+                o = bk * 0x4000 + src - 0x4000
+                x = snfr_decode(r, o)
+                if not x or (o & 0x3FFF) + x[1] > 0x4000:
+                    continue
+                refs = found.setdefault(o, (x, []))[1]
+                if p + 2 not in refs:
+                    refs.append(p + 2)
+    res = []
+    end = 0
+    for o in sorted(found):
+        if o < end:
+            continue
+        x, refs = found[o]
+        res.append([o, len(x[0]), x[1], 'snfr', {'n': len(x[0]), 'refs': tuple(refs)}])
+        end = o + x[1]
+    return res
+
+
+class SNFRFmt(Fmt):
+    """Адреси — у таблицях банків: лише заміна на місці, розмір даних незмінний."""
+    WARN_BIGGER = True
+
+    def go_check(self, dlg, tgt, blob):
+        e = dlg.entry
+        if tgt != e[0]:
+            return ('Не можна перенести', 'Блок можна замінити лише на тому ж місці.')
+        if len(blob) > e[2]:
+            return ('Не поміщається', 'Стиснені дані на %d байт довші за оригінальний блок, а перенести його не можна.'
+                    % (len(blob) - e[2]))
+        return None
+
+    def reprobe(self, app, e):
+        x = snfr_decode(app.rom, e[0])
+        return [e[0], len(x[0]), x[1], e[3], e[4]] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        return []
+
+
+# =====================================================================
+#  Blaster Master: Enemy Below (GBC): [розмір (слово LE)] + групи [прапорці, молодший біт першим]:
+#  1 — серія [байт][кількість, 0 = 256], 0 — байт як є. Розпаковка зупиняється рівно на розмірі.
+#  Адреси: LD HL,адреса / таблиці (зокрема дворівневі) перед CALL розпаковувача; банк — LD A,n
+#  або обчислений із номера рівня (ADD A,n). Блоки замінюються лише на місці.
+# =====================================================================
+_SNRL_SIG = _re.compile(rb'\x2a\xd6\x01\xe0(.)\x2a\xde\x00\xe0(.)\x2a\xe0(.)\x06\x08\xf0\3\xcb\x3f\xe0\3\x30', _re.S)
+_SNRL_BS = _re.compile(rb'(?:\xfa..((?:\xcb\x3f)*)(?:\xc6(.)|(\x3c))?|\x3e(.))\xe0.', _re.S)
+
+
+def snrl_decode(r, o, maxd=0x10000):
+    lim = min(len(r), (o // 0x4000 + 1) * 0x4000)
+    if o + 4 > lim:
+        return None
+    size = r[o] | r[o + 1] << 8
+    if not 1 <= size <= maxd:
+        return None
+    p = o + 2
+    out = bytearray()
+    while True:
+        if p >= lim:
+            return None
+        f = r[p]
+        p += 1
+        for k in range(8):
+            if f >> k & 1:
+                if p + 2 > lim:
+                    return None
+                v, c = r[p], r[p + 1] or 256
+                p += 2
+                if len(out) + c >= size:
+                    out += bytes((v,)) * (size - len(out))
+                    return bytes(out), p - o
+                out += bytes((v,)) * c
+            else:
+                if p >= lim:
+                    return None
+                out.append(r[p])
+                p += 1
+                if len(out) == size:
+                    return bytes(out), p - o
+
+
+def snrl_encode(data):
+    d = bytes(data)
+    n = len(d)
+    if not 1 <= n <= 0xFFFF:
+        raise ValueError('Розмір даних має бути від 1 до 65 535 байтів.')
+    run = [1] * (n + 1)
+    for i in range(n - 2, -1, -1):
+        if d[i] == d[i + 1]:
+            run[i] = min(run[i + 1] + 1, 256)
+    cost = [0] * (n + 1)
+    how = [1] * (n + 1)
+    for i in range(n - 1, -1, -1):
+        c, h = 9 + cost[i + 1], 0
+        for L in range(2, run[i] + 1):
+            v = 17 + cost[i + L]
+            if v < c:
+                c, h = v, L
+        cost[i], how[i] = c, h
+    out = bytearray(struct.pack('<H', n))
+    i = 0
+    while i < n:
+        fp = len(out)
+        out.append(0)
+        for k in range(8):
+            if i >= n:
+                break
+            L = how[i]
+            if L:
+                out[fp] |= 1 << k
+                out += bytes((d[i], L & 0xFF))
+                i += L
+            else:
+                out.append(d[i])
+                i += 1
+    return bytes(out)
+
+
+def snrl_scan(rom):
+    r = bytes(rom)
+    m = _SNRL_SIG.search(r, 0, min(len(r), 0x4000))
+    if not m:
+        return []
+    ent = m.start()
+    n = len(r)
+    nb = n // 0x4000
+    cache = {}
+
+    def dec(bk, a):
+        if not (0x4000 <= a < 0x8000 and 0 < bk < nb):
+            return None
+        o = bk * 0x4000 + a - 0x4000
+        if o not in cache:
+            x = snrl_decode(r, o)
+            cache[o] = x if (x and not len(x[0]) % 256 and len(x[0]) <= 0x2000
+                             and x[1] <= len(x[0]) + len(x[0]) // 8 + 4) else None
+        return o if cache[o] else None
+
+    def addr(bk, a):
+        if a < 0x4000:
+            return a
+        return bk * 0x4000 + a - 0x4000 if 0 < bk < nb else None
+    res = set()
+    for mm in _re.finditer(rb'[\xcd\xc3]' + bytes((ent & 0xFF, ent >> 8)), r):
+        s = mm.start()
+        cb = s // 0x4000
+        lo = max(cb * 0x4000, s - 96)
+        W = r[lo:s]
+        sets = []
+        for k in _SNRL_BS.finditer(W):
+            if r[lo + k.end():lo + k.end() + 3] != b'\xea\x00\x20':
+                continue
+            if k.group(4) is not None:
+                sets.append((lo + k.start(), [k.group(4)[0]]))
+            else:
+                base = k.group(2)[0] if k.group(2) else (1 if k.group(3) else 0)
+                sets.append((lo + k.start(), ('c', base, k.group(1).count(b'\xcb\x3f'))))
+        st = [x for x in sets if x[0] < s]
+        dbk = st[-1][1] if st else ([cb] if cb else None)
+        if not dbk:
+            continue
+        comp = isinstance(dbk, tuple)
+
+        def entries(T, tbks, depth, oi=None):
+            got = set()
+            for tb in tbks:
+                base = addr(tb, T)
+                if base is None:
+                    continue
+                cur = dbk[1] if comp else None
+                for i in range(64):
+                    p = base + 2 * i
+                    if p + 2 > n:
+                        break
+                    w = r[p] | r[p + 1] << 8
+                    if not 0x4000 <= w < 0x8000:
+                        break
+                    if depth:
+                        sub = entries(w, [tb], 0, i)
+                        if not sub:
+                            break
+                        got |= sub
+                        continue
+                    hit = []
+                    if comp:
+                        bs = [dbk[1] + (oi >> dbk[2])] if oi is not None else range(cur, min(nb, dbk[1] + 16))
+                        for bb in bs:
+                            h = dec(bb, w)
+                            if h is not None:
+                                hit = [h]
+                                cur = bb
+                                break
+                    else:
+                        hit = [h for h in (dec(b, w) for b in dbk) if h is not None]
+                    if not hit:
+                        break
+                    got.update(hit)
+            return got
+        for k in _re.finditer(rb'\x21(.)([\x00-\x7f])', W, _re.S):
+            a = k.group(1)[0] | k.group(2)[0] << 8
+            q = lo + k.start()
+            j = r.find(b'\x09\x2a\x66\x6f', q + 3, min(s, q + 26))
+            if j >= 0:
+                two = r.find(b'\x09\x09\x2a\x66\x6f', j + 4, min(s, j + 16)) >= 0
+                tb = [x for x in sets if x[0] < q]
+                tb = tb[-1][1] if tb else None
+                if isinstance(tb, tuple):
+                    tb = None
+                if tb is None:
+                    q0 = max(cb * 0x4000, q - 0x200)
+                    ex = [x for x in _SNRL_BS.finditer(r[q0:q]) if x.group(4) is not None
+                          and r[q0 + x.end():q0 + x.end() + 3] == b'\xea\x00\x20']
+                    tb = [ex[-1].group(4)[0]] if ex else ([cb] if cb else [])
+                if a < 0x4000:
+                    tb = [0]
+                res |= entries(a, tb, 1 if two else 0)
+            elif a >= 0x4000:
+                if comp:
+                    for b in range(dbk[1], min(nb, dbk[1] + 16)):
+                        h = dec(b, a)
+                        if h is None:
+                            break
+                        res.add(h)
+                else:
+                    for b in dbk:
+                        h = dec(b, a)
+                        if h is not None:
+                            res.add(h)
+    out = []
+    end = 0
+    for o in sorted(res):
+        if o >= end:
+            x = cache[o]
+            out.append([o, len(x[0]), x[1], 'snrl', None])
+            end = o + x[1]
+    return out
+
+
+class SNRLFmt(SNFRFmt):
+    """Адреси — у коді й таблицях разом з окремо заданим банком: лише заміна на місці."""
+
+    def reprobe(self, app, e):
+        x = snrl_decode(app.rom, e[0])
+        return [e[0], len(x[0]), x[1], 'snrl', None] if x else None
+
+
+def detect(rom, platform):
+    if platform == 'gb':
+        r = bytes(rom)
+        return r.find(_SNGB_SIG, 0, 0x4000) >= 0 or _SNRL_SIG.search(r, 0, min(len(r), 0x4000)) is not None
+    return platform == 'md' and bytes(rom).find(_SN_SIG) >= 0
+
+
+def scan_tables(rom, platform):
+    if platform == 'gb':
+        return snfr_scan(rom) + snrl_scan(rom)
+    return sn_scan(rom) if platform == 'md' else []
+
+
+def scan_full(rom, platform, opt):
+    return []
+
+
+def unpack(rom, e):
+    if e[3] == 'snfr':
+        return snfr_decode(rom, e[0])
+    if e[3] == 'snrl':
+        return snrl_decode(rom, e[0])
+    return sn_unpack(rom, e)
+
+
+def pack(data, kind, meta):
+    if kind == 'snrl':
+        return snrl_encode(data)
+    if kind == 'snfr':
+        n = (meta or {}).get('n')
+        if n is not None and len(data) != n:
+            raise ValueError('Розмір даних має лишитися %d байтів.' % n)
+        return snfr_encode(data)
+    return sn_encode(data, (meta or {}).get('tab', (3, 7, 15)))
+
+
+def probe_block(rom, off, kind, max_size, strict):
+    return None
+
+
+BEHAVIORS = {'snlz': SNFmt, 'snfr': SNFRFmt, 'snrl': SNRLFmt}

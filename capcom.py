@@ -1,0 +1,3241 @@
+# -*- coding: utf-8 -*-
+"""Плагін Rozpack. Capcom: Capcom LZ (Mega Man & Bass, Rockman & Forte), Capcom MMX (Mega Man X), Breath of Fire I/II,
+Capcom 8 (Aladdin SNES), Capcom FF3 (Final Fight 3), Final Fight 2, Demon's Crest і Super Street Fighter II (SNES), Capcom GB (Mega Man Xtreme), Zelda: Oracle of Seasons/Ages, Darkwing Duck (GB).
+
+Інтерфейс плагінів описано в README.txt у цій теці."""
+from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
+
+API = 1
+NAME = 'Capcom'
+PLATFORMS = ('gba', 'nds', 'snes', 'gb')
+ORDER = 10
+FORMATS = {'capcom': 'Capcom LZ', 'mmx': 'Capcom MMX', 'bofm': 'Capcom BoF', 'bof2': 'Capcom BoF2', 'cap8': 'Capcom 8', 'gbcap': 'Capcom GB', 'oosz': 'Capcom GBC', 'dwrl': 'Capcom RLE з маркером', 'cff3': 'Capcom LZ (Final Fight 3)', 'dcbg': "Capcom, тайли фонів (Demon's Crest)", 'dcsp': "Capcom, спрайти (Demon's Crest)", 'cff2': 'Capcom LZ (Final Fight 2)', 'wglz': 'Capcom LZ (War of the Gems)', 'wgtl': 'Capcom, тайли з масками (War of the Gems)', 'wgsz': 'Capcom LZSS 2 КБ (War of the Gems)', 'sf2m': 'Capcom, групи з масками (Super Street Fighter II)'}
+
+
+_CAPCOM_SIG = _re.compile(
+    rb'\x04\x78\xe4\x00.\x48\x24\x18(?:.\x48\x05\x60){3}\x22\x68.\x48\x12\x18', _re.S)
+
+def _thumb_ldr_literal(rom, addr):
+    h = rom[addr] | (rom[addr + 1] << 8)
+    lit = ((addr + 4) & ~3) + (h & 255) * 4
+    return struct.unpack_from('<I', rom, lit)[0] if lit + 4 <= len(rom) else None
+
+def capcom_decompress(rom, src, size):
+    """Повертає (дані, стиснений_розмір) або None, якщо потік некоректний."""
+    out = bytearray()
+    p = src
+    n = len(rom)
+    try:
+        while len(out) < size:
+            flags = rom[p]
+            p += 1
+            mask = 0x80
+            while mask and len(out) < size:
+                if flags & mask:
+                    b0 = rom[p]
+                    d = ((b0 & 3) << 8) | rom[p + 1]
+                    p += 2
+                    ln = b0 >> 2
+                    if d == 0 or d > len(out):
+                        return None
+                    st = len(out) - d
+                    if d >= ln:
+                        out += out[st:st + ln]
+                    else:
+                        for k in range(ln):
+                            out.append(out[st + k])
+                else:
+                    out.append(rom[p])
+                    p += 1
+                mask >>= 1
+    except IndexError:
+        return None
+    if p > n:
+        return None
+    return bytes(out[:size]), p - src
+
+def capcom_compress(src):
+    """Стиснення Capcom LZ з оптимальним розбиттям (найменший результат, сумісний з грою)."""
+    src = bytes(src)
+    n = len(src)
+    rfind = src.rfind
+    # найдовший збіг (довжина, зсув) для кожної позиції
+    mlen = [0] * n
+    mdist = [0] * n
+    for i in range(1, n - 1):
+        lo = max(0, i - 1023)
+        ln = 2
+        maxlen = min(63, n - i)
+        best_j = -1
+        while ln <= maxlen:
+            j = rfind(src[i:i + ln], lo, i - 1 + ln)
+            if j < 0:
+                break
+            best_j = j
+            ln += 1
+        if best_j >= 0:
+            mlen[i] = ln - 1
+            mdist[i] = i - best_j
+    # динамічне програмування з кінця: літерал = 9 біт, збіг = 17 біт
+    cost = [0] * (n + 1)
+    step = [1] * (n + 1)
+    for i in range(n - 1, -1, -1):
+        c = cost[i + 1] + 9
+        st = 1
+        L = mlen[i]
+        for ln in range(2, L + 1):
+            v = cost[i + ln] + 17
+            if v < c:
+                c, st = v, ln
+        cost[i] = c
+        step[i] = st
+    out = bytearray()
+    i = 0
+    while i < n:
+        fpos = len(out)
+        out.append(0)
+        flags = 0
+        for b in range(8):
+            if i >= n:
+                break
+            st = step[i]
+            if st >= 2:
+                flags |= 0x80 >> b
+                d = mdist[i]
+                out.append((st << 2) | (d >> 8))
+                out.append(d & 255)
+                i += st
+            else:
+                out.append(src[i])
+                i += 1
+        out[fpos] = flags
+    return bytes(out)
+
+def capcom_find_tables(rom):
+    """Шукає розпаковувач Capcom у коді й повертає [(база, адреса_таблиці)]."""
+    res = []
+    for m in _CAPCOM_SIG.finditer(rom, 0, min(len(rom), 0x400000)):
+        if m.start() & 1:
+            continue
+        tab = _thumb_ldr_literal(rom, m.start() + 4)
+        base = _thumb_ldr_literal(rom, m.start() + 22)
+        if tab is None or base is None:
+            continue
+        tab -= 0x08000000
+        base -= 0x08000000
+        if 0 <= tab < len(rom) and 0 <= base < len(rom) and (base, tab) not in res:
+            res.append((base, tab))
+    return res
+
+def capcom_scan(rom, progress=None):
+    """Повертає записи [off, size, clen, 'capcom', (таблиця, індекс, база)]."""
+    found = capcom_find_tables(rom)
+    tabs = sorted(t for _b, t in found)
+    res = []
+    seen = set()
+    for base, tab in found:
+        limit = min([t for t in tabs if t > tab] + [len(rom)])
+        i = 0
+        while tab + i * 8 + 8 <= limit and i < 4096:
+            off, size, x = struct.unpack_from('<IHH', rom, tab + i * 8)
+            src = base + off
+            if size == 0 or src >= len(rom):
+                break
+            r = capcom_decompress(rom, src, size)
+            if r is None:
+                break
+            if src not in seen:
+                seen.add(src)
+                res.append([src, size, r[1], 'capcom', (tab, i, base)])
+            i += 1
+    res.sort(key=lambda e: e[0])
+    return res
+
+# =====================================================================
+#  Capcom MMX (Mega Man X, SNES): групи по 8 байт — [прапорці][заповнювач]
+#  + байти для біт 1 (старший біт першим). Розмір і адреса — у таблиці гри
+#  (записи по 5 байт: u16 розмір, u24 адреса LoROM).
+# =====================================================================
+_MMX_SIG = _re.compile(rb'\xb9(..)\x69\x07\x00\x4a\x4a\x4a\x85.\x64.\xe2\x20\xb9..\x85.\xbe..\x9b\xa6.\xb7.\x85\x00\xc8', _re.S)
+
+def mmx_decompress(rom, off, size):
+    out = bytearray()
+    p = off
+    try:
+        for _g in range((size + 7) >> 3):
+            flags = rom[p]
+            fill = rom[p + 1]
+            p += 2
+            for b in range(8):
+                if flags & (0x80 >> b):
+                    out.append(rom[p])
+                    p += 1
+                else:
+                    out.append(fill)
+    except IndexError:
+        return None
+    return bytes(out[:size]), p - off
+
+def mmx_compress(data):
+    data = bytes(data)
+    out = bytearray()
+    for g in range(0, len(data), 8):
+        ch = data[g:g + 8]
+        fill = max(set(ch), key=ch.count)
+        ch = ch + bytes((fill,)) * (8 - len(ch))
+        flags = 0
+        lits = bytearray()
+        for b, v in enumerate(ch):
+            if v != fill:
+                flags |= 0x80 >> b
+                lits.append(v)
+        out += bytes((flags, fill)) + lits
+    return bytes(out)
+
+def _mmx_rec(rom, a, hdr, hi=False):
+    if a + 5 > len(rom):
+        return None
+    size = rom[a] | (rom[a + 1] << 8)
+    ptr = rom[a + 2] | (rom[a + 3] << 8) | (rom[a + 4] << 16)
+    off = lorom_to_off(ptr, hdr, hi)
+    if size == 0 or off is None or off >= len(rom):
+        return None
+    return size, ptr, off
+
+def mmx_scan(rom):
+    """Знаходить таблицю графіки Capcom MMX через код гри. Записи: [зсув, розмір, стиснено, 'mmx', (таблиця, №, hdr, адреса_таблиці)]."""
+    hdr = snes_copier_header(rom)
+    hi = snes_is_hirom(rom)
+    res = []
+    seen = set()
+    for m in _MMX_SIG.finditer(rom, 0, min(len(rom), 0x80000)):
+        low = m.group(1)[0] | (m.group(1)[1] << 8)
+        if low < 0x8000 or low in seen:
+            continue
+        seen.add(low)
+        best = None
+        for bank in range(0x80, 0x100):          # банк даних невідомий — шукаємо, де таблиця коректна
+            tab = lorom_to_off((bank << 16) | low, hdr, hi)
+            if tab is None or tab + 5 > len(rom):
+                continue
+            n = 0
+            while n < 256:
+                r = _mmx_rec(rom, tab + n * 5, hdr, hi)
+                if not r or not mmx_decompress(rom, r[2], r[0]):
+                    break
+                n += 1
+            if n >= 4 and (best is None or n > best[1]):
+                best = (tab, n, bank)
+        if not best:
+            continue
+        tab, n, bank = best
+        for i in range(n):
+            size, ptr, off = _mmx_rec(rom, tab + i * 5, hdr, hi)
+            clen = mmx_decompress(rom, off, size)[1]
+            res.append([off, size, clen, 'mmx', (tab, i, hdr, (bank << 16) | low, hi)])
+    res.sort(key=lambda e: e[0])
+    return res
+
+# Mega Man X2/X3, Mega Man 7 (SNES): той самий Capcom LZ, що й у GBA-іграх, але таблиця інша —
+# записи по 5 байт: u24 адреса SNES, u16 розмір. Розпаковувач читає їх так:
+#   X2/X3: LDA tab,X / TAY / LDA tab+1,X / STA / STZ / LDA tab+3,X / STA / PHB / LDX
+#   MM7:   LDA tab,X / STA / LDA tab+2,X / STA / LDA tab+3,X / STA / PHB
+_CAPSNES_SIGS = [_re.compile(rb'\xbd(..)\xa8\xbd..\x85.\x64.\xbd..\x85.\x8b\xa6.', _re.S),
+                 _re.compile(rb'\xbd(..)\x85.\xbd..\x85.\xbd..\x85.\x8b', _re.S),
+                 # Rockman & Forte: та сама таблиця, але з повною адресою (LDA long,X)
+                 _re.compile(rb'\xbf(...)\x85.\xbf...\x85.\xbf...\x85.\x8b', _re.S)]
+
+def _capsnes_rec(rom, a, hdr, hi=False):
+    if a + 5 > len(rom):
+        return None
+    ptr = rom[a] | (rom[a + 1] << 8) | (rom[a + 2] << 16)
+    size = rom[a + 3] | (rom[a + 4] << 8)
+    off = lorom_to_off(ptr, hdr, hi)
+    if size == 0 or off is None or off >= len(rom):
+        return None
+    return size, ptr, off
+
+def capsnes_scan(rom):
+    """Таблиця графіки Capcom LZ у SNES-іграх (Mega Man X2/X3, Mega Man 7).
+    Записи: [зсув, розмір, стиснено, 'capcom', (таблиця, №, hdr, адреса_таблиці, hirom)]."""
+    hdr = snes_copier_header(rom)
+    hi = snes_is_hirom(rom)
+    res = []
+    seen = set()
+    matches = [m for sig in _CAPSNES_SIGS for m in sig.finditer(rom, 0, min(len(rom), 0x80000))]
+    for m in matches:
+        g = m.group(1)
+        low = g[0] | (g[1] << 8)
+        if len(g) == 3:
+            banks = [g[2]]                       # повна адреса: банк відомий з коду
+            if (g[2] << 16 | low) in seen:
+                continue
+        else:
+            banks = range(0x80, 0x100)           # банк даних невідомий — шукаємо, де таблиця коректна
+            if low < 0x8000 or low in seen:
+                continue
+        best = None
+        for bank in banks:
+            tab = lorom_to_off((bank << 16) | low, hdr, hi)
+            if tab is None or tab + 5 > len(rom):
+                continue
+            n = 0
+            while n < 512:
+                r = _capsnes_rec(rom, tab + n * 5, hdr, hi)
+                if not r or not capcom_decompress(rom, r[2], r[0]):
+                    break
+                n += 1
+            if n >= 4 and (best is None or n > best[1]):
+                best = (tab, n, bank)
+        if not best:
+            continue
+        seen.add(low if len(g) == 2 else (g[2] << 16 | low))
+        tab, n, bank = best
+        for i in range(n):
+            size, ptr, off = _capsnes_rec(rom, tab + i * 5, hdr, hi)
+            clen = capcom_decompress(rom, off, size)[1]
+            res.append([off, size, clen, 'capcom', (tab, i, hdr, (bank << 16) | low, hi)])
+    res.sort(key=lambda e: e[0])
+    return res
+
+# =====================================================================
+#  SNES: Capcom BoF (Breath of Fire). Дані йдуть групами по 16 байт:
+#  15 + 16 байт як є, або: байт-заповнювач F, 16-бітна маска (старший біт —
+#  перший байт): 1 — наступний байт із потоку, 0 — F. Розмір і адреса — у
+#  5-байтових записах таблиці (адреса, банк, розмір); біт 7 банку = без стиснення.
+# =====================================================================
+# розпаковувач у коді гри: LDA [dp],Y / CMP #$15 / BEQ / STA dp / INY / LDA [dp],Y
+_BOFM_SIG = _re.compile(rb'\xb7(.)\xc9\x15\xf0.\x85.\xc8\xb7\1', _re.S)
+
+def bofm_decompress(rom, src, size):
+    """Повертає (дані, стиснений_розмір) або None."""
+    out = bytearray()
+    p = src
+    n = len(rom)
+    for _ in range((size + 15) >> 4):
+        if p >= n:
+            return None
+        f = rom[p]
+        p += 1
+        if f == 0x15:
+            if p + 16 > n:
+                return None
+            out += rom[p:p + 16]
+            p += 16
+        else:
+            if p + 2 > n:
+                return None
+            m = (rom[p] << 8) | rom[p + 1]
+            p += 2
+            for i in range(16):
+                if m & (0x8000 >> i):
+                    if p >= n:
+                        return None
+                    out.append(rom[p])
+                    p += 1
+                else:
+                    out.append(f)
+    return bytes(out[:size]), p - src
+
+def bofm_compress(data, pos=0):
+    """pos — зсув початку блоку всередині банку LoROM (0…7FFF). Розпаковувач гри переходить
+    у наступний банк лише всередині групи «15 + 16 байт», тому група з маскою не може
+    перетинати межу банку — біля межі пишемо групу як є."""
+    data = bytes(data) + b'\0' * (-len(data) & 15)
+    out = bytearray()
+    for i in range(0, len(data), 16):
+        ch = data[i:i + 16]
+        cnt = sorted(((ch.count(b), b) for b in set(ch) if b != 0x15), reverse=True)
+        cur = (pos + len(out)) & 0x7FFF
+        if cnt and cnt[0][0] >= 3 and cur + 19 - cnt[0][0] < 0x8000:
+            f = cnt[0][1]
+            m = 0
+            lit = bytearray()
+            for j, b in enumerate(ch):
+                if b != f:
+                    m |= 0x8000 >> j
+                    lit.append(b)
+            out += bytes((f, m >> 8, m & 0xFF)) + lit
+        else:
+            out += b'\x15' + ch
+    return bytes(out)
+
+def _bofm_table(rom, tab, hdr, hi):
+    """Записи таблиці від tab, поки вони схожі на правильні: [(№, розмір, адреса, зсув, без_стиснення)]."""
+    recs = []
+    n = len(rom)
+    while tab + len(recs) * 5 + 5 <= n and len(recs) < 1024:
+        a = tab + len(recs) * 5
+        if rom[a + 1] < 0x80 or rom[a + 3] & 15:
+            break
+        r = _capsnes_rec(rom, a, hdr, hi)
+        if not r or r[0] > 0x8000:
+            break
+        recs.append((len(recs), r[0], r[1], r[2], bool(rom[a + 2] & 0x80)))
+    return recs
+
+def bofm_scan(rom):
+    """Таблиці графіки Capcom BoF. Записи як у capsnes_scan, формат 'bofm'."""
+    if not _BOFM_SIG.search(rom, 0, min(len(rom), 0x200000)):
+        return []
+    hdr = snes_copier_header(rom)
+    hi = snes_is_hirom(rom)
+    res = []
+    covered = set()
+    rec = rb'.[\x80-\xff].(?:[\x10\x20\x30\x40\x50\x60\x70\x80\x90\xa0\xb0\xc0\xd0\xe0\xf0][\x00-\x7f]|\x00[\x01-\x80])'
+    for m in _re.finditer(b'(?=(?:' + rec + b'){4})', rom, _re.S):
+        t = m.start()
+        if t in covered:
+            continue
+        recs = _bofm_table(rom, t, hdr, hi)
+        comp = [x for x in recs if not x[4]]
+        if len(comp) < 4:
+            continue
+        starts = {x[3] for x in recs}
+        good = []
+        chained = 0
+        for x in comp:
+            d = bofm_decompress(rom, x[3], x[1])
+            if not d:
+                continue
+            good.append((x, d[1]))
+            if x[3] + d[1] in starts:
+                chained += 1
+        if chained * 10 < len(comp) * 6:          # стиснені блоки мають іти впритул один за одним
+            continue
+        covered.update(range(t, t + len(recs) * 5, 5))
+        taddr = off_to_lorom(t, hdr, True, hi)
+        for x, clen in good:
+            res.append([x[3], x[1], clen, 'bofm', (t, x[0], hdr, taddr, hi)])
+    res.sort(key=lambda e: e[0])
+    return res
+
+# =====================================================================
+#  SNES: Capcom BoF2 (Breath of Fire II, HiROM). Групи по 16 байт, два режими
+#  (біт 6 банку в записі таблиці):
+#   0 — на початку один байт-заповнювач F; далі в кожній групі 16-бітна маска
+#       (1 — байт із потоку, 0 — F);
+#   1 — на початку два службові байти E1, E2; група: E1 + 16 байт як є, або
+#       F + маска + байти; E2 — перехід на початок наступного банку.
+#  Розпаковувач не переходить межу банку сам, тому біля межі пишемо E2.
+# =====================================================================
+_BOF2_SIG = _re.compile(rb'\xb7(.)\xc5(.)\xf0.\xc5.\xf0.\x85', _re.S)
+
+def bof2_decompress(rom, src, size, mode2=True):
+    """Повертає (дані, стиснений_розмір) або None."""
+    out = bytearray()
+    p = src
+    n = len(rom)
+    try:
+        if mode2:
+            e1, e2 = rom[p], rom[p + 1]
+            p += 2
+        else:
+            fill = rom[p]
+            p += 1
+        left = (size + 15) >> 4
+        while left:
+            if mode2:
+                b = rom[p]
+                if b == e1:
+                    if p + 17 > n:
+                        return None
+                    out += rom[p + 1:p + 17]
+                    p += 17
+                    left -= 1
+                    continue
+                if b == e2:
+                    p = (p & ~0xFFFF) + 0x10000
+                    continue
+                f = b
+                p += 1
+            else:
+                f = fill
+            m = (rom[p] << 8) | rom[p + 1]
+            p += 2
+            for i in range(16):
+                if m & (0x8000 >> i):
+                    out.append(rom[p])
+                    p += 1
+                else:
+                    out.append(f)
+            left -= 1
+    except IndexError:
+        return None
+    if p > n:
+        return None
+    return bytes(out[:size]), p - src
+
+def _bof2_clen(rom, p, size, mode2):
+    """Лише довжина стисненого потоку (швидко, без розпаковування) або None."""
+    src = p
+    n = len(rom)
+    if p + 2 > n:
+        return None
+    if mode2:
+        e1, e2 = rom[p], rom[p + 1]
+        p += 2
+    else:
+        p += 1
+    left = (size + 15) >> 4
+    while left:
+        if p + 2 >= n:
+            return None
+        if mode2:
+            b = rom[p]
+            if b == e1:
+                p += 17
+                left -= 1
+                continue
+            if b == e2:
+                p = (p & ~0xFFFF) + 0x10000
+                continue
+            p += 1
+        p += 2 + bin((rom[p] << 8) | rom[p + 1]).count('1')
+        left -= 1
+    return p - src if p <= n else None
+
+def _bof2_mode1(data, pos):
+    best = None
+    for f in set(data):
+        cost = 1 + sum(18 - data[i:i + 16].count(f) for i in range(0, len(data), 16))
+        if best is None or cost < best[0]:
+            best = (cost, f)
+    if best is None or pos + best[0] + 32 > 0x10000:     # режим 0 не переходить межу банку
+        return None
+    f = best[1]
+    out = bytearray((f,))
+    for i in range(0, len(data), 16):
+        m = 0
+        lit = bytearray()
+        for j, b in enumerate(data[i:i + 16]):
+            if b != f:
+                m |= 0x8000 >> j
+                lit.append(b)
+        out += bytes((m >> 8, m & 0xFF)) + lit
+    return bytes(out)
+
+def _bof2_mode2(data, pos):
+    chunks = [data[i:i + 16] for i in range(0, len(data), 16)]
+    used = _Counter()
+    for ch in chunks:
+        used.update(set(ch))
+    e1, e2 = sorted(range(256), key=lambda b: (used[b], b))[:2]
+    if pos + 3 > 0x10000:
+        raise ValueError('Адреса надто близько до кінця банку SNES — виберіть іншу.')
+    out = bytearray((e1, e2))
+    for ch in chunks:
+        cnt = sorted(((ch.count(b), b) for b in set(ch) if b not in (e1, e2)), reverse=True)
+        piece = None
+        if cnt and cnt[0][0] >= 2:
+            f = cnt[0][1]
+            m = 0
+            lit = bytearray()
+            for j, b in enumerate(ch):
+                if b != f:
+                    m |= 0x8000 >> j
+                    lit.append(b)
+            piece = bytes((f, m >> 8, m & 0xFF)) + lit
+        if piece is None or len(piece) > 17:
+            piece = bytes((e1,)) + ch
+        cur = (pos + len(out)) & 0xFFFF
+        if cur + len(piece) + 1 > 0x10000:
+            out.append(e2)
+            out += b'\xFF' * (0x10000 - cur - 1)
+        out += piece
+    return bytes(out)
+
+def bof2_compress(data, pos=0):
+    """pos — зсув початку блоку всередині 64-КБ банку. Повертає (дані, режим_1)."""
+    data = bytes(data) + b'\0' * (-len(data) & 15)
+    b2 = _bof2_mode2(data, pos)
+    b1 = _bof2_mode1(data, pos)
+    if b1 is not None and len(b1) <= len(b2):
+        return b1, False
+    return b2, True
+
+def bof2_scan(rom):
+    """Таблиці графіки Capcom BoF2: записи (адреса 16 біт, банк|прапорці, розмір)."""
+    if not snes_is_hirom(rom) or not _BOF2_SIG.search(rom, 0, min(len(rom), 0x40000)):
+        return []
+    hdr = snes_copier_header(rom)
+    n = len(rom)
+    res = []
+    covered = set()
+    rec = rb'...(?:[\x10\x20\x30\x40\x50\x60\x70\x80\x90\xa0\xb0\xc0\xd0\xe0\xf0][\x00-\x7f]|\x00[\x01-\x80])'
+
+    def parse(a):
+        lo, hi_, b, s0, s1 = rom[a:a + 5]
+        size = s0 | (s1 << 8)
+        off = hdr + ((b & 0x3F) << 16) + (lo | (hi_ << 8))
+        if size == 0 or size > 0x8000 or off >= n:
+            return None
+        return off, size, bool(b & 0x80), bool(b & 0x40)
+
+    for m in _re.finditer(b'(?=(?:' + rec + b'){4})', rom, _re.S):
+        t = m.start()
+        if t in covered:
+            continue
+        recs = []
+        while len(recs) < 1024 and t + len(recs) * 5 + 5 <= n:
+            x = parse(t + len(recs) * 5)
+            if not x:
+                break
+            recs.append(x)
+        comp = [(i, x) for i, x in enumerate(recs) if not x[2]]
+        if len(comp) < 4:
+            continue
+        starts = {x[0] for x in recs}
+        good = []
+        chained = 0
+        for k, (i, x) in enumerate(comp):
+            c = _bof2_clen(rom, x[0], x[1], x[3])
+            if c is None:
+                continue
+            good.append((i, x, c))
+            if x[0] + c in starts:
+                chained += 1
+            if k == 7 and chained < 4:          # перші записи не йдуть впритул — це не таблиця
+                break
+        if chained * 10 < len(comp) * 6:
+            continue
+        covered.update(range(t, t + len(recs) * 5, 5))
+        taddr = off_to_lorom(t, hdr, True, True)
+        for i, x, clen in good:
+            res.append([x[0], x[1], clen, 'bof2', (t, i, hdr, taddr, True)])
+    res.sort(key=lambda e: e[0])
+    return res
+
+# =====================================================================
+#  SNES: Capcom 8 (Aladdin). Групи по 8 байт: байт-маска M, байт-заповнювач F,
+#  далі для кожного біта M (старший — перший байт): 1 — байт із потоку, 0 — F.
+#  Розмір не записано в даних: він стоїть поруч із вказівником у записах гри
+#  (розмір + адреса або адреса + розмір). Межу банку LoROM гра переходить сама.
+# =====================================================================
+_CAP8_SIG = _re.compile(rb'\xb7(.)\x85(.)\xc8\xd0\x05\xa0\x00\x80\xe6.\xb7\1\x85.\xc8\xd0\x05\xa0\x00\x80\xe6.\x06\2\xb0', _re.S)
+
+def cap8_decompress(rom, src, size):
+    """Повертає (дані, стиснений_розмір) або None."""
+    out = bytearray()
+    p = src
+    n = len(rom)
+    try:
+        for _ in range((size + 7) >> 3):
+            m = rom[p]
+            f = rom[p + 1]
+            p += 2
+            for i in range(8):
+                if m & (0x80 >> i):
+                    out.append(rom[p])
+                    p += 1
+                else:
+                    out.append(f)
+    except IndexError:
+        return None
+    if p > n:
+        return None
+    return bytes(out[:size]), p - src
+
+def _cap8_clen(rom, p, size):
+    src = p
+    n = len(rom)
+    for _ in range((size + 7) >> 3):
+        if p >= n:
+            return None
+        p += 2 + _POPC[rom[p]]
+    return p - src if p <= n else None
+
+_POPC = bytes(bin(i).count('1') for i in range(256))
+
+def cap8_compress(data):
+    data = bytes(data)
+    out = bytearray()
+    for i in range(0, len(data), 8):
+        g = data[i:i + 8]
+        f = max(set(g), key=lambda b: (g.count(b), -b))
+        m = 0
+        lit = bytearray()
+        for j, b in enumerate(g):
+            if b != f:
+                m |= 0x80 >> j
+                lit.append(b)
+        out += bytes((m, f)) + lit
+    return bytes(out)
+
+def cap8_scan(rom):
+    """Блоки Capcom 8: шукаємо записи (розмір + вказівник) у списках гри і перевіряємо,
+    що стиснені блоки йдуть у ROM впритул один за одним."""
+    if snes_is_hirom(rom) or not _CAP8_SIG.search(rom, 0, min(len(rom), 0x80000)):
+        return []
+    n = len(rom)
+    hdr = snes_copier_header(rom)
+    nb = (n - hdr + 0x7FFF) // 0x8000
+
+    def ptr(i):
+        if i < 0 or i + 3 > n or rom[i + 1] < 0x80 or (rom[i + 2] & 0x7F) >= nb:
+            return None
+        o = hdr + (rom[i + 2] & 0x7F) * 0x8000 + ((rom[i] | (rom[i + 1] << 8)) - 0x8000)
+        return o if o < n else None
+
+    def sz(i):
+        v = rom[i] | (rom[i + 1] << 8) if 0 <= i and i + 2 <= n else 0
+        return v if v and not v & 31 and v <= 0x8000 else 0
+
+    # записи: (позиція вказівника, розташування розміру: -2 до / 3 після, зсув, розмір)
+    recs = []
+    for m in _re.finditer(rb'(?=.[\x80-\xff].)', rom, _re.S):
+        i = m.start()
+        o = ptr(i)
+        if o is None:
+            continue
+        for where, stride in ((-2, 6), (3, 7)):
+            s_ = sz(i + where)
+            if s_ and any(ptr(j) is not None and sz(j + where) for j in (i - stride, i + stride)):
+                recs.append((i, where, o, s_))
+    cand = {}
+    for i, where, o, s_ in recs:
+        cand.setdefault(o, set()).add(s_)
+    ivs = {}
+    for o, ss in cand.items():
+        for s_ in ss:
+            c = _cap8_clen(rom, o, s_)
+            if c:
+                ivs[(o, s_)] = o + c
+    # найдовші ланцюжки блоків, що йдуть впритул (без перекриттів)
+    occupied = []
+    verified = set()
+    live = dict(ivs)
+    while live:
+        by_start = {}
+        for (o, s_), e in live.items():
+            by_start.setdefault(o, []).append(s_)
+        best = {}
+        for k in sorted(live, key=lambda k: -k[0]):
+            e = live[k]
+            b = (1, None)
+            for s2 in by_start.get(e, ()):
+                k2 = (e, s2)
+                if k2 in best and best[k2][0] + 1 > b[0]:
+                    b = (best[k2][0] + 1, k2)
+            best[k] = b
+        k = max(best, key=lambda k: (best[k][0], -k[0]))
+        if best[k][0] < 3:
+            break
+        while k:
+            bisect.insort(occupied, (k[0], live[k]))
+            verified.add(k[0])
+            verified.add(live[k])
+            k = best[k][1]
+
+        def free(o, e):
+            j = bisect.bisect_left(occupied, (o,))
+            return not any(0 <= t < len(occupied) and occupied[t][0] < e and o < occupied[t][1] for t in (j - 1, j))
+        live = {k: e for k, e in live.items() if free(k[0], e)}
+    # списки записів, більшість яких вказує на перевірені блоки, приймаємо повністю
+    accepted = {}
+    # записи, що вказують на перевірені блоки; «записи», які зачіпають їхні байти, — випадкові
+    vpos = sorted({r_[0] for r_ in recs if r_[2] in verified})
+    def clash(i):
+        j = bisect.bisect_left(vpos, i - 4)
+        return any(i != q and abs(i - q) < 5 for q in vpos[j:j + 3])
+    recs = sorted(r_ for r_ in recs if r_[2] in verified or not clash(r_[0]))
+    groups = []
+    for r_ in recs:
+        stride = 6 if r_[1] == -2 else 7
+        for g in groups[-4:]:
+            # записи йдуть підряд; між списками буває кілька байтів-роздільників
+            if g[-1][1] == r_[1] and 0 < r_[0] - g[-1][0] <= stride + 4:
+                g.append(r_)
+                break
+        else:
+            groups.append([r_])
+    groups = [g for g in groups if len(g) >= 2]
+    while True:                                 # прийняті блоки підтверджують сусідні списки
+        grew = False
+        for g in groups:
+            good = sum(1 for r_ in g if r_[2] in verified)
+            if good >= 2 and good * 2 >= len(g):
+                for r_ in g:
+                    if (r_[2], r_[3]) in ivs:
+                        accepted.setdefault(r_[2], set()).add(r_[3])
+                        if r_[2] not in verified:
+                            verified.add(r_[2])
+                            grew = True
+        if not grew:
+            break
+    for o in verified:
+        if o in cand and o not in accepted:
+            accepted[o] = {s_ for s_ in cand[o] if (o, s_) in ivs}
+    res = []
+    for o, ss in accepted.items():
+        if not ss:
+            continue
+        elem = [s_ for s_ in ss if ivs[(o, s_)] in verified]
+        s_ = min(elem) if elem else max(ss)
+        res.append([o, s_, ivs[(o, s_)] - o, 'cap8', None])
+    res.sort(key=lambda e: e[0])
+    # блоки, що налазять один на одного: лишаємо той, що закінчується рівно на початку
+    # іншого блоку (так лежать справжні дані), інакше — перший
+    starts = {e[0] for e in res}
+    out = []
+    for e in res:
+        if out and e[0] < out[-1][0] + out[-1][2]:
+            p = out[-1]
+            if p[0] + p[2] not in starts and e[0] + e[2] in starts:
+                out[-1] = e
+            continue
+        out.append(e)
+    return out
+
+def cap8_record_size_pos(rom, p, size):
+    """Де біля вказівника p стоїть розмір блоку (зсув поля) або None."""
+    le = struct.pack('<H', size & 0xFFFF)
+    if p >= 2 and rom[p - 2:p] == le:
+        return p - 2
+    if rom[p + 3:p + 5] == le:
+        return p + 3
+    return None
+
+def snes_table(e):
+    """Запис із таблиці SNES-гри (адреса LoROM у таблиці)?"""
+    return is_table_entry(e) and len(e[4]) >= 4
+
+def snes_meta(e):
+    """(таблиця, №, hdr, адреса_таблиці, hirom) для запису SNES-таблиці."""
+    m = e[4]
+    return m[0], m[1], m[2], m[3], (m[4] if len(m) > 4 else False)
+
+def gbcap_decompress(rom, off, max_out=0x4000):
+    """(дані, стиснений_розмір) або None."""
+    out = bytearray()
+    p = off
+    n = len(rom)
+    try:
+        while True:
+            a = rom[p]
+            p += 1
+            if a == 0:
+                break
+            if a & 0x80:
+                c = (a & 0x7F) or 0x100
+                d = 256 - rom[p]
+                p += 1
+                st = len(out) - d
+                if st < 0:
+                    return None
+                for k in range(c):
+                    out.append(out[st + k])
+            else:
+                if p + a > n:
+                    return None
+                out += rom[p:p + a]
+                p += a
+            if len(out) > max_out:
+                return None
+    except IndexError:
+        return None
+    return bytes(out), p - off
+
+def gbcap_probe(rom, off, limit=0x4000):
+    """Сувора перевірка для автосканування: так стискає лише справжній пакувальник гри
+    (повтори від 3 байт, без двох коротких серій літералів поспіль, без посилань до початку)."""
+    n = len(rom)
+    out = 0
+    p = off
+    prevlit = False
+    while True:
+        if p >= n:
+            return None
+        a = rom[p]
+        p += 1
+        if a == 0:
+            break
+        if a & 0x80:
+            c = a & 0x7F
+            if c < 3 or p >= n:
+                return None
+            d = 256 - rom[p]
+            p += 1
+            if d > out:
+                return None
+            out += c
+            prevlit = False
+        else:
+            if prevlit:
+                return None
+            p += a
+            out += a
+            prevlit = a < 127
+        if out > limit:
+            return None
+    if out < 32 or out % 16 or p - off >= out:
+        return None
+    return out, p - off
+
+def gbcap_compress(src):
+    """Оптимальне стиснення Capcom GB (найкоротший результат, сумісний із розпаковувачем гри)."""
+    src = bytes(src)
+    n = len(src)
+    rfind = src.rfind
+    mlen = [0] * n
+    mdist = [0] * n
+    prev = 0
+    for i in range(1, n):
+        maxlen = min(127, n - i)
+        if maxlen < 3:
+            break
+        lo = max(0, i - 256)
+        ln = max(3, prev - 1)
+        if ln > maxlen:
+            ln = maxlen
+        j = rfind(src[i:i + ln], lo, i - 1 + ln)
+        if j < 0 and ln > 3:
+            ln = 3
+            j = rfind(src[i:i + ln], lo, i - 1 + ln)
+        bj = -1
+        while j >= 0:
+            bj = j
+            if ln >= maxlen:
+                ln += 1
+                break
+            ln += 1
+            j = rfind(src[i:i + ln], lo, i - 1 + ln)
+        if bj >= 0:
+            mlen[i] = ln - 1
+            mdist[i] = i - bj
+            prev = ln - 1
+        else:
+            prev = 0
+    INF = 1 << 60
+    f = [INF] * (n + 1)      # найменший розмір від позиції i
+    g = [INF] * (n + 1)      # те саме, якщо наступна команда — не літерали
+    fch = [0] * (n + 1)
+    gch = [0] * (n + 1)
+    f[n] = g[n] = 1
+    for i in range(n - 1, -1, -1):
+        best, bc = INF, 0
+        for l in range(3, mlen[i] + 1):
+            v = 2 + f[i + l]
+            if v < best:
+                best, bc = v, l
+        g[i] = best
+        gch[i] = bc
+        fb, fc = best, -bc
+        for k in range(1, min(127, n - i) + 1):
+            v = 1 + k + (g[i + k] if k < 127 else f[i + k])
+            if v < fb:
+                fb, fc = v, k
+        f[i] = fb
+        fch[i] = fc
+    out = bytearray()
+    i = 0
+    need_ref = False
+    while i < n:
+        c = -gch[i] if need_ref else fch[i]
+        if c < 0:
+            l = -c
+            out += bytes((0x80 | l, (256 - mdist[i]) & 0xFF))
+            i += l
+            need_ref = False
+        else:
+            out.append(c)
+            out += src[i:i + c]
+            i += c
+            need_ref = c < 127 and i < n
+    out.append(0)
+    return bytes(out)
+
+# =====================================================================
+#  Game Boy Color: Capcom (Zelda: Oracle of Seasons / Ages). Заголовки графіки — групи записів по 6 байт:
+#  [режим<<6 | банк][адреса джерела (BE)][адреса призначення (BE, молодша тетрада — банк VRAM/WRAM)]
+#  [біт 7 — далі ще запис | кількість 16-байтних рядків − 1]. Режими: 0 — без стиснення;
+#  2 — на кожні 16 байт маска з 2 байт (1 — «частий» байт, 0 — байт як є), маска 0 — 16 байт як є;
+#  1 і 3 — LZ (прапорці MSB-first, 1 — копія): 1 — відстань до 32, 3 — до 2048.
+#  Розпаковка йде до заданого розміру, дані можуть переходити межу банку.
+# =====================================================================
+_OOSZ_RE = _re.compile(rb'\x3e(.)\xe0.\xea..(?:\x7b|\xfa..\xe6\x7f\xc8)\x21(..)\xdf\x2a\x66\x6f(?:\x2a\x4f\x2a\x57\x2a\x5f\xd5|\xcd)', _re.S)
+
+_OOSZ_MODE = {}
+
+def oosz_lz(rom, p, total, long):
+    out = bytearray()
+    fl = k = 0
+    try:
+        while len(out) < total:
+            if k == 0:
+                fl = rom[p]
+                p += 1
+                k = 8
+            bit = fl & 0x80
+            fl = (fl << 1) & 0xFF
+            k -= 1
+            if not bit:
+                out.append(rom[p])
+                p += 1
+                continue
+            if long:
+                off = rom[p] | ((rom[p + 1] & 7) << 8)
+                if rom[p + 1] & 0xF8:
+                    L = (rom[p + 1] >> 3) + 2
+                    p += 2
+                else:
+                    L = rom[p + 2] or 256
+                    p += 3
+            else:
+                x = rom[p]
+                off = x & 0x1F
+                if x & 0xE0:
+                    L = (x >> 5) + 1
+                    p += 1
+                else:
+                    L = rom[p + 1] or 256
+                    p += 2
+            d = off + 1
+            if d > len(out):
+                return None
+            for _ in range(L):
+                out.append(out[-d])
+                if len(out) == total:
+                    break
+    except IndexError:
+        return None
+    return bytes(out), p
+
+def oosz_rle(rom, p, rows):
+    out = bytearray()
+    try:
+        for _ in range(rows):
+            m = (rom[p] << 8) | rom[p + 1]
+            p += 2
+            if not m:
+                out += rom[p:p + 16]
+                p += 16
+                continue
+            key = rom[p]
+            p += 1
+            for b in range(16):
+                if m & (0x8000 >> b):
+                    out.append(key)
+                else:
+                    out.append(rom[p])
+                    p += 1
+    except IndexError:
+        return None
+    return (bytes(out), p) if len(out) == rows * 16 else None
+
+def oosz_decode(rom, mode, src, rows):
+    if mode == 0:
+        return bytes(rom[src:src + rows * 16]), src + rows * 16
+    if mode == 2:
+        return oosz_rle(rom, src, rows)
+    return oosz_lz(rom, src, rows * 16, mode == 3)
+
+def oosz_groups(rom):
+    """[(позиція запису, режим, джерело у файлі, призначення, рядків)] по групах таблиці заголовків."""
+    n = len(rom)
+    res = []
+    for m in _OOSZ_RE.finditer(bytes(rom[:min(n, 0x4000)])):
+        bank = m.group(1)[0]
+        tab = int.from_bytes(m.group(2), 'little')
+        if 0x4000 <= tab < 0x8000:
+            res += _oosz_table(rom, bank * 0x4000 - 0x4000, tab)
+    return res
+
+def _oosz_table(rom, base, tab):
+    n = len(rom)
+    res = []
+    for i in range(1024):
+        q = base + tab + 2 * i
+        if q + 2 > n:
+            break
+        a = rom[q] | (rom[q + 1] << 8)
+        if not 0x4000 <= a < 0x8000:
+            break
+        p = base + a
+        grp = []
+        ok = True
+        while p + 6 <= n:
+            c, sh, sl, dh, dl, sz = rom[p:p + 6]
+            if c == 0 and grp:
+                break                    # нуль замість запису — кінець групи (заголовки тайлсетів)
+            sa = (sh << 8) | sl
+            src = (c & 0x3F) * 0x4000 + sa - 0x4000
+            if not (0x4000 <= sa < 0x8000 and src < n and (0x80 <= dh < 0xA0 or 0xC0 <= dh < 0xE0)):
+                ok = False
+                break
+            grp.append((p, c >> 6, src, (dh << 8) | dl, (sz & 0x7F) + 1))
+            p += 6
+            if not sz & 0x80:
+                break
+        if not ok or not grp or any(g[1] and not oosz_decode(rom, g[1], g[2], g[4]) for g in grp):
+            break
+        res.append(grp)
+    return res
+
+def oosz_scan(rom):
+    """Стиснені записи (режими 1–3). Записи: [джерело, розмір, стиснено, 'oosz', (позиції заголовків…)]."""
+    by = {}
+    for grp in oosz_groups(rom):
+        for p, mode, src, dst, rows in grp:
+            if not mode:
+                continue
+            e = by.get(src)
+            if e is None:
+                r = oosz_decode(rom, mode, src, rows)
+                by[src] = [src, rows * 16, r[1] - src, 'oosz', (p,)]
+            elif e[1] == rows * 16:
+                e[4] = e[4] + (p,)
+    return sorted(by.values(), key=lambda e: e[0])
+
+def oosz_decompress(rom, e):
+    p = e[4][0]
+    c, sz = rom[p], rom[p + 5]
+    sa = (rom[p + 1] << 8) | rom[p + 2]
+    src = (c & 0x3F) * 0x4000 + sa - 0x4000
+    return oosz_decode(rom, c >> 6, src, (sz & 0x7F) + 1)
+
+def oosz_rle_pack(data):
+    out = bytearray()
+    for i in range(0, len(data), 16):
+        blk = data[i:i + 16]
+        key = max(set(blk), key=blk.count)
+        if blk.count(key) < 2:
+            out += b'\x00\x00' + blk
+            continue
+        m = 0
+        for b in range(16):
+            if blk[b] == key:
+                m |= 0x8000 >> b
+        out += bytes((m >> 8, m & 0xFF, key)) + bytes(x for x in blk if x != key)
+    return bytes(out)
+
+def oosz_lz_pack(data, long):
+    n = len(data)
+    maxd = 2048 if long else 32
+    heads = {}
+    cands = [()] * n
+    for i in range(n - 1):
+        key = data[i:i + 2]
+        lst = heads.get(key)
+        if lst:
+            got = []
+            bl = 0
+            for s in reversed(lst[-200:]):
+                d = i - s
+                if d > maxd:
+                    break
+                L = 2
+                while L < 256 and i + L < n and data[s + L] == data[i + L]:
+                    L += 1
+                if L > bl:
+                    bl = L
+                    got.append((L, d))
+                    if L == 256:
+                        break
+            cands[i] = got
+        else:
+            lst = heads[key] = []
+        lst.append(i)
+    INF = 1 << 40
+    cost = [INF] * (n + 1)
+    how = [None] * (n + 1)
+    cost[n] = 0
+    for i in range(n - 1, -1, -1):
+        b, h = 9 + cost[i + 1], None
+        lo = 2
+        for L, d in cands[i]:
+            for l in range(lo, L + 1):
+                c = (17 if l <= 33 else 25) if long else (9 if l <= 8 else 17)
+                if long and l < 3:
+                    c = 25
+                v = c + cost[i + l]
+                if v < b:
+                    b, h = v, (l, d)
+            lo = L + 1
+        cost[i], how[i] = b, h
+    items = []
+    i = 0
+    while i < n:
+        h = how[i]
+        if h is None:
+            items.append((0, bytes((data[i],))))
+            i += 1
+            continue
+        l, d = h
+        off = d - 1
+        if long:
+            items.append((1, bytes((off & 0xFF, ((l - 2) << 3) | (off >> 8))) if 3 <= l <= 33 else
+                          bytes((off & 0xFF, off >> 8, l & 0xFF))))
+        else:
+            items.append((1, bytes((((l - 1) << 5) | off,)) if l <= 8 else bytes((off, l & 0xFF))))
+        i += l
+    out = bytearray()
+    for j in range(0, len(items), 8):
+        g = items[j:j + 8]
+        out.append(sum(0x80 >> q for q, (t, _b) in enumerate(g) if t))
+        for _t, b in g:
+            out += b
+    return bytes(out)
+
+def oosz_compress(data):
+    if not data or len(data) % 16 or len(data) > 2048:
+        raise ValueError('Розмір має бути кратним 16 байтам і не більшим за 2048 (128 рядків по 16 байт).')
+    data = bytes(data)
+    best = None
+    for mode, b in ((3, oosz_lz_pack(data, True)), (1, oosz_lz_pack(data, False)), (2, oosz_rle_pack(data))):
+        if best is None or len(b) < len(best[1]):
+            best = (mode, b)
+    _OOSZ_MODE[best[1]] = best[0]
+    return best[1]
+
+# ---------------------------------------------------------------------------
+#  Game Boy: RLE з маркером (Darkwing Duck; той самий код у Adventure Island). Перший байт — маркер E. Далі байт ≠ E — як є;
+#  E n v — n разів байт v; E 00 — кінець. Розпакування в буфер 1 КБ (64 тайли).
+#  У кожному банку графіки на $4000 — таблиця адрес блоків; номер блоку: банк*32 + індекс.
+# ---------------------------------------------------------------------------
+_DWRL_SIG = bytes.fromhex('2a4f2ab92804121318f82aa7c8472a12130520fb18ec')
+
+def dwrl_stream(rom, p, lim=0x400):
+    try:
+        esc = rom[p]
+        q = p + 1
+        o = bytearray()
+        while True:
+            a = rom[q]
+            q += 1
+            if a != esc:
+                o.append(a)
+            else:
+                n = rom[q]
+                q += 1
+                if n == 0:
+                    return bytes(o), q
+                o += bytes((rom[q],)) * n
+                q += 1
+            if len(o) > lim:
+                return None
+    except IndexError:
+        return None
+
+def dwrl_decompress(rom, off):
+    r = dwrl_stream(rom, off)
+    return (r[0], r[1] - off) if r else None
+
+def dwrl_compress(data):
+    d = bytes(data)
+    if not 1 <= len(d) <= 0x400:
+        raise ValueError('Розмір даних має бути від 1 до 1024 байт (буфер гри — 64 тайли).')
+    cnt = [0] * 256
+    for b in d:
+        cnt[b] += 1
+    esc = min(range(256), key=lambda v: (cnt[v], v != 0xFF))
+    o = bytearray((esc,))
+    i = 0
+    n = len(d)
+    while i < n:
+        v = d[i]
+        j = i
+        while j < n and d[j] == v and j - i < 255:
+            j += 1
+        L = j - i
+        if L >= 4 or v == esc:
+            o += bytes((esc, L, v))
+        else:
+            o += bytes((v,)) * L
+        i = j
+    o += bytes((esc, 0))
+    return bytes(o)
+
+def dwrl_scan(rom):
+    rom = bytes(rom)
+    if _DWRL_SIG not in rom[:0x4000]:
+        return []
+    nb = len(rom) // 0x4000
+    res = []
+    for b in range(1, nb):
+        base = b * 0x4000
+        ents = []
+        lo = 0x8000
+        i = 0
+        while i < 32 and 0x4000 + 2 * i < lo:
+            a = rom[base + 2 * i] | rom[base + 2 * i + 1] << 8
+            if not 0x4000 + 2 * i + 2 <= a < 0x8000:
+                break
+            lo = min(lo, a)
+            ents.append(base + a - 0x4000)
+            i += 1
+        # таблиця має стояти перед даними; записи після графіки можуть бути іншими ресурсами
+        # (Adventure Island: у банку 7 за вісьмома блоками графіки йдуть інші дані)
+        if len(ents) < 2 or 0x4000 + 2 * len(ents) > lo:
+            continue
+        # у таблиці бувають і інші ресурси; графіка — рівно 1 КБ і не заходить на наступний запис
+        tg = sorted(set(ents)) + [base + 0x4000]
+        got = []
+        for t, nx in zip(tg, tg[1:]):
+            r = dwrl_stream(rom, t)
+            if r and len(r[0]) == 0x400 and r[1] <= nx:
+                got.append([t, 0x400, r[1] - t, 'dwrl', None])
+        if len(got) < 2:
+            continue
+        res += got
+    seen = {e[0] for e in res}
+    # таблиці карт рівнів усередині банку (Duck Tales: банк 1): перший запис указує одразу за таблицю,
+    # усі записи розпаковуються в однаковий розмір (±1 байт)
+    for b in range(1, nb):
+        base = b * 0x4000
+        t = base
+        while t < base + 0x3FF0:
+            a0 = rom[t] | rom[t + 1] << 8
+            k = a0 - (t - base + 0x4000)
+            if not (8 <= k <= 64 and not k % 2):
+                t += 1
+                continue
+            k //= 2
+            got = []
+            for i in range(k):
+                a = rom[t + 2 * i] | rom[t + 2 * i + 1] << 8
+                if not 0x4000 <= a < 0x8000:
+                    break
+                o = base + a - 0x4000
+                r = dwrl_stream(rom, o)
+                if not r or (r[1] - 1) // 0x4000 != b:
+                    break
+                got.append((o, len(r[0]), r[1] - o))
+            if len(got) == k and got[0][1] >= 0x100 and max(g[1] for g in got) - min(g[1] for g in got) <= 1:
+                for o, n, c in got:
+                    if o not in seen:
+                        seen.add(o)
+                        res.append([o, n, c, 'dwrl', None])
+                t = max(o + c for o, n, c in got)
+                continue
+            t += 1
+    # код: LD A,банк / LD [$2000],A … LD HL,блок / LD DE,… / CALL розпаковувача
+    dec = rom.find(_DWRL_SIG)
+    for m in _re.finditer(rb'\x3e(.)\xea\x00\x20(?:\xe0.)?\x21(..)\x11..\xcd(..)', rom[:0x4000], _re.S):
+        if (m.group(3)[0] | m.group(3)[1] << 8) != dec:
+            continue
+        bk = m.group(1)[0]
+        a = m.group(2)[0] | m.group(2)[1] << 8
+        if 0 < bk < nb and 0x4000 <= a < 0x8000:
+            o = bk * 0x4000 + a - 0x4000
+            r = dwrl_stream(rom, o)
+            if r and o not in seen and len(r[0]) >= 0x100:
+                seen.add(o)
+                res.append([o, len(r[0]), r[1] - o, 'dwrl', None])
+    res.sort(key=lambda e: e[0])
+    return res
+
+_GBCAP_SIG = bytes.fromhex('a7c8cb7f2812e67f4f2ae56f26ff19')
+
+class CapcomTableFmt(Fmt):
+    """Capcom LZ (GBA/SNES), Capcom MMX, Capcom BoF/BoF2: блоки з таблиць гри."""
+
+    def is_table(self, e):
+        return len(e) > 4 and isinstance(e[4], tuple)
+
+    def meta_lines(self, app, e):
+        if snes_table(e):
+            tab, idx, hdr, taddr, hi = snes_meta(e)
+            fast = bool(app.rom[tab + idx * 5 + (4 if entry_fmt(e) == 'mmx' else 2)] & 0x80)
+            return ['табл. $%06X #%d  ·  $%06X' % (taddr, idx, off_to_lorom(e[0], hdr, fast or entry_fmt(e) == 'bof2', hi))]
+        if self.is_table(e):
+            tab, idx, base = e[4]
+            return ['табл. %s #%d' % (hx(tab), idx)]
+        return None
+
+    def update_table_entry(self, app, entry, target, data_len, mode2):
+        kind = entry_fmt(entry)
+        if self.is_table(entry) and kind == 'mmx':
+            tab, idx, hdr, taddr, hi = snes_meta(entry)
+            fast = bool(app.rom[tab + idx * 5 + 4] & 0x80)
+            addr = off_to_lorom(target, hdr, fast, hi)
+            struct.pack_into('<H', app.rom, tab + idx * 5, data_len)
+            app.rom[tab + idx * 5 + 2:tab + idx * 5 + 5] = addr.to_bytes(3, 'little')
+            return ', оновлено запис #%d у таблиці $%06X' % (idx, taddr)
+        if kind == 'bof2':
+            tab, idx, hdr, taddr, hi = snes_meta(entry)
+            o = target - hdr
+            app.rom[tab + idx * 5:tab + idx * 5 + 3] = bytes((o & 0xFF, (o >> 8) & 0xFF, ((o >> 16) & 0x3F) | (0x40 if mode2 else 0)))
+            struct.pack_into('<H', app.rom, tab + idx * 5 + 3, data_len)
+            return ', оновлено запис #%d у таблиці $%06X' % (idx, taddr)
+        if snes_table(entry):
+            tab, idx, hdr, taddr, hi = snes_meta(entry)
+            fast = bool(app.rom[tab + idx * 5 + 2] & 0x80)
+            addr = off_to_lorom(target, hdr, fast, hi)
+            app.rom[tab + idx * 5:tab + idx * 5 + 3] = addr.to_bytes(3, 'little')
+            struct.pack_into('<H', app.rom, tab + idx * 5 + 3, data_len)
+            return ', оновлено запис #%d у таблиці $%06X' % (idx, taddr)
+        if self.is_table(entry):
+            tab, idx, base = entry[4]
+            struct.pack_into('<IH', app.rom, tab + idx * 8, target - base, data_len)
+            return ', оновлено запис #%d у таблиці %s' % (idx, hx(tab))
+        return None
+
+    def _base_bad(self, dlg, tgt):
+        return dlg.table and self.kind == 'capcom' and len(dlg.entry[4]) == 3 and tgt < dlg.entry[4][2]
+
+    def target_problem(self, dlg, tgt):
+        if self._base_bad(dlg, tgt):
+            return ('Адреса має бути не меншою за базу архіву %s: гра рахує зсув від неї.' % hx(dlg.entry[4][2]), True)
+        return None
+
+    def go_check(self, dlg, tgt, blob):
+        if self._base_bad(dlg, tgt):
+            return ('Не можна вставити', 'Таблиця гри не дозволяє такої вставки — подробиці в рамці внизу вікна.')
+        return None
+
+class CapcomBoFFmt(CapcomTableFmt):
+    """Capcom BoF / BoF2: довжина стиснених даних трохи залежить від адреси (межі банків)."""
+
+    @property
+    def SLACK(self):
+        return {'bofm': 32, 'bof2': 64}[self.kind]
+
+    def blob(self, dlg, d, comp):
+        tgt = parse_hex(dlg.v_target.get())
+        pos = ((tgt or 0) - snes_copier_header(dlg.app.rom)) & (0x7FFF if self.kind == 'bofm' else 0xFFFF)
+        key = (comp, len(d), pos)
+        if key not in dlg.cache:
+            try:
+                if self.kind == 'bof2':
+                    b2, modes = bof2_compress(d, pos)
+                    dlg.cache[key] = (b2, None)
+                    dlg.cache[key + ('mode',)] = modes
+                else:
+                    dlg.cache[key] = (bofm_compress(d, pos), None)
+            except ValueError as ex:
+                dlg.cache[key] = (bytes(d), str(ex))
+        blob, dlg.err = dlg.cache[key]
+        dlg.mode2 = dlg.cache.get(key + ('mode',), True)
+        return blob
+
+class Capcom8Fmt(Fmt):
+    """Capcom 8 (Aladdin, SNES)."""
+    SNES_POINTERS = True
+
+    def pointers(self, app, e):
+        if app.platform != 'snes':
+            return None
+        # записи з іншим розміром читають кілька блоків поспіль — їх не чіпаємо
+        off = e[0]
+        res = []
+        for p in find_pointers_snes(app.rom, off):
+            ok = cap8_record_size_pos(app.rom, p, e[1]) is not None
+            other = any(0 <= q and q + 2 <= len(app.rom) and (app.rom[q] | (app.rom[q + 1] << 8)) and
+                        not (app.rom[q] | (app.rom[q + 1] << 8)) & 31 for q in (p - 2, p + 3))
+            if ok or not other:
+                res.append(p)
+        return res
+
+    def extra_warnings(self, dlg, d):
+        out = []
+        off, size, clen = dlg.entry[:3]
+        if len(d) % 32:
+            out.append(('Розмір не кратний 32 байтам. Гра його прийме, але Rozpack після повторного '
+                        'відкриття ROM може не знайти цей блок — краще вставляти цілі тайли.', True))
+        if any(e[0] != off and e[0] < off + clen and off < e[0] + e[2] for e in dlg.app.entries):
+            out.append(('Цей блок перекривається з іншими (гра читає кілька блоків поспіль). '
+                        'Після зміни перевірте сусідні блоки в грі.', True))
+        return out
+
+    def after_refs(self, app, entry, target, ptrs, data_len, state):
+        size = entry[1]
+        if data_len is not None and data_len != size:
+            ps = find_pointers_snes(app.rom, target)
+            ns = 0
+            for p in ps:
+                q = cap8_record_size_pos(app.rom, p, size)
+                if q is not None:
+                    struct.pack_into('<H', app.rom, q, data_len)
+                    ns += 1
+            if ns:
+                return ', оновлено розмір у записах: %d' % ns
+        return ''
+
+    def reprobe(self, app, e):
+        r = cap8_decompress(app.rom, e[0], e[1])
+        return [e[0], e[1], r[1], 'cap8', None] if r else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        off, size, clen = entry[:3]
+        out = []
+        keep = target != off and any(e[0] == off for e in found)
+        r = cap8_decompress(app.rom, target, data_len if data_len is not None else size)
+        if r:
+            out.append([target, len(r[0]), r[1], 'cap8', None])
+        if target != off and not keep and not (off < end and target < off + clen):
+            r = cap8_decompress(app.rom, off, size)     # старий блок лишився на місці
+            if r:
+                out.append([off, size, r[1], 'cap8', None])
+        return out
+
+class CapcomGBFmt(Fmt):
+    pass
+
+class CapcomOraFmt(Fmt):
+    """Capcom (Zelda: Oracle): режим і кількість рядків записано в заголовках гри."""
+    WARN_BIGGER = True
+
+    def in_place_err(self, dlg):
+        return 'ROM заповнений повністю, а банк у заголовках гри — лише 6 біт.'
+
+    def update_tables(self, app, entry, blob, data_len):
+        if len(entry) > 4 and isinstance(entry[4], tuple):
+            mode = _OOSZ_MODE.get(bytes(blob), 3)
+            rows = (data_len or entry[1]) // 16
+            for p in entry[4]:
+                app.rom[p] = (mode << 6) | (app.rom[p] & 0x3F)
+                app.rom[p + 5] = (app.rom[p + 5] & 0x80) | ((rows - 1) & 0x7F)
+
+class CapcomDWFmt(Fmt):
+    """RLE з маркером: на блок указує таблиця 16-бітних адрес на початку його банку, тож блок можна
+    перенести у вільне місце (FF) того самого банку."""
+    WARN_BIGGER = True
+
+    def _refs(self, app, e):
+        rom = app.rom
+        base = e[0] // 0x4000 * 0x4000
+        if not base:
+            return []
+        a = e[0] - base + 0x4000
+        res = []
+        lo = 0x8000
+        i = 0
+        while i < 32 and 0x4000 + 2 * i < lo:
+            v = rom[base + 2 * i] | rom[base + 2 * i + 1] << 8
+            if not 0x4000 + 2 * i + 2 <= v < 0x8000:
+                break
+            lo = min(lo, v)
+            if v == a:
+                res.append(base + 2 * i)
+            i += 1
+        return res
+
+    def pointers(self, app, e):
+        return self._refs(app, e)
+
+    def dialog_pointers(self, dlg):
+        return self._refs(dlg.app, dlg.entry)
+
+    def in_place(self, dlg):
+        return not self._refs(dlg.app, dlg.entry)
+
+    def bank_size(self, dlg):
+        return 0x4000
+
+    def free_target(self, dlg):
+        app, e = dlg.app, dlg.entry
+        if not self._refs(app, e):
+            return None
+        lo = e[0] // 0x4000 * 0x4000
+        hi = min(lo + 0x4000, len(app.rom))
+        z = hi
+        while z > lo and app.rom[z - 1] == 0xFF:
+            z -= 1
+        for x in app.entries:
+            if lo <= x[0] < hi:
+                z = max(z, x[0] + x[2])
+        t = z + 1
+        return t if t + len(dlg.blob()) <= hi else None
+
+    def end_target(self, dlg):
+        t = self.free_target(dlg)
+        return t if t is not None else dlg.entry[0]
+
+    def _problem(self, dlg, tgt):
+        e = dlg.entry
+        if tgt == e[0]:
+            return None
+        n = len(dlg.blob())
+        bk = e[0] // 0x4000
+        if tgt // 0x4000 != bk or (tgt + n - 1) // 0x4000 != bk:
+            return ('Таблиця адрес гри лежить на початку банку й зберігає лише 16-бітні адреси: блок можна '
+                    'перенести тільки в межах банку %02X (%s–%s).' % (bk, hx(bk * 0x4000), hx(bk * 0x4000 + 0x3FFF)))
+        if tgt < e[0] + e[2] and e[0] < tgt + n:
+            return 'Нове місце перекриває старий блок: оберіть адресу поза ним.'
+        return None
+
+    def target_problem(self, dlg, tgt):
+        p = self._problem(dlg, tgt)
+        return (p, True) if p else None
+
+    def go_check(self, dlg, tgt, blob):
+        p = self._problem(dlg, tgt)
+        if p:
+            return ('Не можна вставити', p)
+        if tgt == dlg.entry[0] and len(blob) > dlg.avail():
+            if not self._refs(dlg.app, dlg.entry):
+                return ('Не поміщається', 'Стиснені дані довші за оригінальний блок і перезаписали б сусідні '
+                        'дані, а перенести блок не можна: його адреса записана в коді чи таблиці всередині банку.')
+            return ('Не поміщається', 'Стиснені дані довші за оригінальний блок і перезаписали б сусідні дані, '
+                    'а вільного місця в банку %02X для перенесення не вистачає.' % (tgt // 0x4000))
+        return None
+
+    def repoint(self, app, entry, target, ptrs):
+        a = target % 0x4000 + 0x4000
+        for p in ptrs:
+            app.rom[p], app.rom[p + 1] = a & 0xFF, a >> 8
+        if set(self._refs(app, entry)) <= set(ptrs):
+            app.rom[entry[0]:entry[0] + entry[2]] = b'\xFF' * entry[2]     # старий блок більше не потрібен
+        return len(ptrs)
+
+
+# =====================================================================
+#  SNES: Demon's Crest — тайли поблоково по 16 байтів: [маски][маски][байт заповнення] +
+#  байти як є. Дві маски дають 4 півбайти — по одному на 4 байти виводу (біт 3 — 1-й байт …
+#  біт 0 — 4-й); біт 1 — байт береться з потоку, 0 — байт заповнення.
+#  Тайли фонів — шматки по 32 блоки (512 байт) з таблиці 3-байтових адрес (вони лежать поспіль);
+#  спрайти — записи [адреса][банк][к-сть] (к-сть × 8 блоків). Адреси — LoROM.
+# =====================================================================
+_DC_UNIT = _re.compile(rb'\xa9\x00\xeb\x20(..)\x85\x00\x20\1\x85\x01\x20\1\x85\x02', _re.S)
+_DC_SPR = _re.compile(rb'\xbf(..)(.)\x85\x10\xbf(..)\2\x29\xff\x00\x85\x12\xbf(..)\2\x29\xff\x00\x85\x18', _re.S)
+_DC_BG = _re.compile(rb'\xbf(..)(.)\x85\x10\xbf(..)\2\x29\xff\x00\x85\x12\xb9\x02\x00\x29\xff\x00\x85\x18', _re.S)
+
+
+def _dc_f2s(a):
+    return ((a >> 16) & 0x7F) * 0x8000 + (a & 0x7FFF)
+
+
+def dc_units(r, q, n):
+    out = bytearray()
+    try:
+        for _ in range(n):
+            h0, h1, fill = r[q], r[q + 1], r[q + 2]
+            q += 3
+            for nib in (h0 >> 4, h0 & 15, h1 >> 4, h1 & 15):
+                for k in range(4):
+                    if nib & (8 >> k):
+                        out.append(r[q])
+                        q += 1
+                    else:
+                        out.append(fill)
+    except IndexError:
+        return None
+    return bytes(out), q
+
+
+def dc_encode(data):
+    d = bytes(data)
+    if len(d) % 16:
+        raise ValueError('Розмір даних має бути кратним 16 байтам.')
+    out = bytearray()
+    for b in range(0, len(d), 16):
+        u = d[b:b + 16]
+        cnt = {}
+        for x in u:
+            cnt[x] = cnt.get(x, 0) + 1
+        fill = max(sorted(cnt), key=lambda x: cnt[x])
+        masks = []
+        lits = bytearray()
+        for g in range(4):
+            m = 0
+            for k in range(4):
+                x = u[4 * g + k]
+                if x != fill:
+                    m |= 8 >> k
+                    lits.append(x)
+            masks.append(m)
+        out += bytes((masks[0] << 4 | masks[1], masks[2] << 4 | masks[3], fill)) + lits
+    return bytes(out)
+
+
+def _dc_ptr(off):
+    return 0x8000 | (off & 0x7FFF), 0x80 | (off >> 15)
+
+
+def dc_scan(rom):
+    r = bytes(rom)
+    hdr = snes_copier_header(r)
+    if not _DC_UNIT.search(r, hdr, hdr + 0x10000):
+        return []
+    res = []
+    taken = set()
+    m = _DC_BG.search(r)
+    if m:
+        t = hdr + _dc_f2s(m.group(2)[0] << 16 | m.group(1)[0] | m.group(1)[1] << 8)
+        ch = []
+        for i in range(8192):
+            p = t + 3 * i
+            lo = r[p] | r[p + 1] << 8
+            bk = r[p + 2]
+            if bk < 0x80 or lo < 0x8000:
+                break
+            ch.append((hdr + _dc_f2s(bk << 16 | lo), p))
+        info = []
+        for o, p in ch:
+            x = dc_units(r, o, 32)
+            if not x:
+                break
+            info.append((o, p, x))
+        # серії шматків, що йдуть поспіль, по 32 шматки (16 КБ)
+        run = []
+
+        def flush():
+            if run:
+                o0 = run[0][0]
+                end = run[-1][2][1]
+                data = b''.join(x[0] for _, _, x in run)
+                res.append([o0, len(data), end - o0, 'dcbg', {'p': tuple(p for _, p, _ in run)}])
+                for o, _, _ in run:
+                    taken.add(o)
+                run.clear()
+        for it in info:
+            if run and (it[0] != run[-1][2][1] or len(run) >= 32):
+                flush()
+            run.append(it)
+        flush()
+    m = _DC_SPR.search(r)
+    if m:
+        t = hdr + _dc_f2s(m.group(2)[0] << 16 | m.group(1)[0] | m.group(1)[1] << 8)
+        for i in range(1024):
+            p = t + 4 * i
+            lo = r[p] | r[p + 1] << 8
+            bk = r[p + 2]
+            c = r[p + 3]
+            if bk < 0x80 or lo < 0x8000 or not c:
+                break
+            o = hdr + _dc_f2s(bk << 16 | lo)
+            if o in taken:
+                continue
+            x = dc_units(r, o, c * 8)
+            if x:
+                taken.add(o)
+                res.append([o, len(x[0]), x[1] - o, 'dcsp', {'p': (p,), 'n': c * 8}])
+    res.sort()
+    return res
+
+
+def dc_unpack(rom, e):
+    if e[3] == 'dcsp':
+        x = dc_units(rom, e[0], e[4]['n'])
+        return (x[0], x[1] - e[0]) if x else None
+    out = bytearray()
+    q = e[0]
+    for p in e[4]['p']:
+        o = snes_copier_header(rom) + _dc_f2s(rom[p + 2] << 16 | rom[p] | rom[p + 1] << 8)
+        x = dc_units(rom, o, 32)
+        if not x:
+            return None
+        out += x[0]
+        q = x[1]
+    return bytes(out), q - e[0]
+
+
+class CapcomDCFmt(Fmt):
+    """Demon's Crest: тайли фонів — лише на місце (адреси шматків у таблиці переписуються);
+    спрайти можна переносити (адреса в записі таблиці спрайтів)."""
+
+    SNES_POINTERS = True
+
+    def in_place(self, dlg):
+        return dlg.entry[3] == 'dcbg'
+
+    def in_place_err(self, dlg):
+        return 'адреси його шматків записано в таблиці фонів гри.'
+
+    def pointers(self, app, e):
+        return list(e[4]['p']) if e[3] == 'dcsp' else []
+
+    def repoint(self, app, entry, target, ptrs):
+        a, b = _dc_ptr(target - snes_copier_header(app.rom))
+        n = 0
+        for p in ptrs:
+            app.rom[p] = a & 0xFF
+            app.rom[p + 1] = a >> 8
+            app.rom[p + 2] = b
+            n += 1
+        return n
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if entry[3] != 'dcsp' or any(f[0] == target for f in found):
+            return []
+        x = dc_units(app.rom, target, entry[4]['n'])
+        return [[target, len(x[0]), x[1] - target, 'dcsp', entry[4]]] if x else []
+
+    def blob(self, dlg, d, comp):
+        e = dlg.entry
+        key = ('dc', bytes(d))
+        if key not in dlg.cache:
+            if len(d) != e[1]:
+                dlg.cache[key] = (b'', 'Розмір цього блоку задає гра: потрібно рівно %d байт.' % e[1])
+            else:
+                dlg.cache[key] = (dc_encode(d), None)
+        blob, dlg.err = dlg.cache[key]
+        return blob
+
+    def update_tables(self, app, entry, blob, data_len):
+        if entry[3] != 'dcbg':
+            return
+        hdr = snes_copier_header(app.rom)
+        pos = entry[0]
+        for p in entry[4]['p']:
+            a, b = _dc_ptr(pos - hdr)
+            app.rom[p] = a & 0xFF
+            app.rom[p + 1] = a >> 8
+            app.rom[p + 2] = b
+            pos = dc_units(app.rom, pos, 32)[1]
+
+    def reprobe(self, app, e):
+        x = dc_unpack(app.rom, e)
+        return [e[0], len(x[0]), x[1], e[3], e[4]] if x else None
+
+
+# =====================================================================
+#  Підключення до Rozpack
+# =====================================================================
+def _gbcap_scan(rom, opt):
+    """Capcom GB: формат без заголовка — шукаємо, лише якщо в коді є розпаковувач. Кандидати, що перекриваються,
+    розв'язуються так: спершу ті, перед якими стоїть байт кількості тайлів (так гра зберігає графіку), далі — раніші."""
+    n = len(rom)
+    if rom.find(_GBCAP_SIG) < 0:
+        return []
+    max_size = min(opt['max_size'] if opt['size_limit'] else 0x4000, 0x4000)
+    min_size = opt['min_size'] if opt['size_limit'] else 1
+    div = opt['divisor'] if opt['divisible'] else 0
+    progress, cancel = opt.get('progress'), opt.get('cancel')
+    cands = []
+    for o in range(0x150, n):
+        if o & 0x3FFF == 0:
+            if progress:
+                progress(o / n * 0.9)
+            if cancel and cancel():
+                return None
+        r = gbcap_probe(rom, o, max_size)
+        if r:
+            size, clen = r
+            if size < min_size or (div and size % div):
+                continue
+            cands.append((o, size, clen))
+    cands.sort(key=lambda c: (1 if rom[c[0] - 1] * 16 == c[1] else 0, -c[0]), reverse=True)
+    taken = []
+    res = []
+    for o, size, clen in cands:
+        e = o + clen
+        k = bisect.bisect_left(taken, (o,))
+        if any(0 <= j < len(taken) and taken[j][0] < e and o < taken[j][1] for j in (k - 1, k)):
+            continue
+        bisect.insort(taken, (o, e))
+        res.append([o, size, clen, 'gbcap', None])
+    return res
+
+
+# =====================================================================
+#  Capcom LZ (Final Fight 3, SNES): [FE][u16 кількість токенів] + групи: байт прапорців (молодший біт
+#  першим, 1 — байт як є); посилання — 2 байти: біти 0–11 — відстань − 1, біти 12–15 — довжина − 2
+#  (3–17); якщо там 0 — ще байт: довжина − 18 (18–273). Копіювання — MVN, у межах 64 КБ.
+#  Вказівники: команда скрипта 4D [адреса][куди], код LDA #/STA $1E04…$1E06 і таблиці 16-бітних
+#  зсувів на початку банку.
+# =====================================================================
+_CFF3_SIG = _re.compile(rb'\xc2\x20\xb7.\xc8\x29\xff\x0f\x1a\x85.\x8a\x38\xe5.\x85.\xb7.\xc8\x29\xf0\x00\xd0', _re.S)
+
+
+def cff3_decompress(rom, off, max_out=0x10000):
+    n = len(rom)
+    if off + 4 > n or rom[off] != 0xFE:
+        return None
+    cnt = rom[off + 1] | (rom[off + 2] << 8)
+    if not cnt:
+        return None
+    p = off + 3
+    out = bytearray()
+    t = 0
+    try:
+        while t < cnt:
+            f = rom[p]
+            p += 1
+            for _ in range(8):
+                if t >= cnt:
+                    break
+                t += 1
+                if f & 1:
+                    out.append(rom[p])
+                    p += 1
+                else:
+                    d = ((rom[p] | (rom[p + 1] << 8)) & 0xFFF) + 1
+                    h = rom[p + 1] >> 4
+                    p += 2
+                    if h:
+                        ln = h + 2
+                    else:
+                        ln = rom[p] + 18
+                        p += 1
+                    if d > len(out):
+                        return None
+                    for _ in range(ln):
+                        out.append(out[-d])
+                f >>= 1
+            if len(out) > max_out:
+                return None
+    except IndexError:
+        return None
+    return bytes(out), p - off
+
+
+def cff3_compress(data):
+    data = bytes(data)
+    n = len(data)
+    if not n or n > 0x10000:
+        raise ValueError('Розмір даних має бути від 1 до 65536 байтів.')
+    INF = 1 << 40
+    cost = [INF] * (n + 1)
+    how = [None] * (n + 1)
+    cost[0] = 0
+    heads = {}
+    prev = [-1] * n
+    for i in range(n):
+        c0 = cost[i]
+        if c0 + 9 < cost[i + 1]:
+            cost[i + 1] = c0 + 9
+            how[i + 1] = (0, 0)
+        if i + 3 <= n:
+            key = data[i:i + 3]
+            j = heads.get(key, -1)
+            best = bd = steps = 0
+            lim = min(273, n - i)
+            while j >= 0 and i - j <= 4096 and steps < 64:
+                m = 3
+                while m < lim and data[j + m] == data[i + m]:
+                    m += 1
+                if m > best:
+                    best, bd = m, i - j
+                    if m == lim:
+                        break
+                j = prev[j]
+                steps += 1
+            Ls = list(range(3, min(best, 17) + 1))
+            if best > 17:
+                Ls += list(range(max(18, best - 16), best + 1))
+            for L in Ls:
+                c = c0 + (17 if L <= 17 else 25)
+                if c < cost[i + L]:
+                    cost[i + L] = c
+                    how[i + L] = (L, bd)
+            prev[i] = heads.get(key, -1)
+            heads[key] = i
+    toks = []
+    i = n
+    while i > 0:
+        L, d = how[i]
+        if L:
+            toks.append((L, d))
+            i -= L
+        else:
+            toks.append((0, data[i - 1]))
+            i -= 1
+    toks.reverse()
+    if len(toks) > 0xFFFF:
+        raise ValueError('Забагато токенів для Capcom FF3.')
+    out = bytearray((0xFE, len(toks) & 0xFF, len(toks) >> 8))
+    for g in range(0, len(toks), 8):
+        f = 0
+        body = bytearray()
+        for b, (L, v) in enumerate(toks[g:g + 8]):
+            if not L:
+                f |= 1 << b
+                body.append(v)
+            elif L <= 17:
+                w = (v - 1) | ((L - 2) << 12)
+                body += bytes((w & 0xFF, w >> 8))
+            else:
+                w = v - 1
+                body += bytes((w & 0xFF, w >> 8, L - 18))
+        out.append(f)
+        out += body
+    return bytes(out)
+
+
+def _cff3_addr(a):
+    """24-бітна адреса HiROM → зсув (без заголовка) або None."""
+    b = a >> 16
+    if 0xC0 <= b or 0x40 <= b < 0x7E:
+        return a & 0x3FFFFF
+    return None
+
+
+def cff3_refs(body, cand):
+    """{блок: [(позиція, вид, дод.)]}: 's' — команда 4D, 'c' — код (позиції lo, hi, bank), 't' — таблиця банку."""
+    refs = {}
+    for m in _re.finditer(rb'\x4d(?=(...)(...))', body, _re.S):
+        a = int.from_bytes(m.group(1), 'little')
+        o = _cff3_addr(a)
+        dst = int.from_bytes(m.group(2), 'little')
+        if o in cand and 0x7E <= dst >> 16 <= 0x7F:
+            refs.setdefault(o, []).append((m.start() + 1, 's', 0))
+    for m in _re.finditer(rb'\xa9(.)\x8d\x04\x1e\xa9(.)\x8d\x05\x1e\xa9(.)\x8d\x06\x1e', body, _re.S):
+        o = _cff3_addr(m.group(1)[0] | (m.group(2)[0] << 8) | (m.group(3)[0] << 16))
+        if o in cand:
+            refs.setdefault(o, []).append((m.start() + 1, 'c', 0))
+    for bk in range(0, len(body), 0x10000):
+        k = 0
+        offs = []
+        while bk + 2 * k + 2 <= len(body) and k < 256:
+            w = body[bk + 2 * k] | (body[bk + 2 * k + 1] << 8)
+            if bk + w not in cand:
+                break
+            offs.append(w)
+            k += 1
+        if k >= 3 and offs[0] == 2 * k:          # таблиця одразу перед першим блоком
+            for q, w in enumerate(offs):
+                refs.setdefault(bk + w, []).append((bk + 2 * q, 't', bk))
+    return refs
+
+
+def cff3_scan(rom):
+    if not snes_is_hirom(rom):
+        return []
+    hdr = snes_copier_header(rom)
+    body = rom[hdr:]
+    if not _CFF3_SIG.search(body, 0, min(len(body), 0x40000)):
+        return []
+    cand = {}
+    for m in _re.finditer(rb'\xfe', body):
+        o = m.start()
+        r = cff3_decompress(body, o)
+        if r and len(r[0]) >= 64 and r[1] <= len(r[0]) + len(r[0]) // 8 + 4:
+            cand[o] = (len(r[0]), r[1])
+    refs = cff3_refs(body, cand)
+    ok = set(refs)
+    ends = {o + cand[o][1]: o for o in cand}
+    grew = True
+    while grew:                                    # блоки впритул до прийнятих
+        grew = False
+        for o, (u, c) in cand.items():
+            if o not in ok and (o in ends and ends[o] in ok or o + c in ok):
+                ok.add(o)
+                grew = True
+    # ланцюжки без вказівників (≥ 3 блоки поспіль)
+    for o in sorted(cand):
+        if o in ok or o in ends:
+            continue
+        chain = [o]
+        while chain[-1] + cand[chain[-1]][1] in cand:
+            chain.append(chain[-1] + cand[chain[-1]][1])
+        if len(chain) >= 3:
+            ok.update(chain)
+    res = []
+    last = -1
+    for o in sorted(ok):
+        if o < last:
+            continue
+        u, c = cand[o]
+        res.append([hdr + o, u, c, 'cff3', tuple((hdr + p, k, (hdr + x) if k == 't' else 0) for p, k, x in refs.get(o, ()))])
+        last = o + c
+    return res
+
+
+class CapcomFF3Fmt(Fmt):
+    """Final Fight 3: вказівники знайдено під час сканування (мета-дані блока)."""
+    SNES_POINTERS = True
+    WARN_BIGGER = True
+
+    def _refs(self, e):
+        return e[4] if len(e) > 4 and isinstance(e[4], (tuple, list)) else ()
+
+    def pointers(self, app, e):
+        return sorted(r[0] for r in self._refs(e))
+
+    def _range(self, dlg):
+        lo, hi = 0, len(dlg.app.rom) + 0x400000
+        for p, k, x in self._refs(dlg.entry):
+            if k == 't':                           # 16-бітна таблиця: лише в межах свого банку
+                lo, hi = max(lo, x), min(hi, x + 0x10000)
+        return lo, hi
+
+    def free_target(self, dlg):
+        lo, hi = self._range(dlg)
+        if hi - lo > 0x10000:
+            return NotImplemented
+        need = len(dlg.blob())
+        i = dlg.app.rom.find(b'\xff' * need, lo, min(hi, len(dlg.app.rom)))
+        return i if i >= 0 else None
+
+    def target_problem(self, dlg, tgt):
+        lo, hi = self._range(dlg)
+        if tgt != dlg.entry[0] and not lo <= tgt < hi:
+            return ('На блок вказує таблиця зсувів банку: нове місце має бути в межах %s–%s.' % (hx(lo), hx(hi - 1)), True)
+        return None
+
+    def go_check(self, dlg, tgt, blob):
+        lo, hi = self._range(dlg)
+        if tgt != dlg.entry[0] and not lo <= tgt < hi:
+            return ('Задалеко', 'Таблиця гри дозволяє перенести блок лише в межах %s–%s.' % (hx(lo), hx(hi - 1)))
+        return None
+
+    def repoint(self, app, entry, target, ptrs):
+        t = target - snes_copier_header(app.rom)
+        n = 0
+        for p, k, x in self._refs(entry):
+            if p not in ptrs:
+                continue
+            if k == 's':
+                hi_ = app.rom[p + 2] & 0xC0
+                app.rom[p:p + 3] = ((t & 0x3FFFFF) | (hi_ << 16)).to_bytes(3, 'little')
+            elif k == 'c':
+                hi_ = app.rom[p + 10] & 0xC0
+                app.rom[p] = t & 0xFF
+                app.rom[p + 5] = (t >> 8) & 0xFF
+                app.rom[p + 10] = hi_ | (t >> 16)
+            else:
+                if not x <= target < x + 0x10000:
+                    continue
+                app.rom[p:p + 2] = ((target - x) & 0xFFFF).to_bytes(2, 'little')
+            n += 1
+        return n
+
+    def reprobe(self, app, e):
+        r = cff3_decompress(app.rom, e[0])
+        return [e[0], len(r[0]), r[1], 'cff3', e[4] if len(e) > 4 else None] if r else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        r = cff3_decompress(app.rom, target)
+        return [[target, len(r[0]), r[1], 'cff3', entry[4] if len(entry) > 4 else None]] if r else []
+
+
+
+# =====================================================================
+#  SNES: Final Fight 2 — Capcom LZ: [u16 N — скільки байтів потоку далі] + потік: прапорці
+#  старшим бітом уперед (1 — байт як є), посилання b1 b2: відстань ((b1>>4)<<8)|b2,
+#  довжина (b1 & 15) + 3. Розпаковка триває, доки не прочитано N байтів (останній токен
+#  буває «сміттям» за межами — його пропускаємо). Адреси — 3-байтові LoROM у таблицях
+#  (крок 3) і безпосередні значення в коді перед JSR на розпаковувач.
+# =====================================================================
+_FF2_DEC = _re.compile(rb'\x8b\xe2\x20\xa5\x05\x48\xab\xc2\x10\xa6\x03\xa9\x54\x85\x0d\xa5\x08\x85\x0e\x85\x0f\xa9\x6b\x85\x10', _re.S)
+
+
+def ff2_junk(r, o):
+    """Останній токен-«сміття» (посилання за межі виводу), який гра все одно виконує, або None."""
+    try:
+        n = r[o] | r[o + 1] << 8
+        q = o + 2
+        end = q + n
+        ln = nb = fl = 0
+        while q < end:
+            if not nb:
+                fl = r[q]
+                q += 1
+                nb = 8
+                if q >= end:
+                    return None
+            bit = fl & 0x80
+            fl = (fl << 1) & 0xFF
+            nb -= 1
+            if bit:
+                q += 1
+                ln += 1
+            else:
+                if q + 2 > end:
+                    return None
+                b1, b2 = r[q], r[q + 1]
+                q += 2
+                d = ((b1 >> 4) << 8) | b2
+                if not d or d > ln:
+                    return bytes((b1, b2)) if q >= end else None
+                ln += (b1 & 15) + 3
+    except IndexError:
+        return None
+    return None
+
+
+def ff2_decompress(r, o, maxo=0x10000):
+    try:
+        n = r[o] | r[o + 1] << 8
+        if not n:
+            return None
+        q = o + 2
+        end = q + n
+        out = bytearray()
+        nb = fl = 0
+        while q < end:
+            if not nb:
+                fl = r[q]
+                q += 1
+                nb = 8
+                if q >= end:
+                    break
+            bit = fl & 0x80
+            fl = (fl << 1) & 0xFF
+            nb -= 1
+            if bit:
+                out.append(r[q])
+                q += 1
+            else:
+                b1 = r[q]
+                q += 1
+                if q >= end:
+                    break
+                b2 = r[q]
+                q += 1
+                d = ((b1 >> 4) << 8) | b2
+                if not d or d > len(out):
+                    if q >= end:
+                        break
+                    return None
+                for _ in range((b1 & 15) + 3):
+                    out.append(out[-d])
+            if len(out) > maxo:
+                return None
+        if not out:
+            return None
+        return bytes(out), q - o
+    except IndexError:
+        return None
+
+
+def ff2_compress(data, junk=None):
+    d = bytes(data)
+    n = len(d)
+    if not 0 < n <= 0x10000:
+        raise ValueError('Розмір даних має бути від 1 до 65536 байтів.')
+    heads = {}
+    best = [None] * n
+    for i in range(n):
+        if i >= 1:
+            pass
+        bl = bd = 0
+        key = d[i:i + 3]
+        if len(key) == 3:
+            tries = 0
+            for s in reversed(heads.get(key, ())):
+                if i - s > 4095 or tries > 4096:
+                    break
+                tries += 1
+                L = 0
+                while L < 18 and i + L < n and d[s + L] == d[i + L]:
+                    L += 1
+                if L > bl:
+                    bl, bd = L, i - s
+                    if L == 18:
+                        break
+        best[i] = (bl, bd)
+        heads.setdefault(d[i:i + 3], []).append(i)
+    INF = 1 << 30
+    cost = [INF] * (n + 1)
+    how = [None] * (n + 1)
+    cost[n] = 0
+    for i in range(n - 1, -1, -1):
+        c = cost[i + 1] + 9
+        h = None
+        bl, bd = best[i]
+        for L in range(3, bl + 1):
+            v = cost[i + L] + 17
+            if v < c:
+                c, h = v, (L, bd)
+        cost[i] = c
+        how[i] = h
+    body = bytearray()
+    i = 0
+    nb = 8
+    fpos = 0
+    while i < n:
+        if nb == 8:
+            fpos = len(body)
+            body.append(0)
+            nb = 0
+        h = how[i]
+        if h is None:
+            body[fpos] |= 0x80 >> nb
+            body.append(d[i])
+            i += 1
+        else:
+            L, dist = h
+            body += bytes((((dist >> 8) << 4) | (L - 3), dist & 0xFF))
+            i += L
+        nb += 1
+    if junk:
+        # гра виконує ще й цей останній токен (він дописує байти за кінцем даних) — зберігаємо його
+        if nb == 8:
+            body.append(0)
+        body += bytes(junk)
+    if len(body) > 0xFFFF:
+        raise ValueError('Стиснені дані задовгі.')
+    return struct.pack('<H', len(body)) + bytes(body)
+
+
+def _ff2_s(off):
+    return 0x8000 | (off & 0x7FFF), 0x80 | (off >> 15)
+
+
+def ff2_scan(rom):
+    r = bytes(rom)
+    hdr = snes_copier_header(r)
+    m = _FF2_DEC.search(r, hdr, hdr + 0x10000)
+    if not m:
+        return []
+    ent = (m.start() - hdr) & 0x7FFF | 0x8000
+    call = b'\x20' + struct.pack('<H', ent)
+    refs = {}
+
+    def add(o, ref):
+        if o not in refs:
+            x = ff2_decompress(r, o)
+            if not x:
+                return
+            refs[o] = [x, []]
+        refs[o][1].append(ref)
+    f = lambda b, a: hdr + _dc_f2s(b << 16 | a)
+    i = r.find(call, hdr)
+    while i >= 0:
+        seg = r[max(hdr, i - 40):i]
+        b0 = max(hdr, i - 40)
+        mt = _re.search(rb'\xbf(..)(.)\x85\x05\xc2\x20\xbf(..)\2\x85\x03', seg, _re.S) or \
+            _re.search(rb'\xbf(..)(.)\x85\x03\xe2\x20\xbf(..)\2\x85\x05', seg, _re.S)
+        mc = _re.search(rb'[\xa2\xa9](.)[\x86\x85]\x05\xc2\x20\xa9(..)\x85\x03', seg, _re.S)
+        if mt:
+            a1 = mt.group(1)[0] | mt.group(1)[1] << 8
+            a2 = mt.group(3)[0] | mt.group(3)[1] << 8
+            tlo = min(a1, a2)
+            t = f(mt.group(2)[0], tlo)
+            for k in range(85):
+                p = t + 3 * k
+                lo = r[p] | r[p + 1] << 8
+                bk = r[p + 2]
+                if bk < 0x80 or lo < 0x8000:
+                    break
+                o = f(bk, lo)
+                if o >= len(r) or not ff2_decompress(r, o):
+                    break
+                add(o, ('t', p))
+        elif mc:
+            lo = mc.group(2)[0] | mc.group(2)[1] << 8
+            bk = mc.group(1)[0]
+            if bk >= 0x80 and lo >= 0x8000:
+                add(f(bk, lo), ('c', b0 + mc.start(2), b0 + mc.start(1)))
+        i = r.find(call, i + 1)
+    res = []
+    end = -1
+    for o in sorted(refs):
+        x, rf = refs[o]
+        if o < end:
+            continue
+        meta = {'refs': tuple(rf)}
+        j = ff2_junk(r, o)
+        if j:
+            meta['junk'] = j
+        res.append([o, len(x[0]), x[1], 'cff2', meta])
+        end = o + x[1]
+    return res
+
+
+class CapcomFF2Fmt(Fmt):
+    """Final Fight 2: адреси в таблицях і коді — блок можна переносити."""
+    SNES_POINTERS = True
+    WARN_BIGGER = True
+
+    def pointers(self, app, e):
+        return [x[1] for x in e[4]['refs']]
+
+    def repoint(self, app, entry, target, ptrs):
+        a, b = _ff2_s(target - snes_copier_header(app.rom))
+        n = 0
+        for x in entry[4]['refs']:
+            if x[1] not in ptrs:
+                continue
+            if x[0] == 't':
+                app.rom[x[1]:x[1] + 3] = bytes((a & 0xFF, a >> 8, b))
+            else:
+                app.rom[x[1]:x[1] + 2] = bytes((a & 0xFF, a >> 8))
+                app.rom[x[2]] = b
+            n += 1
+        return n
+
+    def reprobe(self, app, e):
+        x = ff2_decompress(app.rom, e[0])
+        return [e[0], len(x[0]), x[1], 'cff2', e[4]] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        x = ff2_decompress(app.rom, target)
+        return [[target, len(x[0]), x[1], 'cff2', entry[4]]] if x else []
+
+
+# =====================================================================
+#  Marvel Super Heroes: War of the Gems (SNES, HiROM).
+#  1) 'wglz' — LZ: [u16 кількість кроків] + прапорці (байт на 8 кроків, молодшим бітом уперед,
+#     1 — байт як є); повтор — слово w: відстань (w & $FFF) + 1, довжина (w >> 12) + 2, а якщо
+#     w >> 12 = 0 — наступний байт + $12. Таблиця записів [розмір][адреса 3 байти] у банку $80.
+#  2) Виклики JSL розпаковувача з 6 байтами параметрів після нього: [адреса 3][куди 3].
+#     Блок із першим байтом $20 — LZSS: [$20][u16 довжина потоку] + прапорці (молодшим бітом
+#     уперед, 1 — байт як є), посилання — 2 байти: позиція в кільці (11 бітів), довжина
+#     (старші 5 бітів) + 3; кільце 2 КБ із нулів, запис з $7DE.
+#     Інакше — тайли з масками: [режим][u16 к-сть тайлів][u16 зсув кодів] + дані + коди тайлів
+#     (2 біти на тайл, для 2bpp — 1 біт): 0 — порожній тайл, 1 — маска + ненульові байти,
+#     2 — те саме з XOR рядків бітплощини, 3 — тайл як є (режим < $10) або маска з XOR сусідніх
+#     байтів. Розмір тайла: режим & $F: 0 — 16, 1 — 32, 2 — 64 байти.
+# =====================================================================
+_WG_DEC = _re.compile(rb'\xb7\x66\xc8\x4a\x85\x6a\x90\x0f\xb7\x66\xc8\x8d\x80\x21', _re.S)
+_WG_TAB = _re.compile(rb'\xb4\x0b\xb9\x02\x00\x85\x66\xb9\x04\x00\x85\x68\xb9\x00\x00\x85\xb2', _re.S)
+_WG_SPR = _re.compile(rb'\x8b\x68\xaa\x7a\xab\x8b\xc2\x21\xb9\x01\x00\x85\x00\xb9\x03\x00\x85\x02\xb9\x05\x00\x85\x04', _re.S)
+_WG_SCR = _re.compile(rb'\xbe\x01\x00\x86\x38\xbe\x03\x00\x86\x3a\xbe\x05\x00\x86\x3c\x8b\x22', _re.S)
+_WG_TS = {0: 16, 1: 32, 2: 64}
+
+
+def wg_lz_decode(r, o, maxo=0x10000):
+    try:
+        h = r[o] | r[o + 1] << 8
+        if not h:
+            return None
+        q = o + 2
+        out = bytearray()
+        fl = 0
+        for t in range(h):
+            if not t & 7:
+                fl = r[q]
+                q += 1
+            if fl & 1:
+                out.append(r[q])
+                q += 1
+            else:
+                w = r[q] | r[q + 1] << 8
+                q += 2
+                n = w >> 12
+                if n:
+                    L = n + 2
+                else:
+                    L = r[q] + 0x12
+                    q += 1
+                s = len(out) - (w & 0xFFF) - 1
+                if s < 0:
+                    return None
+                for k in range(L):
+                    out.append(out[s + k])
+                if len(out) > maxo:
+                    return None
+            fl >>= 1
+        return bytes(out), q - o
+    except IndexError:
+        return None
+
+
+def _wg_matches(d, maxd, maxl, minl=3, tries=256):
+    n = len(d)
+    heads = {}
+    best = [(0, 0)] * n
+    for i in range(n):
+        key = d[i:i + 3]
+        bl = bd = 0
+        if len(key) == 3:
+            c = 0
+            lim = min(maxl, n - i)
+            for s in reversed(heads.get(key, ())):
+                if i - s > maxd or c > tries:
+                    break
+                c += 1
+                if bl and (bl >= lim or d[s + bl] != d[i + bl]):
+                    continue
+                L = 3
+                while L < lim and d[s + L] == d[i + L]:
+                    L += 1
+                if L > bl:
+                    bl, bd = L, i - s
+                    if L == lim:
+                        break
+            heads.setdefault(key, []).append(i)
+        best[i] = (bl, bd) if bl >= minl else (0, 0)
+    return best
+
+
+def wg_lz_encode(data):
+    d = bytes(data)
+    n = len(d)
+    if not n:
+        raise ValueError('Порожні дані.')
+    best = _wg_matches(d, 4096, 273, tries=4096)
+    INF = 1 << 30
+    cost = [INF] * (n + 1)
+    how = [None] * (n + 1)
+    cost[n] = 0
+    for i in range(n - 1, -1, -1):
+        c = cost[i + 1] + 9
+        h = None
+        bl, bd = best[i]
+        for L in range(3, bl + 1):
+            v = cost[i + L] + (17 if L <= 17 else 25)
+            if v < c:
+                c, h = v, (L, bd)
+        cost[i] = c
+        how[i] = h
+    body = bytearray()
+    i = t = 0
+    fpos = 0
+    while i < n:
+        if not t & 7:
+            fpos = len(body)
+            body.append(0)
+        h = how[i]
+        if h is None:
+            body[fpos] |= 1 << (t & 7)
+            body.append(d[i])
+            i += 1
+        else:
+            L, dist = h
+            if L <= 17:
+                body += struct.pack('<H', (dist - 1) | (L - 2) << 12)
+            else:
+                body += struct.pack('<H', dist - 1)
+                body.append(L - 0x12)
+            i += L
+        t += 1
+    if t > 0xFFFF:
+        raise ValueError('Забагато кроків стиснення (понад 65535).')
+    return struct.pack('<H', t) + bytes(body)
+
+
+def wg_sz_decode(r, o, maxo=0x10000):
+    try:
+        if r[o] != 0x20:
+            return None
+        end = o + 3 + (r[o + 1] | r[o + 2] << 8)
+        q = o + 3
+        if end <= q:
+            return None
+        ring = bytearray(2048)
+        x = 0x7DE
+        out = bytearray()
+        fl = nb = 0
+        while True:
+            if not nb:
+                fl = r[q]
+                q += 1
+                nb = 8
+                if q >= end:
+                    break
+            nb -= 1
+            b = fl & 1
+            fl >>= 1
+            if b:
+                c = r[q]
+                q += 1
+                ring[x] = c
+                out.append(c)
+                x = (x + 1) & 0x7FF
+            else:
+                p = (r[q] | r[q + 1] << 8) & 0x7FF
+                L = (r[q + 1] >> 3) + 3
+                q += 2
+                for _ in range(L):
+                    c = ring[p]
+                    ring[x] = c
+                    out.append(c)
+                    x = (x + 1) & 0x7FF
+                    p = (p + 1) & 0x7FF
+            if len(out) > maxo:
+                return None
+            if q >= end:
+                break
+        if q != end:
+            return None
+        return bytes(out), q - o
+    except IndexError:
+        return None
+
+
+def wg_sz_encode(data):
+    d = bytes(data)
+    n = len(d)
+    if not n:
+        raise ValueError('Порожні дані.')
+    # кільце 2 КБ із нулів, запис з $7DE: «попередні» $7DE байтів — нулі
+    pre = 0x7DE
+    S = bytes(pre) + d
+    best = _wg_matches(S, 2048 - 34, 34, tries=512)[pre:]
+    INF = 1 << 30
+    cost = [INF] * (n + 1)
+    how = [None] * (n + 1)
+    cost[n] = 0
+    for i in range(n - 1, -1, -1):
+        c = cost[i + 1] + 9
+        h = None
+        bl, bd = best[i]
+        for L in range(3, bl + 1):
+            v = cost[i + L] + 17
+            if v < c:
+                c, h = v, (L, bd)
+        cost[i] = c
+        how[i] = h
+    body = bytearray()
+    i = t = 0
+    fpos = 0
+    while i < n:
+        if not t & 7:
+            fpos = len(body)
+            body.append(0)
+        h = how[i]
+        if h is None:
+            body[fpos] |= 1 << (t & 7)
+            body.append(d[i])
+            i += 1
+        else:
+            L, dist = h
+            p = (0x7DE + i - dist) & 0x7FF
+            body += bytes((p & 0xFF, p >> 8 | (L - 3) << 3))
+            i += L
+        t += 1
+    if len(body) > 0xFFFF:
+        raise ValueError('Стиснені дані задовгі.')
+    return bytes((0x20,)) + struct.pack('<H', len(body)) + bytes(body)
+
+
+def wg_tl_decode(r, o, maxo=0x40000):
+    try:
+        m = r[o]
+        t = m & 0x0F
+        if m & 0xEC or t not in _WG_TS:
+            return None
+        n = r[o + 1] | r[o + 2] << 8 or 0x10000
+        cp = o + (r[o + 3] | r[o + 4] << 8)
+        ts = _WG_TS[t]
+        if n * ts > maxo:
+            return None
+        mb = ts // 8
+        q = o + 5
+        out = bytearray()
+        for k in range(n):
+            if t == 0:
+                c = (2, 1)[r[cp + (k >> 3)] >> (k & 7) & 1]
+            else:
+                c = r[cp + (k >> 2)] >> 2 * (k & 3) & 3
+            if c == 0:
+                out += bytes(ts)
+                continue
+            if c == 3 and m < 0x10:
+                out += r[q:q + ts]
+                q += ts
+                continue
+            mask = int.from_bytes(r[q:q + mb], 'little')
+            q += mb
+            buf = bytearray(ts)
+            for i in range(ts):
+                if mask >> i & 1:
+                    buf[i] = r[q]
+                    q += 1
+            if c == 2:
+                for g in range(0, ts, 16):
+                    for i in range(g + 2, g + 16):
+                        buf[i] ^= buf[i - 2]
+            elif c == 3:
+                for i in range(1, ts):
+                    buf[i] ^= buf[i - 1]
+            out += buf
+        if q > len(r) or q != cp:
+            return None
+        cend = cp + ((n + 7) >> 3 if t == 0 else (n + 3) >> 2)
+        return bytes(out), cend - o
+    except IndexError:
+        return None
+
+
+def wg_tl_encode(data, mode):
+    d = bytes(data)
+    t = mode & 0x0F
+    ts = _WG_TS[t]
+    if not d or len(d) % ts:
+        raise ValueError('Розмір даних має бути кратний %d байтам (розмір тайла).' % ts)
+    n = len(d) // ts
+    if n > 0x10000:
+        raise ValueError('Забагато тайлів.')
+    mb = ts // 8
+
+    def masked(buf):
+        mask = 0
+        lit = bytearray()
+        for i, b in enumerate(buf):
+            if b:
+                mask |= 1 << i
+                lit.append(b)
+        return mask.to_bytes(mb, 'little') + bytes(lit)
+    body = bytearray()
+    codes = []
+    for k in range(n):
+        tile = d[k * ts:(k + 1) * ts]
+        cand = []
+        if t != 0 and not any(tile):
+            cand.append((0, b''))
+        cand.append((1, masked(tile)))
+        e2 = bytearray(tile)
+        for g in range(0, ts, 16):
+            for i in range(g + 2, g + 16):
+                e2[i] = tile[i] ^ tile[i - 2]
+        cand.append((2, masked(e2)))
+        if t != 0:
+            if mode < 0x10:
+                cand.append((3, tile))
+            else:
+                e3 = bytes([tile[0]] + [tile[i] ^ tile[i - 1] for i in range(1, ts)])
+                cand.append((3, masked(e3)))
+        c, b = min(cand, key=lambda x: len(x[1]))
+        codes.append(c)
+        body += b
+    cb = bytearray()
+    if t == 0:
+        for k in range(0, n, 8):
+            v = 0
+            for j, c in enumerate(codes[k:k + 8]):
+                if c == 1:
+                    v |= 1 << j
+            cb.append(v)
+    else:
+        for k in range(0, n, 4):
+            v = 0
+            for j, c in enumerate(codes[k:k + 4]):
+                v |= c << 2 * j
+            cb.append(v)
+    off = 5 + len(body)
+    if off > 0xFFFF:
+        raise ValueError('Стиснені дані задовгі (понад 64 КБ).')
+    return bytes((mode,)) + struct.pack('<HH', n & 0xFFFF, off) + bytes(body) + bytes(cb)
+
+
+def _wg_hi(off):
+    return 0xC00000 | off
+
+
+def wg_scan(rom):
+    r = bytes(rom)
+    if not snes_is_hirom(r):
+        return []
+    hdr = snes_copier_header(r)
+    b = r[hdr:] if hdr else r
+    res = []
+    m = _WG_DEC.search(b)
+    t = _WG_TAB.search(b) if m else None
+    if t:
+        base = t.start() & ~0xFFFF
+        lo, hi = base + 0x8000, min(len(b), base + 0x10000) - 5
+        best = []
+        i = lo
+        while i < hi:
+            run = []
+            j = i
+            while j < hi:
+                sz = b[j] | b[j + 1] << 8
+                bk = b[j + 4]
+                if bk < 0xC0 or not sz:
+                    break
+                o = (b[j + 2] | b[j + 3] << 8 | bk << 16) & 0x3FFFFF
+                if o >= len(b):
+                    break
+                x = wg_lz_decode(b, o)
+                if not x or len(x[0]) != sz:
+                    break
+                run.append((j, o, x))
+                j += 5
+            if len(run) > len(best):
+                best = run
+            i = j + 5 if run else i + 1
+        if len(best) >= 4:
+            seen = {}
+            for j, o, x in best:
+                seen.setdefault(o, [x, []])[1].append(hdr + j)
+            for o in sorted(seen):
+                x, ps = seen[o]
+                res.append([hdr + o, len(x[0]), x[1], 'wglz', {'tab': tuple(ps)}])
+    sp = _WG_SPR.search(b)
+    if sp:
+        refs = {}
+        hits = []
+        ents = [sp.start()]
+        if sp.start() < 0x10000:
+            # переходи-«трампліни» JML на розпаковувач (Magical Quest 3: JSL $80FE54 → JML $80A8FA)
+            for bb in (0xC0, 0x80):
+                j = b'\x5c' + bytes((sp.start() & 0xFF, sp.start() >> 8, bb))
+                i = b.find(j, 0, 0x10000)
+                while i >= 0:
+                    ents.append(i)
+                    i = b.find(j, i + 1, 0x10000)
+        for ent in ents:
+            for bb in (0xC0, 0x80) if ent < 0x10000 else (0xC0,):
+                a = bb << 16 | ent
+                call = b'\x22' + bytes((a & 0xFF, a >> 8 & 0xFF, a >> 16))
+                i = b.find(call)
+                while i >= 0:
+                    hits.append(i)
+                    i = b.find(call, i + 1)
+        for i in sorted(hits):
+            p = i + 4
+            bk = b[p + 2]
+            if bk >= 0xC0:
+                o = (b[p] | b[p + 1] << 8 | bk << 16) & 0x3FFFFF
+                if o < len(b):
+                    refs.setdefault(o, []).append(hdr + p)
+        if _WG_SCR.search(b):
+            # Magical Quest 3: команди скриптів $2A/$2B [адреса 3][куди 3 (банк $7E/$7F)] —
+            # розпакування в буфер WRAM
+            for m in _re.finditer(rb'[\x2a\x2b](...)(..[\x7e\x7f])', b, _re.S):
+                s3 = m.group(1)
+                if s3[2] < 0x80 or (s3[2] < 0xC0 and s3[1] < 0x80):
+                    continue
+                o = (s3[2] & 0x3F) << 16 | s3[0] | s3[1] << 8
+                if o >= len(b) or hdr + m.start() + 1 in refs.get(o, ()):
+                    continue
+                x = wg_sz_decode(b, o) if b[o] == 0x20 else wg_tl_decode(b, o)
+                if x and len(x[0]) >= 32:
+                    refs.setdefault(o, []).append(hdr + m.start() + 1)
+        blocks = {}
+        for o, ps in refs.items():
+            x = wg_sz_decode(b, o) if b[o] == 0x20 else wg_tl_decode(b, o)
+            if x and x[0]:
+                blocks[o] = (x, 'wgsz' if b[o] == 0x20 else 'wgtl', ps)
+        if blocks:
+            # тайли без знайденого виклику в проміжках між відомими блоками (лише на місці)
+            ks = sorted(blocks)
+            ends = sorted((o, o + blocks[o][0][1]) for o in ks)
+            for (a0, e0), (a1, _) in zip(ends, ends[1:]):
+                if a1 - e0 > 0x4000:
+                    continue
+                o = e0
+                while o < a1 - 5:
+                    if b[o] in (0x01, 0x02, 0x11, 0x12):
+                        x = wg_tl_decode(b, o)
+                        if x and o + x[1] <= a1 and len(x[0]) >= 1024:
+                            blocks[o] = (x, 'wgtl', [])
+                            o += x[1]
+                            continue
+                    o += 1
+            for o in sorted(blocks):
+                x, k, ps = blocks[o]
+                meta = {'refs': tuple(ps)}
+                if k == 'wgtl':
+                    meta['mode'] = b[o]
+                res.append([hdr + o, len(x[0]), x[1], k, meta])
+    res.sort()
+    out = []
+    end = -1
+    for e in res:
+        if e[0] >= end:
+            out.append(e)
+            end = e[0] + e[2]
+    return out
+
+
+def wg_unpack(rom, e):
+    f = {'wglz': wg_lz_decode, 'wgsz': wg_sz_decode, 'wgtl': wg_tl_decode}[e[3]]
+    return f(rom, e[0])
+
+
+class CapcomWGFmt(Fmt):
+    """War of the Gems: адреси блоків — у таблиці або в параметрах виклику, тож блок можна переносити."""
+    SNES_POINTERS = True
+    WARN_BIGGER = True
+
+    def _m(self, e):
+        return e[4] if len(e) > 4 and isinstance(e[4], dict) else {}
+
+    def pointers(self, app, e):
+        m = self._m(e)
+        return list(m.get('tab', ())) + list(m.get('refs', ()))
+
+    def target_problem(self, dlg, tgt):
+        if tgt != dlg.entry[0] and not self.pointers(None, dlg.entry):
+            return ('Вказівника на блок не знайдено: замінити можна лише на тому ж місці.', True)
+        if tgt >= 0x400000:
+            return ('Блок має лежати в перших 4 МБ ROM.', True)
+        return None
+
+    def update_tables(self, app, entry, blob, data_len):
+        if entry[3] == 'wglz' and data_len:
+            for p in self._m(entry).get('tab', ()):
+                struct.pack_into('<H', app.rom, p, data_len & 0xFFFF)
+
+    def repoint(self, app, entry, target, ptrs):
+        a = _wg_hi(target - snes_copier_header(app.rom))
+        m = self._m(entry)
+        n = 0
+        for p in m.get('tab', ()):
+            if p in ptrs:
+                app.rom[p + 2:p + 5] = bytes((a & 0xFF, a >> 8 & 0xFF, a >> 16))
+                n += 1
+        for p in m.get('refs', ()):
+            if p in ptrs:
+                app.rom[p:p + 3] = bytes((a & 0xFF, a >> 8 & 0xFF, a >> 16))
+                n += 1
+        if target != entry[0] and n == len(self.pointers(app, entry)):
+            # старий блок більше ніхто не читає — затираємо, щоб сканер не показував його вдруге
+            app.rom[entry[0]:entry[0] + entry[2]] = b'\xff' * entry[2]
+        return n
+
+    def reprobe(self, app, e):
+        x = wg_unpack(app.rom, e)
+        return [e[0], len(x[0]), x[1], e[3], e[4]] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        x = wg_unpack(app.rom, [target] + list(entry[1:]))
+        return [[target, len(x[0]), x[1], entry[3], entry[4]]] if x else []
+
+
+# =====================================================================
+#  Super Street Fighter II (SNES, HiROM): групи по 16 байтів. Байт 15h — 16 байтів як є; інакше
+#  [байт заповнення][маска 16 біт, старший біт першим]: біт 1 — наступний байт як є, 0 — заповнення.
+#  Розмір (u16) задає гра; розпаковується ціла кількість груп. Банк із бітами 6–7 = 0 — стиснено.
+#  Джерела: списки завантаження (таблиця вказівників на записи [розмір][VRAM][адреса (3)]), пари
+#  таблиць [розмір] / [адреса (3)] у коді та безпосередні значення (LDA #розмір / STA $00 / …).
+#  Лише заміна на місці (розмір і адреса записані в таблицях гри).
+# =====================================================================
+_SF_SIG = _re.compile(rb'\xb7\x18\xc9\x15\xf0.\x85\x04\xc8\xb7\x18\x85\x06\xc8\xb7\x18\x85\x07', _re.S)
+
+
+def sf_decode(r, o, n):
+    """(дані, довжина блоку) або None."""
+    if not 0 < n <= 0x10000:
+        return None
+    out = bytearray()
+    q = o
+    L = len(r)
+    while n > 0:
+        if q >= L:
+            return None
+        c = r[q]
+        if c == 0x15:
+            if q + 17 > L:
+                return None
+            out += r[q + 1:q + 17]
+            q += 17
+        else:
+            if q + 3 > L:
+                return None
+            m = r[q + 1] << 8 | r[q + 2]
+            q += 3
+            k = bin(m).count('1')
+            if q + k > L:
+                return None
+            for b in range(15, -1, -1):
+                if m >> b & 1:
+                    out.append(r[q])
+                    q += 1
+                else:
+                    out.append(c)
+        n -= 16
+    return bytes(out), q - o
+
+
+def sf_encode(data, meta=None):
+    data = bytes(data)
+    n = (meta or {}).get('n', len(data))
+    g = (n + 15) // 16
+    if len(data) != g * 16:
+        raise ValueError('Розмір даних має лишитися %d байтів.' % (g * 16))
+    out = bytearray()
+    for i in range(0, len(data), 16):
+        blk = data[i:i + 16]
+        cnt = _Counter(b for b in blk if b != 0x15)
+        k = 0
+        for b in blk:                          # як в оригіналі: найчастіший, з рівних — перший
+            if b != 0x15 and cnt[b] > k:
+                f, k = b, cnt[b]
+        if k >= 3:
+            m = 0
+            lit = bytearray()
+            for j, b in enumerate(blk):
+                if b != f:
+                    m |= 1 << (15 - j)
+                    lit.append(b)
+            out += bytes((f, m >> 8, m & 255)) + lit
+        else:
+            out += b'\x15' + blk
+    return bytes(out)
+
+
+def sf_scan(rom):
+    r = bytes(rom)
+    if not _SF_SIG.search(r) or not snes_is_hirom(r):
+        return []
+    hdr = snes_copier_header(r)
+    nb = (len(r) - hdr) >> 16
+    found = {}
+
+    def off(bk, a):
+        if bk & 0xC0:
+            return None
+        o = hdr + ((bk & 0x3F) << 16 | a)
+        return o if o < len(r) else None
+
+    def add(bk, a, n, ref, w=1):
+        o = off(bk, a)
+        if o is None or n & 1 or not 16 <= n <= 0x10000:
+            return False
+        x = sf_decode(r, o, n)
+        if not x:
+            return False
+        f = found.setdefault(o, [0, 0, set(), 0])
+        f[0] = max(f[0], n)
+        f[1] = max(f[1], x[1])
+        f[2].add(ref)
+        f[3] += w
+        return True
+
+    def tables(B, ta, sa, marks=()):
+        """Пари таблиць у банку B: адреси (по 3 байти) і розміри (слова); справжні блоки йдуть ланцюжком."""
+        lim = [x for x in marks if x > ta]
+        es = _sf_tab_entries(r, hdr, nb, B, ta, sa, (min(lim) - ta) // 3 if lim else 256)
+        if _sf_chain_ok(es):
+            for bk, a, n, pa, o, c in es:
+                add(bk, a, n, pa, 2)
+
+    # пари таблиць у коді (банк даних — невідомий для коротких адрес: пробуємо всі)
+    longt = []
+    for m in _re.finditer(rb'\xbf(..)(.)\x85\x00', r, _re.S):
+        t = r[m.end():m.end() + 48]
+        q = _re.search(rb'\xbf(..)(.)\x85\x18', t, _re.S)
+        if not q:
+            continue
+        a1 = int.from_bytes(q.group(1), 'little')
+        t2 = t[q.end():q.end() + 24]
+        q2 = any((b'\xbf' + struct.pack('<H', a1 + k) + q.group(2) + b'\x85\x1a') in t2 for k in (0, 2))
+        if not q2 or q.group(2)[0] & 0xC0 != 0xC0 or m.group(2) != q.group(2):
+            continue
+        longt.append((q.group(2)[0] & 0x3F, a1, int.from_bytes(m.group(1), 'little')))
+    for B, ta, sa in longt:          # таблиця адрес закінчується там, де починається інша таблиця
+        tables(B, ta, sa, [x for b2, t2, s2 in longt if b2 == B for x in (t2, s2)])
+    for m in _re.finditer(rb'\xb9(..)\x85\x00\xbd(..)\x85\x18', r, _re.S):
+        sa = int.from_bytes(m.group(1), 'little')
+        ta = int.from_bytes(m.group(2), 'little')
+        if (b'\xbd' + struct.pack('<H', ta + 2) + b'\x85\x1a') not in r[m.end():m.end() + 16]:
+            continue
+        for B in range(nb):
+            tables(B, ta, sa)
+    # списки завантаження: таблиця вказівників на записи [розмір][VRAM][адреса (3)], кінець — непарне слово
+    for m in _re.finditer(rb'\xb9(..)\x85\x10\xb9(..)\x85\x11', r, _re.S):
+        t = int.from_bytes(m.group(1), 'little')
+        if int.from_bytes(m.group(2), 'little') != t + 1:
+            continue
+        best = None
+        for B in range(nb):
+            v = _sf_probe_lists(r, hdr, B, t)
+            if v and (best is None or v[0] > best[0]):
+                best = v + (B,)
+        if best and best[0] >= 2:
+            for bk, a, n, pr in best[1]:
+                add(bk, a, n, pr, 3)
+    # безпосередні значення: LDA #розмір / STA $00 … LDA #адреса / STA $18 … LDA/LDX #банк / STA/STX $1A
+    for m in _re.finditer(rb'\xa9(..)\x85\x00', r, _re.S):
+        t = r[m.end():m.end() + 24]
+        q = _re.match(rb'(?:[^\x22\x60\x6b]{0,6}?)\xa9(..)\x85\x18[^\x22]{0,4}?(?:\xa9(.)\x00\x85\x1a|\xa2(.)\x86\x1a)', t, _re.S)
+        if not q:
+            continue
+        bk = (q.group(2) or q.group(3))[0]
+        if bk & 0xC0 or (bk & 0x3F) >= nb:
+            continue
+        tl = r[m.end() + q.end():m.end() + q.end() + 16]
+        if b'\x22\x67\x08\xc0' not in tl and not _re.search(rb'\x22..[\xc0\x80]', tl, _re.S):
+            continue
+        add(bk, int.from_bytes(q.group(1), 'little'), int.from_bytes(m.group(1), 'little'), m.start())
+    # блоки не перекриваються: лишаємо ті, на які вказує більше надійних джерел
+    keep = []
+    for o in sorted(found, key=lambda o: -found[o][3]):
+        e = o + found[o][1]
+        if all(e <= a or b <= o for a, b in keep):
+            keep.append((o, e))
+    res = []
+    for o, e in sorted(keep):
+        n, c, refs, w = found[o]
+        res.append([o, (n + 15) // 16 * 16, c, 'sf2m', {'n': n}])
+    return res
+
+
+def _sf_tab_entries(r, hdr, nb, B, ta, sa, cnt=256):
+    base = hdr + (B << 16)
+    es = []
+    if ta < sa:
+        cnt = min(cnt, (sa - ta) // 3)          # таблиця розмірів одразу після адрес
+    for i in range(cnt):
+        pa = base + ta + 3 * i
+        ps = base + sa + 2 * i
+        if pa + 3 > len(r) or ps + 2 > len(r):
+            break
+        bk = r[pa + 2]
+        n = r[ps] | r[ps + 1] << 8
+        if bk & 0xC0:
+            if (bk & 0x3F) >= nb:
+                break
+            continue
+        a = r[pa] | r[pa + 1] << 8
+        if (bk & 0x3F) >= nb or n & 1 or not 16 <= n <= 0x10000:
+            break
+        o = hdr + ((bk & 0x3F) << 16 | a)
+        x = sf_decode(r, o, n)
+        if not x:
+            break
+        es.append((bk, a, n, pa, o, x[1]))
+    return es
+
+
+def _sf_chain_ok(es):
+    """Блоки з таблиці лежать ланцюжком (кінець одного — початок іншого) і не перекриваються."""
+    if len(es) < 2:
+        return False
+    st = {e[4] for e in es}
+    sp = sorted({(e[4], e[4] + e[5]) for e in es})
+    if any(a2 < b1 for (a1, b1), (a2, b2) in zip(sp, sp[1:])):
+        return False
+    ch = sum(1 for e in es if e[4] + e[5] in st)
+    return ch >= max(1, len(st) // 2)
+
+
+def _sf_probe_lists(r, hdr, B, t):
+    base = hdr + (B << 16)
+    if base + t + 2 > len(r):
+        return None
+    p0 = r[base + t] | r[base + t + 1] << 8
+    if p0 <= t or (p0 - t) & 1 or (p0 - t) // 2 > 512:
+        return None
+    ents = []
+    bad = 0
+    for i in range((p0 - t) // 2):
+        p = r[base + t + 2 * i] | r[base + t + 2 * i + 1] << 8
+        if p < 0x8000:
+            continue
+        q = base + p
+        for j in range(64):
+            if q + 7 > len(r):
+                break
+            n = r[q] | r[q + 1] << 8
+            if n & 1:
+                break
+            bk = r[q + 6]
+            if not bk & 0xC0:
+                o = hdr + ((bk & 0x3F) << 16 | r[q + 4] | r[q + 5] << 8)
+                x = sf_decode(r, o, n) if 16 <= n <= 0x10000 and not n & 15 and o < len(r) else None
+                if x:
+                    ents.append((bk, r[q + 4] | r[q + 5] << 8, n, q + 4, o, x[1]))
+                else:
+                    bad += 1
+            q += 7
+    if bad > len(ents) // 8:
+        return None
+    sp = sorted({(e[4], e[4] + e[5]) for e in ents})
+    if any(a2 < b1 for (a1, b1), (a2, b2) in zip(sp, sp[1:])):
+        return None                            # справжні блоки не перекриваються
+    return (len(ents), [e[:4] for e in ents])
+
+
+class CapcomSFFmt(Fmt):
+    """Super Street Fighter II: адреса й розмір блоку — у таблицях гри, лише заміна на місці."""
+    WARN_BIGGER = True
+
+    def in_place(self, dlg):
+        return True
+
+    def in_place_err(self, dlg):
+        return 'адресу й розмір блоку записано в таблицях гри.'
+
+    def go_check(self, dlg, tgt, blob):
+        e = dlg.entry
+        if tgt != e[0]:
+            return ('Не можна перенести', 'Адресу й розмір блоку записано в таблицях гри: '
+                    'блок можна замінити лише на тому ж місці.')
+        if len(blob) > e[2]:
+            return ('Не поміщається', 'Стиснені дані на %d байт довші за оригінальний блок, а перенести його не можна.'
+                    % (len(blob) - e[2]))
+        return None
+
+    def reprobe(self, app, e):
+        x = sf_decode(app.rom, e[0], e[4]['n'])
+        return [e[0], len(x[0]), x[1], 'sf2m', e[4]] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        x = sf_decode(app.rom, target, entry[4]['n'])
+        return [[target, len(x[0]), x[1], 'sf2m', entry[4]]] if x else []
+
+
+def scan_full(rom, platform, opt):
+    if platform == 'snes':
+        return cap8_scan(rom) + cff3_scan(rom)
+    if platform == 'gb':
+        return _gbcap_scan(rom, opt)
+    return []
+
+
+def scan_tables(rom, platform):
+    if platform == 'snes':
+        return mmx_scan(rom) + capsnes_scan(rom) + bofm_scan(rom) + bof2_scan(rom) + dc_scan(rom) + ff2_scan(rom) + wg_scan(rom) + sf_scan(rom)
+    if platform == 'gb':
+        return oosz_scan(rom) + dwrl_scan(rom)
+    if platform in ('gba', 'nds'):
+        return capcom_scan(rom)
+    return []
+
+
+def unpack(rom, e):
+    f = e[3]
+    if f in ('dcbg', 'dcsp'):
+        return dc_unpack(rom, e)
+    if f == 'cff2':
+        return ff2_decompress(rom, e[0])
+    if f in ('wglz', 'wgsz', 'wgtl'):
+        return wg_unpack(rom, e)
+    if f == 'capcom':
+        return capcom_decompress(rom, e[0], e[1])
+    if f == 'mmx':
+        return mmx_decompress(rom, e[0], e[1])
+    if f == 'bofm':
+        return bofm_decompress(rom, e[0], e[1])
+    if f == 'bof2':
+        tab, idx = e[4][0], e[4][1]
+        return bof2_decompress(rom, e[0], e[1], bool(rom[tab + idx * 5 + 2] & 0x40))
+    if f == 'cap8':
+        return cap8_decompress(rom, e[0], e[1])
+    if f == 'gbcap':
+        return gbcap_decompress(rom, e[0])
+    if f == 'oosz':
+        return oosz_decompress(rom, e) if len(e) > 4 and isinstance(e[4], tuple) else None
+    if f == 'dwrl':
+        return dwrl_decompress(rom, e[0])
+    if f == 'cff3':
+        return cff3_decompress(rom, e[0])
+    if f == 'sf2m':
+        return sf_decode(rom, e[0], e[4]['n'])
+    return None
+
+
+def pack(data, kind, meta):
+    if kind in ('dcbg', 'dcsp'):
+        return dc_encode(data)
+    if kind == 'cff2':
+        return ff2_compress(data, (meta or {}).get('junk'))
+    if kind == 'wglz':
+        return wg_lz_encode(data)
+    if kind == 'wgsz':
+        return wg_sz_encode(data)
+    if kind == 'wgtl':
+        return wg_tl_encode(data, (meta or {}).get('mode', 0x11))
+    if kind == 'capcom':
+        return capcom_compress(data)
+    if kind == 'mmx':
+        return mmx_compress(data)
+    if kind == 'bofm':
+        return bofm_compress(data)
+    if kind == 'bof2':
+        return bof2_compress(data)[0]
+    if kind == 'cap8':
+        return cap8_compress(data)
+    if kind == 'gbcap':
+        return gbcap_compress(data)
+    if kind == 'oosz':
+        return oosz_compress(data)
+    if kind == 'dwrl':
+        return dwrl_compress(data)
+    if kind == 'cff3':
+        return cff3_compress(data)
+    if kind == 'sf2m':
+        return sf_encode(data, meta)
+    raise ValueError(kind)
+
+
+def probe_block(rom, off, kind, max_size, strict):
+    if kind == 'gbcap':
+        r = gbcap_decompress(rom, off, max_size)
+        return (len(r[0]), r[1]) if r else None
+    if kind == 'cff3':
+        r = cff3_decompress(rom, off)
+        return (len(r[0]), r[1]) if r else None
+    return None
+
+
+BEHAVIORS = {'capcom': CapcomTableFmt, 'mmx': CapcomTableFmt, 'bofm': CapcomBoFFmt, 'bof2': CapcomBoFFmt,
+             'cap8': Capcom8Fmt, 'gbcap': CapcomGBFmt, 'oosz': CapcomOraFmt, 'dwrl': CapcomDWFmt,
+             'cff3': CapcomFF3Fmt, 'dcbg': CapcomDCFmt, 'dcsp': CapcomDCFmt, 'cff2': CapcomFF2Fmt,
+             'wglz': CapcomWGFmt, 'wgsz': CapcomWGFmt, 'wgtl': CapcomWGFmt, 'sf2m': CapcomSFFmt}

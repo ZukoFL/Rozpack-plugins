@@ -1,0 +1,882 @@
+# -*- coding: utf-8 -*-
+"""Плагін Rozpack. Camelot: Golden Sun і Golden Sun: The Lost Age (GBA) — формати 0, 1, 2 і архів спрайтів;
+Mario Tennis і Mario Golf (GBC) — LZSS.
+
+Інтерфейс плагінів описано в README.txt у цій теці."""
+from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
+
+API = 1
+NAME = 'Camelot (Golden Sun, Mario Tennis GBC, Mario Golf GBC)'
+PLATFORMS = ('gba', 'nds', 'gb')
+ORDER = 80
+FORMATS = {'gsun': 'Camelot LZ', 'gslh': 'Camelot, архів спрайтів', 'cmlz': 'Camelot LZSS (Mario Tennis GBC)',
+           'cmgolf': 'Camelot LZSS (Mario Golf GBC)'}
+
+
+# ---------------------------------------------------------------------------
+#  GBA: Camelot (Golden Sun). Файли гри — у таблиці вказівників (її адресу дає функція «взяти файл»).
+#  Перший байт стисненого файлу — формат:
+#    0 — LZ з бітовим потоком (біти від молодшого): «1» + 8 біт — байт; «0» + код довжини (2…137)
+#        + відстань: «1» + 5 біт (1…32) або «0» + N біт (+33), N залежить від уже розпакованого;
+#    1 — LZ з байтами прапорців (від старшого біта): 0 — байт; 1 — [lo][d]: відстань 12 біт,
+#        довжина (lo & 15) + 1, при 0 — ще байт + 17; відстань 0 — кінець;
+#    2 — як 0, але байти кодуються двома півбайтами через список «перемістити на початок».
+#  Архів спрайтів: таблиця 16-бітних зсувів, кожен шматок — формат 1 без байта формату.
+# ---------------------------------------------------------------------------
+_GSUN_SIG = bytes.fromhex('e0422de90120d0e4000052e3')
+
+_GSUN_GETFILE = bytes.fromhex('014b800018587047')
+
+class _GsBits:
+    __slots__ = ('r', 'p', 'buf', 'n')
+
+    def __init__(self, rom, p):
+        self.r = rom
+        self.p = p
+        self.buf = 0
+        self.n = 0
+
+    def get(self, k):
+        while self.n < k:
+            self.buf |= self.r[self.p] << self.n
+            self.p += 1
+            self.n += 8
+        v = self.buf & ((1 << k) - 1)
+        self.buf >>= k
+        self.n -= k
+        return v
+
+def _gs_lzbits(rom, p, mtf, lim=0x40000):
+    b = _GsBits(rom, p)
+    o = bytearray()
+    lst = list(range(16))
+    while True:
+        if b.get(1):
+            if not mtf:
+                o.append(b.get(8))
+            else:
+                w = 2 if b.get(1) else (3 if b.get(1) else 4)
+                i1 = b.get(w)
+                i2 = b.get(w)
+                lo = lst.pop(i1)
+                lst.insert(0, lo)
+                hi = lst.pop(i2)
+                lst.insert(0, hi)
+                o.append(lo | hi << 4)
+            if len(o) > lim:
+                return None
+            continue
+        if not b.get(1):
+            L = 2
+        elif not b.get(1):
+            L = 3
+        elif not b.get(1):
+            L = 4
+        elif not b.get(1):
+            L = 5
+        elif not b.get(1):
+            L = 7 if b.get(1) else 6
+        else:
+            x = b.get(2)
+            if x:
+                L = x + 7
+            else:
+                x = b.get(7)
+                if not x:
+                    return bytes(o), b.p
+                L = x + 10
+        if b.get(1):
+            d = b.get(5) + 1
+        else:
+            rel = len(o) - 0x21
+            d = b.get(12 if rel < 0 or rel >= 0x800 else rel.bit_length()) + 0x21
+        if d > len(o):
+            return None
+        for _ in range(L):
+            o.append(o[-d])
+        if len(o) > lim:
+            return None
+
+def _gs_lzbyte(rom, p, lim=0x40000):
+    o = bytearray()
+    q = p
+    while True:
+        f = rom[q]
+        q += 1
+        for k in range(7, -1, -1):
+            if not f >> k & 1:
+                o.append(rom[q])
+                q += 1
+            else:
+                b1 = rom[q]
+                d = (b1 & 0xF0) << 4 | rom[q + 1]
+                q += 2
+                L = (b1 & 15) + 1
+                if L == 1:
+                    if not d:
+                        return bytes(o), q
+                    L = rom[q] + 0x11
+                    q += 1
+                if not d or d > len(o):
+                    return None
+                for _ in range(L):
+                    o.append(o[-d])
+            if len(o) > lim:
+                return None
+
+def gsun_stream(rom, p):
+    try:
+        f = rom[p]
+        if f == 1:
+            return _gs_lzbyte(rom, p + 1)
+        if f in (0, 2):
+            return _gs_lzbits(rom, p + 1, f == 2)
+    except IndexError:
+        pass
+    return None
+
+def gsun_decompress(rom, e):
+    try:
+        r = _gs_lzbyte(rom, e[0]) if e[3] == 'gslh' else gsun_stream(rom, e[0])
+    except IndexError:
+        r = None
+    return (r[0], r[1] - e[0]) if r else None
+
+def _gs_matches(d, maxlen, short_max=0, maxdist=0x1020):
+    """Для кожної позиції: (найдовший збіг, відстань) і, якщо short_max, найкращий збіг з відстанню ≤ short_max."""
+    n = len(d)
+    heads = {}
+    best = [(0, 0)] * n
+    bshort = [(0, 0)] * n
+    for i in range(n):
+        if i + 2 <= n:
+            key = d[i:i + 2]
+            lst = heads.get(key)
+            bl = bd = sl = sd = 0
+            if lst:
+                tried = 0
+                for k in reversed(lst):
+                    dist = i - k
+                    if dist > maxdist:
+                        break
+                    mx = min(maxlen, n - i)
+                    tried += 1
+                    if tried >= 8192:
+                        break
+                    # швидке відсіювання: кандидат, що не продовжує найкращий збіг, його не поб'є
+                    need = sl if (short_max and dist <= short_max) else bl
+                    if bl >= 2 and need >= 2 and need < mx and d[k + need] != d[i + need] and (not short_max or dist > short_max or sl >= bl):
+                        continue
+                    L = 2
+                    while L < mx and d[k + L] == d[i + L]:
+                        L += 1
+                    if L > bl:
+                        bl, bd = L, dist
+                    if short_max and dist <= short_max and L > sl:
+                        sl, sd = L, dist
+                    if L == mx and (not short_max or sl == mx or dist > short_max):
+                        break
+                best[i] = (bl, bd)
+                bshort[i] = (sl, sd)
+            heads.setdefault(key, []).append(i)
+    return best, bshort
+
+def _gs_lencost(L):
+    if L <= 5:
+        return L
+    if L <= 7:
+        return 7
+    if L <= 10:
+        return 8
+    return 15
+
+def _gs_longw(pos):
+    rel = pos - 0x21
+    return 12 if rel < 0 or rel >= 0x800 else rel.bit_length()
+
+def _gs_pack_bits(d, mtf):
+    n = len(d)
+    best, bshort = _gs_matches(d, 137, 32)
+    litc = [9] * n
+    for _pass in range(2 if mtf else 1):
+        cost = [0] * (n + 1)
+        ch = [None] * (n + 1)
+        for i in range(n - 1, -1, -1):
+            c = cost[i + 1] + litc[i]
+            pick = None
+            sl, sd = bshort[i]
+            for L in range(2, sl + 1):
+                cc = cost[i + L] + _gs_lencost(L) + 6
+                if cc < c:
+                    c, pick = cc, (L, sd)
+            bl, bd = best[i]
+            if bd > 32:
+                w = _gs_longw(i)
+                if bd - 0x21 < (1 << w):
+                    for L in range(2, bl + 1):
+                        cc = cost[i + L] + _gs_lencost(L) + 1 + w
+                        if cc < c:
+                            c, pick = cc, (L, bd)
+            cost[i] = c
+            ch[i] = pick
+        if mtf and _pass == 0:
+            # реальна ціна байтів за списком «на початок» уздовж знайденого шляху
+            lst = list(range(16))
+            i = 0
+            while i < n:
+                if ch[i] is None:
+                    v = d[i]
+                    i1 = lst.index(v & 15)
+                    lst.insert(0, lst.pop(i1))
+                    i2 = lst.index(v >> 4)
+                    lst.insert(0, lst.pop(i2))
+                    m = max(i1, i2)
+                    litc[i] = 6 if m < 4 else (9 if m < 8 else 11)
+                    i += 1
+                else:
+                    i += ch[i][0]
+    out = bytearray()
+    acc = 0
+    na = 0
+
+    def put(v, k):
+        nonlocal acc, na
+        acc |= v << na
+        na += k
+        while na >= 8:
+            out.append(acc & 255)
+            acc >>= 8
+            na -= 8
+
+    lst = list(range(16))
+    i = 0
+    while i < n:
+        if ch[i] is None:
+            v = d[i]
+            put(1, 1)
+            if not mtf:
+                put(v, 8)
+            else:
+                i1 = lst.index(v & 15)
+                lst.insert(0, lst.pop(i1))
+                i2 = lst.index(v >> 4)
+                lst.insert(0, lst.pop(i2))
+                m = max(i1, i2)
+                if m < 4:
+                    put(1, 1)
+                    w = 2
+                elif m < 8:
+                    put(2, 2)
+                    w = 3
+                else:
+                    put(0, 2)
+                    w = 4
+                put(i1, w)
+                put(i2, w)
+            i += 1
+            continue
+        L, dist = ch[i]
+        put(0, 1)
+        if L <= 5:
+            put((1 << (L - 2)) - 1, L - 1)          # L-2 одиниць і нуль
+        elif L <= 7:
+            put(0b11111 >> 1 | 0, 4)                 # 1111
+            put(0, 1)
+            put(L - 6, 1)
+        elif L <= 10:
+            put(0b11111, 5)
+            put(L - 7, 2)
+        else:
+            put(0b11111, 5)
+            put(0, 2)
+            put(L - 10, 7)
+        if dist <= 32 and L <= bshort[i][0] and dist == bshort[i][1]:
+            put(1, 1)
+            put(dist - 1, 5)
+        else:
+            put(0, 1)
+            put(dist - 0x21, _gs_longw(i))
+        i += L
+    put(0, 1)
+    put(0b11111, 5)
+    put(0, 2)
+    put(0, 7)
+    if na:
+        out.append(acc & 255)
+    return bytes(out)
+
+def _gs_pack_byte(d):
+    n = len(d)
+    best, _ = _gs_matches(d, 272, 0, 0xFFF)
+    cost = [0] * (n + 1)
+    ch = [None] * (n + 1)
+    for i in range(n - 1, -1, -1):
+        c = cost[i + 1] + 9
+        pick = None
+        bl, bd = best[i]
+        if bd <= 0xFFF:
+            for L in range(2, bl + 1):
+                cc = cost[i + L] + (17 if L <= 16 else 25)
+                if cc < c:
+                    c, pick = cc, L
+        cost[i] = c
+        ch[i] = pick
+    out = bytearray()
+    i = 0
+    fpos = -1
+    bit = 0
+    while True:
+        if bit == 0:
+            fpos = len(out)
+            out.append(0)
+            bit = 8
+        bit -= 1
+        if i >= n:
+            out[fpos] |= 1 << bit
+            out += b'\x00\x00'
+            return bytes(out)
+        L = ch[i]
+        if L is None:
+            out.append(d[i])
+            i += 1
+        else:
+            dist = best[i][1]
+            out[fpos] |= 1 << bit
+            if L <= 16:
+                out += bytes(((dist >> 4) & 0xF0 | (L - 1), dist & 255))
+            else:
+                out += bytes(((dist >> 4) & 0xF0, dist & 255, L - 0x11))
+            i += L
+
+def gsun_compress(data, fmt_, meta=None):
+    d = bytes(data)
+    if not d:
+        raise ValueError('Порожні дані.')
+    if fmt_ == 'gslh':
+        return _gs_pack_byte(d)
+    f = meta.get('f', 1) if isinstance(meta, dict) else 1
+    if f == 1:
+        return b'\x01' + _gs_pack_byte(d)
+    return bytes((f,)) + _gs_pack_bits(d, f == 2)
+
+def gsun_scan(rom):
+    rom = bytes(rom)
+    n = len(rom)
+    if _GSUN_SIG not in rom[:0x100000]:
+        return []
+    g = rom.find(_GSUN_GETFILE, 0, 0x100000)
+    if g < 0:
+        return []
+    lit = ((g + 4) & ~3) + 4      # LDR R3,[PC,#4]
+    tab = int.from_bytes(rom[lit:lit + 4], 'little') - 0x08000000
+    if not 0 <= tab < n - 4:
+        return []
+    files = []
+    i = tab
+    while i + 4 <= n:
+        w = int.from_bytes(rom[i:i + 4], 'little')
+        if w and not 0x08000000 <= w < 0x08000000 + n:
+            break
+        if w:
+            files.append(w - 0x08000000)
+        i += 4
+        if len(files) > 8192:
+            break
+    starts = sorted(set(files) | {tab})
+    nxt = {a: b for a, b in zip(starts, starts[1:] + [n])}
+    found = {}
+    raw = []
+    for t in sorted(set(files)):
+        r = gsun_stream(rom, t) if rom[t] <= 2 else None
+        if r and len(r[0]) >= 16 and r[1] <= nxt[t] + 4:
+            found[t] = [t, len(r[0]), r[1] - t, 'gsun', {'f': rom[t]}]
+        else:
+            raw.append(t)
+    # архіви: таблиця 16-бітних зсувів, кожен шматок — формат 1 без байта формату
+    for t in raw:
+        size = nxt[t] - t
+        h0 = rom[t] | rom[t + 1] << 8
+        if not 4 <= h0 < min(size, 0x2000) or h0 & 1:
+            continue
+        offs = [rom[t + 2 * k] | rom[t + 2 * k + 1] << 8 for k in range(h0 // 2)]
+        if offs != sorted(offs) or offs[-1] >= size:
+            continue
+        got = []
+        for o in sorted(set(offs)):
+            try:
+                r = _gs_lzbyte(rom, t + o)
+            except IndexError:
+                r = None
+            if r and len(r[0]) >= 16 and r[1] <= nxt[t]:
+                got.append([t + o, len(r[0]), r[1] - t - o, 'gslh', {'arc': t}])
+        if len(got) >= max(2, len(set(offs)) * 4 // 5):
+            for e in got:
+                found[e[0]] = e
+    # інші вказівники на стиснені дані (поза таблицею файлів)
+    a = array('I')
+    a.frombytes(rom[:n & ~3])
+    if sys.byteorder == 'big':
+        a.byteswap()
+    fset = set(files)
+    cand = {}
+    for w in set(a):
+        t = w - 0x08000000
+        if not 0 <= t < n or t in fset or rom[t] > 2:
+            continue
+        r = gsun_stream(rom, t)
+        if r and len(r[0]) >= 64 and r[1] - t < len(r[0]):
+            cand[t] = [t, len(r[0]), r[1] - t, 'gsun', {'f': rom[t]}]
+    ends = {e[0] + e[2] for e in cand.values()} | {e[0] + e[2] for e in found.values()}
+    sts = set(cand) | set(found) | fset
+    for t, e in cand.items():
+        chained = any(e[0] + e[2] + k in sts for k in range(4)) or any(t - k in ends for k in range(4))
+        if e[1] % 32 == 0 or chained:
+            found.setdefault(t, e)
+    res = []
+    last = 0
+    for t in sorted(found):
+        e = found[t]
+        if t < last:
+            continue
+        res.append(e)
+        last = t + e[2]
+    return res
+
+class CamelotArcFmt(Fmt):
+    def in_place(self, dlg):
+        return True
+
+    def in_place_why(self, dlg):
+        return 'зсув шматка записано 16-бітним числом в архіві'
+
+
+# =====================================================================
+#  Підключення до Rozpack
+# =====================================================================
+
+# ---------------------------------------------------------------------------
+#  GBC: Camelot (Mario Tennis). LZSS без заголовка: байт прапорців молодшим бітом уперед,
+#  1 — байт як є, 0 — повтор [lo][hi]: відстань $800 − ((hi >> 5) << 8 | lo) (1…2048),
+#  довжина (hi & $1F) + 3; [00][00] — кінець. Блоки знаходимо за таблицями адрес на початку
+#  банків, за кодом (LD HL/LD DE + CALL розпаковувача) і за таблицями, з яких код бере адресу.
+#  Таблиці Rozpack не переписує — лише заміна на місці.
+# ---------------------------------------------------------------------------
+_CM_SIG = _re.compile(rb'\x2a\x46\x23\xe5\x6f\xb0\x28.\x78\x07\x07\x07\xf6\xf8\x67\x19', _re.S)
+
+
+def cm_decode(r, o, maxo=0x8000):
+    out = bytearray()
+    q = o
+    try:
+        while True:
+            f = r[q]
+            q += 1
+            for b in range(8):
+                if f >> b & 1:
+                    out.append(r[q])
+                    q += 1
+                else:
+                    lo, hi = r[q], r[q + 1]
+                    q += 2
+                    if not (lo | hi):
+                        return bytes(out), q - o
+                    d = 0x800 - ((hi >> 5) << 8 | lo)
+                    if d > len(out):
+                        return None
+                    for i in range((hi & 0x1F) + 3):
+                        out.append(out[-d])
+                if len(out) > maxo:
+                    return None
+    except IndexError:
+        return None
+
+
+def cm_encode(data):
+    d = bytes(data)
+    n = len(d)
+    ml = [0] * n
+    md = [0] * n
+    heads = {}
+    for i in range(n - 2):
+        key = d[i:i + 3]
+        lst = heads.get(key)
+        if lst:
+            lim = min(34, n - i)
+            for s in reversed(lst):
+                dist = i - s
+                if dist > 0x800:
+                    break
+                L = 3
+                while L < lim and d[s + L] == d[i + L]:
+                    L += 1
+                if dist == 0x800 and L == 3:
+                    continue            # [00][00] — це кінець потоку
+                if L > ml[i]:
+                    ml[i], md[i] = L, dist
+                    if L == lim:
+                        break
+        else:
+            lst = heads[key] = []
+        lst.append(i)
+        if len(lst) > 2048:
+            del lst[:1024]
+    cost = [0] * (n + 1)
+    how = [1] * (n + 1)
+    for i in range(n - 1, -1, -1):
+        c, h = 9 + cost[i + 1], 1
+        for L in range(3, ml[i] + 1):
+            if md[i] == 0x800 and L == 3:
+                continue
+            v = 17 + cost[i + L]
+            if v < c:
+                c, h = v, L
+        cost[i], how[i] = c, h
+    out = bytearray()
+    i = 0
+    items = []
+    while i < n:
+        L = how[i]
+        if L == 1:
+            items.append((1, d[i:i + 1]))
+        else:
+            v = 0x800 - md[i]
+            items.append((0, bytes((v & 0xFF, (v >> 8) << 5 | (L - 3)))))
+        i += L
+    items.append((0, b'\x00\x00'))
+    for k in range(0, len(items), 8):
+        grp = items[k:k + 8]
+        out.append(sum(f << j for j, (f, _) in enumerate(grp)))
+        for _, b in grp:
+            out += b
+    return bytes(out)
+
+
+def cm_scan(rom):
+    r = bytes(rom)
+    if not _CM_SIG.search(r, 0, 0x4000):
+        return []
+    m = _CM_SIG.search(r, 0, 0x4000)
+    ent = r.rfind(b'\xf5\xc5\xd5\xd5\x2a\x37\x1f\x4f', 0, m.start())
+    if ent < 0:
+        return []
+    call = bytes((0xCD, ent & 0xFF, ent >> 8))
+    nb = len(r) // 0x4000
+    cache = {}
+
+    def dec(o, mn=16):
+        if o not in cache:
+            x = cm_decode(r, o)
+            cache[o] = x if x and (o & 0x3FFF) + x[1] <= 0x4000 else None
+        x = cache[o]
+        return x if x and len(x[0]) >= mn else None
+
+    def ptr(bk, w):
+        return bk * 0x4000 + w - 0x4000 if bk and 0x4000 <= w < 0x8000 else None
+
+    found = {}
+
+    def add(o):
+        found[o] = cache[o]
+
+    def tab(o0, bk):
+        p = o0
+        miss = 0
+        while p + 2 <= (bk + 1) * 0x4000 and miss < 2:
+            o = ptr(bk, r[p] | r[p + 1] << 8)
+            p += 2
+            if o is not None and dec(o):
+                add(o)
+                miss = 0
+                continue
+            k = 0
+            if o is not None:
+                q = o
+                while q + 2 <= (bk + 1) * 0x4000:
+                    oo = ptr(bk, r[q] | r[q + 1] << 8)
+                    if oo is None or not dec(oo):
+                        break
+                    add(oo)
+                    k += 1
+                    q += 2
+            miss = 0 if k else miss + 1
+    # таблиці на початку банків
+    for b in range(1, nb):
+        base = b * 0x4000
+        k = 0
+        mn = 0x8000
+        while 0x4000 + 2 * k + 2 <= mn:
+            w = r[base + 2 * k] | r[base + 2 * k + 1] << 8
+            if not 0x4000 <= w < 0x8000:
+                break
+            mn = min(mn, w)
+            k += 1
+        for j in range(k):
+            o = ptr(b, r[base + 2 * j] | r[base + 2 * j + 1] << 8)
+            if o is not None and dec(o):
+                add(o)
+    # код
+    for mc in _re.finditer(_re.escape(call), r):
+        i = mc.start()
+        bk = i // 0x4000
+        w = r[max(0, i - 26):i]
+        mm = _re.search(rb'(?:\x21(..)\x11..|\x11..\x21(..))$', w, _re.S)
+        if mm:
+            g = mm.group(1) or mm.group(2)
+            a = g[0] | g[1] << 8
+            o = ptr(bk, a) if bk else (a if a < 0x4000 else None)
+            if o is not None and dec(o, 4):
+                add(o)
+            continue
+        if b'\x2a\x66\x6f' not in w and b'\x2a\x56\x5f' not in w:
+            continue
+        cands = [x.group(1)[0] | x.group(1)[1] << 8 for x in _re.finditer(rb'[\x01\x11\x21](..)', w, _re.S)]
+        cands += [x.group(1)[0] | x.group(2)[0] << 8 for x in _re.finditer(rb'\xc6(.)\x6f\xce(.)', w, _re.S)]
+        for a in cands:
+            o = ptr(bk, a)
+            if o is not None:
+                tab(o, bk)
+    res = []
+    end = 0
+    for o in sorted(found):
+        if o < end:
+            continue
+        x = found[o]
+        res.append([o, len(x[0]), x[1], 'cmlz', {}])
+        end = o + x[1]
+    return res
+
+
+class CamelotGBFmt(Fmt):
+    """Mario Tennis (GBC): адреси блоків у таблицях і коді гри — лише заміна на місці."""
+    WARN_BIGGER = True
+
+    def go_check(self, dlg, tgt, blob):
+        e = dlg.entry
+        if tgt != e[0]:
+            return ('Не можна перенести', 'Гра знаходить ці блоки через свої таблиці й код, які Rozpack не переписує: '
+                    'блок можна замінити лише на тому ж місці.')
+        if len(blob) > e[2]:
+            return ('Не поміщається', 'Стиснені дані на %d байт довші за оригінальний блок, а перенести його не можна.'
+                    % (len(blob) - e[2]))
+        return None
+
+    def reprobe(self, app, e):
+        x = cm_decode(app.rom, e[0])
+        return [e[0], len(x[0]), x[1], e[3], e[4]] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        return []
+
+
+# ---------------------------------------------------------------------------
+#  GBC: Camelot (Mario Golf). Потік без заголовка: байт прапорців (молодший біт першим): 1 — літерал, 0 — пара lo, hi:
+#  довжина (hi & $1F) + 3, відстань $800 - ((hi >> 5) << 8 | lo); пара 00 00 — кінець.
+#  Розпаковувач у банку 0 ($1F2F: HL = потік, DE = куди), дані — у WRAM, звідти HDMA у VRAM.
+#  Блоки знаходяться за таблицями адрес у тому ж банку (щонайменше дві адреси поспіль на коректні
+#  потоки) і за командами LD HL,адреса / LD DE,… / CALL розпаковувача. Лише заміна на місці.
+# ---------------------------------------------------------------------------
+_MG_SIG = bytes.fromhex('2a0f304a3c28e12fc6814f2a1213cb3938')
+_MG_SIG2 = bytes.fromhex('78070707f6f8671978e61f')
+
+
+def mg_decode(r, q, maxo=0x10000):
+    out = bytearray()
+    try:
+        while True:
+            t = r[q]
+            q += 1
+            for k in range(8):
+                if t >> k & 1:
+                    out.append(r[q])
+                    q += 1
+                else:
+                    lo, hi = r[q], r[q + 1]
+                    q += 2
+                    if not lo and not hi:
+                        return bytes(out), q
+                    s = len(out) - (0x800 - ((hi >> 5) << 8 | lo))
+                    if s < 0:
+                        return None
+                    for i in range((hi & 0x1F) + 3):
+                        out.append(out[s + i])
+                if len(out) > maxo:
+                    return None
+    except IndexError:
+        return None
+
+def mg_encode(data):
+    d = bytes(data)
+    N = len(d)
+    chains = {}
+    ml = [0] * N
+    md = [0] * N
+    for i in range(N):
+        if i + 3 <= N:
+            key = d[i:i + 3]
+            ch = chains.get(key)
+            if ch:
+                lim = min(34, N - i)
+                bl = 0
+                cnt = 0
+                for s in reversed(ch):
+                    dist = i - s
+                    if dist > 0x800:
+                        break
+                    cnt += 1
+                    if cnt > 4096:
+                        break
+                    if bl >= 3 and (bl >= lim or d[s + bl] != d[i + bl]):
+                        continue
+                    L = 3
+                    while L < lim and d[s + L] == d[i + L]:
+                        L += 1
+                    if dist == 0x800 and L == 3:
+                        continue
+                    if L > bl:
+                        bl, ml[i], md[i] = L, L, dist
+                        if L == lim:
+                            break
+                ch.append(i)
+            else:
+                chains[key] = [i]
+    INF = 1 << 60
+    cost = [INF] * (N + 1)
+    how = [1] * (N + 1)
+    cost[N] = 0
+    for i in range(N - 1, -1, -1):
+        c = 9 + cost[i + 1]
+        h = 1
+        for L in range(3, ml[i] + 1):
+            if md[i] == 0x800 and L == 3:
+                continue
+            v = 17 + cost[i + L]
+            if v < c:
+                c, h = v, L
+        cost[i] = c
+        how[i] = h
+    out = bytearray()
+    i = 0
+    done = False
+    while not done:
+        fp = len(out)
+        out.append(0)
+        t = 0
+        for k in range(8):
+            if i >= N:
+                out += b'\0\0'
+                done = True
+                break
+            L = how[i]
+            if L == 1:
+                t |= 1 << k
+                out.append(d[i])
+                i += 1
+            else:
+                x = 0x800 - md[i]
+                out += bytes((x & 0xFF, (x >> 8) << 5 | (L - 3)))
+                i += L
+        out[fp] = t
+    return bytes(out)
+
+
+def mg_scan(rom):
+    r = bytes(rom)
+    if r.find(_MG_SIG, 0, 0x4000) < 0 or r.find(_MG_SIG2, 0, 0x4000) < 0:
+        return []
+    import re
+    N = len(r)
+    cache = {}
+
+    def ok(o):
+        if o in cache:
+            return cache[o]
+        v = None
+        if r[o] & 1:
+            x = mg_decode(r, o, 0x4000)
+            if (x and len(x[0]) >= 16 and len(x[0]) % 16 == 0 and (x[1] - 1) // 0x4000 == o // 0x4000
+                    and x[1] - o <= len(x[0]) + 32):
+                v = (len(x[0]), x[1] - o)
+        cache[o] = v
+        return v
+
+    good = {}
+    for b in range(1, N // 0x4000):
+        base = b * 0x4000
+        for par in (0, 1):
+            run = []
+            for i in range(par, 0x3FFF, 2):
+                w = r[base + i] | r[base + i + 1] << 8
+                if 0x4000 <= w < 0x8000 and ok(base + w - 0x4000):
+                    run.append((base + w - 0x4000, base + i))
+                    continue
+                if len(run) >= 2:
+                    for o, p in run:
+                        good.setdefault(o, set()).add(p)
+                run = []
+    # LD HL,потік / LD DE,куди / CALL розпаковувача
+    ent = 0x1F2F if r[0x1F2F:0x1F33] == b'\xf5\xc5\xd5\x18' else None
+    if ent is not None:
+        pat = re.compile(rb'\x21(..)\x11..\xcd' + re.escape(bytes((ent & 0xFF, ent >> 8))), re.S)
+        for m in pat.finditer(r):
+            a = m.group(1)[0] | m.group(1)[1] << 8
+            b = m.start() // 0x4000
+            if b and 0x4000 <= a < 0x8000 and ok(b * 0x4000 + a - 0x4000):
+                good.setdefault(b * 0x4000 + a - 0x4000, set()).add(m.start() + 1)
+    # перекриття: лишаємо блок, на який більше посилань
+    out = []
+    for o in sorted(good):
+        n, c = ok(o)
+        if out and o < out[-1][0] + out[-1][2]:
+            prev = out[-1]
+            if len(good[o]) > len(good[prev[0]]):
+                out[-1] = [o, n, c, 'cmgolf', {}]
+            continue
+        out.append([o, n, c, 'cmgolf', {}])
+    return out
+
+
+class MGFmt(Fmt):
+    WARN_BIGGER = True
+
+    def in_place(self, dlg):
+        return True
+
+    def in_place_why(self, dlg):
+        return 'адреси блоків — у таблицях і коді гри'
+
+    def reprobe(self, app, e):
+        x = mg_decode(app.rom, e[0])
+        return [e[0], len(x[0]), x[1] - e[0], e[3], e[4]] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        return []
+
+
+
+def scan_tables(rom, platform):
+    if platform == 'gb':
+        return cm_scan(rom) + mg_scan(rom)
+    return gsun_scan(rom)
+
+
+def unpack(rom, e):
+    if e[3] == 'cmlz':
+        return cm_decode(rom, e[0])
+    if e[3] == 'cmgolf':
+        x = mg_decode(rom, e[0])
+        return (x[0], x[1] - e[0]) if x else None
+    return gsun_decompress(rom, e)
+
+
+def pack(data, kind, meta):
+    if kind == 'cmlz':
+        return cm_encode(data)
+    if kind == 'cmgolf':
+        data = bytes(data)
+        if not data:
+            raise ValueError('Порожні дані.')
+        return mg_encode(data)
+    return gsun_compress(data, kind, meta)
+
+
+BEHAVIORS = {'gslh': CamelotArcFmt, 'cmlz': CamelotGBFmt, 'cmgolf': MGFmt}

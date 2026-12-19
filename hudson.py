@@ -1,0 +1,1467 @@
+# -*- coding: utf-8 -*-
+"""Плагін Rozpack. Hudson Soft: LZ з кільцем 256 байт (Pokémon Trading Card Game, GBC).
+
+Інтерфейс плагінів описано в README.txt у цій теці."""
+from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
+
+API = 1
+NAME = 'Hudson Soft (Pokémon Trading Card Game 1–2, Felix the Cat, Bomberman GB 3, Super Bomberman, Super Bomberman 5, Super Adventure Island II)'
+PLATFORMS = ('gb', 'snes')
+ORDER = 82
+FORMATS = {'tcgmap': 'Hudson LZ: карта тайлів',
+           'tcgprm': 'Hudson LZ: прохідність карти',
+           'tcgsgb': 'Hudson LZ: рамка й палітри SGB',
+           'fxtl': 'Hudson: тайли з масками рядків (Felix the Cat, Bomberman GB 3)',
+           'sbrl': 'Hudson: повтори з кільця 256 байт (Super Bomberman 5)',
+           'hslz': 'Hudson LZSS (Super Adventure Island II)',
+           'sbtu': 'Hudson: тайли групами з масками (Super Bomberman)',
+           'sbtm': 'Hudson: тайли групами з масками, з маркером (Super Bomberman)'}
+
+
+# =====================================================================
+#  Потік: командний байт (біти від старшого), за ним 8 елементів. Біт 1 — байт як є; біт 0 — копія:
+#  [позиція в кільці 256 байт] і, для першої копії пари, байт довжин: старший ніббл — довжина цієї
+#  копії − 2, молодший — наступної (друга копія пари байта довжин не має). Кільце спершу нульове,
+#  запис у нього починається з $EF. Кінця потоку немає — розмір знає код гри.
+#  Карти тайлів: таблиця гри [lo hi][банк − $20][тайлсет] (адресу таблиці бере LD BC перед
+#  ADD HL,BC / LD C,[HL] …), на запис указує заголовок [ширина][висота][прохідність lo hi][CGB],
+#  розмір = ширина × висота (× 2 для CGB: тайли й атрибути). Прохідність — у тому ж банку, розмір
+#  ((ширина + 1) / 2) × ((висота + 1) / 2). Дані SGB: [u16 розмір][потік] поспіль в одному банку.
+# =====================================================================
+_RING0 = 0xEF
+_TABLE_SIG = _re.compile(rb'\xc5\xf5\x01(..)\x26\x00\x09\x4e\x23\x46\xf1', _re.S)
+_SGB_SIG = bytes.fromhex('2a4f2a47b1c8d5c55d5406c0cd')
+_TABLE2_SIG = _re.compile(rb'\x21(..)\x09\x2a\xc6(.)\x47\x2a\x66\x6f', _re.S)
+
+
+def tcg_decode(r, p, n):
+    """(дані, кінець потоку) або None."""
+    try:
+        ring = bytearray(256)
+        wp = _RING0
+        out = bytearray()
+        bits = cmd = tog = lens = 0
+        q = p
+        while len(out) < n:
+            if not bits:
+                cmd = r[q]
+                q += 1
+                bits = 8
+            bit = cmd & 0x80
+            cmd = (cmd << 1) & 0xFF
+            bits -= 1
+            a = r[q]
+            q += 1
+            if bit:
+                ring[wp] = a
+                wp = (wp + 1) & 0xFF
+                out.append(a)
+                continue
+            s = a
+            if not tog:
+                lens = r[q]
+                q += 1
+                cnt = (lens >> 4) + 2
+            else:
+                cnt = (lens & 15) + 2
+            tog ^= 1
+            for _ in range(cnt):
+                if len(out) >= n:
+                    break
+                v = ring[s]
+                s = (s + 1) & 0xFF
+                ring[wp] = v
+                wp = (wp + 1) & 0xFF
+                out.append(v)
+        return bytes(out), q
+    except IndexError:
+        return None
+
+
+def tcg_encode(data):
+    d = bytes(data)
+    n = len(d)
+    if not n:
+        return b''
+    buf = bytes(256) + d                # кільце до початку — нулі
+    # найдовший збіг для кожної позиції (довжина 2–17, відстань 1–256)
+    best = [(0, 0)] * n
+    pos = {}
+    for j in range(len(buf) - 1):
+        if j >= 256:
+            i = j - 256
+            key = buf[j:j + 2]
+            bl, bd = 0, 0
+            lim = min(17, n - i)
+            if lim >= 2:
+                for c in reversed(pos.get(key, ())):
+                    D = j - c
+                    if D > 256:
+                        break
+                    L = 2
+                    while L < lim and buf[c + L] == buf[j + L]:
+                        L += 1
+                    if L > bl:
+                        bl, bd = L, D
+                        if L == lim:
+                            break
+            best[i] = (bl, bd)
+        pos.setdefault(buf[j:j + 2], []).append(j)
+    INF = 1 << 30
+    cost = [INF] * (n + 1)
+    how = [None] * (n + 1)
+    cost[n] = 0
+    for i in range(n - 1, -1, -1):
+        c = cost[i + 1] + 9
+        h = (1, 0)
+        bl, bd = best[i]
+        for L in range(2, bl + 1):
+            v = cost[i + L] + 13
+            if v < c:
+                c, h = v, (L, bd)
+        cost[i] = c
+        how[i] = h
+    out = bytearray()
+    ci = -1
+    nb = 8
+    tog = 0
+    lpos = -1
+    i = 0
+    while i < n:
+        if nb == 8:
+            ci = len(out)
+            out.append(0)
+            nb = 0
+        L, D = how[i]
+        if D == 0:
+            out[ci] |= 0x80 >> nb
+            out.append(d[i])
+            i += 1
+        else:
+            out.append((i + _RING0 - D) & 0xFF)
+            if not tog:
+                lpos = len(out)
+                out.append((L - 2) << 4)
+            else:
+                out[lpos] |= L - 2
+            tog ^= 1
+            i += L
+        nb += 1
+    return bytes(out)
+
+
+# ---------------------------------------------------------------------
+#  Пошук
+# ---------------------------------------------------------------------
+def _map_table(r):
+    """(адреса таблиці карт, кількість записів, база банку, формат запису) або None.
+    Формат 1 (TCG): [lo hi][банк − база][тайлсет]; формат 2 (TCG2): [банк − база][lo hi][0]."""
+    for m in _TABLE_SIG.finditer(r):
+        a = m.start()
+        bk = a // 0x4000
+        if bk == 0:
+            continue
+        g = m.group(1)[0] | m.group(1)[1] << 8
+        if not 0x4000 <= g < 0x8000:
+            continue
+        t = bk * 0x4000 + g - 0x4000
+        p0 = r[t] | r[t + 1] << 8
+        p1 = r[t + 2] | r[t + 3] << 8
+        if not 0x4000 <= p0 < p1 < 0x8000 or (p1 - p0) % 4:
+            continue
+        return bk * 0x4000 + p0 - 0x4000, (p1 - p0) // 4, bk, 1
+    # TCG2: LD HL,таблиця / ADD HL,BC / LD A,[HL+] / ADD A,база / LD B,A / LD A,[HL+] / LD H,[HL] / LD L,A
+    best = None
+    nb = len(r) // 0x4000
+    for m in _TABLE2_SIG.finditer(r):
+        a = m.start()
+        bk = a // 0x4000
+        g = m.group(1)[0] | m.group(1)[1] << 8
+        base = m.group(2)[0]
+        if bk == 0 or not 0x4000 <= g < 0x8000:
+            continue
+        T = bk * 0x4000 + g - 0x4000
+        k = good = 0
+        while T + 4 * k + 4 <= len(r):
+            b, lo, hi, z = r[T + 4 * k:T + 4 * k + 4]
+            ad = lo | hi << 8
+            bb = (b + base) & 0xFF
+            if z or not 0x4000 <= ad < 0x8000 or not 0 < bb < nb:
+                break
+            h = bb * 0x4000 + ad - 0x4000
+            w, hh, pl, ph, c = r[h:h + 5]
+            perm = pl | ph << 8
+            if not (0 < w <= 64 and 0 < hh <= 64 and c <= 1 and (perm == 0 or 0x4000 <= perm < 0x8000)):
+                break
+            if k < 32:
+                x = tcg_decode(r, h + 5, w * hh * (2 if c else 1))
+                if x and (x[1] == bb * 0x4000 + perm - 0x4000 or x[1] + 5 < len(r) and r[x[1]] == w):
+                    good += 1
+            k += 1
+        if k >= 8 and good >= min(k, 32) * 3 // 4 and (best is None or k > best[1]):
+            best = (T, k, base, 2)
+    return best
+
+
+def _maps(r):
+    """[(адреса заголовка, банк, w, h, perm, cgb, [позиції записів таблиці])]."""
+    t = _map_table(r)
+    if not t:
+        return []
+    T, cnt, tb, fm = t
+    nb = len(r) // 0x4000
+    seen = {}
+    for i in range(cnt):
+        e = T + 4 * i
+        if fm == 1:
+            a = r[e] | r[e + 1] << 8
+            b = (r[e + 2] + tb) & 0xFF
+        else:
+            a = r[e + 1] | r[e + 2] << 8
+            b = (r[e] + tb) & 0xFF
+        if not 0x4000 <= a < 0x8000 or not 0 < b < nb:
+            continue
+        h = b * 0x4000 + a - 0x4000
+        if h in seen:
+            seen[h][6].append(e)
+            continue
+        w, hh, pl, ph, cgb = r[h:h + 5]
+        if not w or not hh or cgb > 1:
+            continue
+        seen[h] = [h, b, w, hh, pl | ph << 8, cgb, [e]]
+    return [tuple(v) for v in seen.values()]
+
+
+def _sgb_blk(r, q, end):
+    if q + 2 > end:
+        return None
+    n = r[q] | r[q + 1] << 8
+    if not n or n % 0x20 or n > 0x1000:
+        return None
+    x = tcg_decode(r, q + 2, n)
+    return (n, x[1]) if x and x[1] <= end else None
+
+
+def _sgb(r):
+    """Ланцюжок [розмір][потік] у банку DecompressSGBData: [(адреса потоку, розмір, довжина)]."""
+    i = r.find(_SGB_SIG)
+    if i < 0x4000:
+        return []
+    base = i // 0x4000 * 0x4000
+    end = base + 0x4000
+
+    def walk(p):
+        res = []
+        q = p
+        while q < end - 2:
+            b = _sgb_blk(r, q, end)
+            if b:
+                res.append((q + 2, b[0], b[1] - q - 2))
+                q = b[1]
+                continue
+            # список вказівників [dw A][dw B], де A — одразу за списком
+            if (r[q] | r[q + 1] << 8) - 0x4000 + base == q + 4:
+                q += 4
+                continue
+            # вирівнювання (00) або залишок після коротшого блоку (FF)
+            k = 1
+            while q + k < end - 2 and r[q + k - 1] in (0, 0xFF):
+                if _sgb_blk(r, q + k, end) or (r[q + k] | r[q + k + 1] << 8) - 0x4000 + base == q + k + 4:
+                    break
+                k += 1
+            if r[q + k - 1] in (0, 0xFF) and q + k < end - 2:
+                q += k
+                continue
+            break
+        return res
+
+    best = []
+    p = base
+    while p < end - 2:
+        if _sgb_blk(r, p, end):
+            w = walk(p)
+            if len(w) > len(best):
+                best = w
+            if len(w) >= 8:
+                p = w[-1][0] + w[-1][2]
+                continue
+        p += 1
+    return best if len(best) >= 4 else []
+
+
+def tcg_scan(rom):
+    r = bytes(rom)
+    res = []
+    used = set()
+    perms = {}
+    for h, b, w, hh, perm, cgb, refs in _maps(r):
+        n = w * hh * (2 if cgb else 1)
+        x = tcg_decode(r, h + 5, n)
+        if not x or (x[1] - 1) // 0x4000 != h // 0x4000:
+            continue
+        res.append([h + 5, n, x[1] - h - 5, 'tcgmap', {'n': n, 'refs': tuple(refs)}])
+        used.add(h + 5)
+        if perm and 0x4000 <= perm < 0x8000:
+            po = b * 0x4000 + perm - 0x4000
+            pn = ((w + 1) // 2) * ((hh + 1) // 2)
+            perms.setdefault(po, [pn, []])[1].append(h + 2)
+    for po, (pn, prefs) in perms.items():
+        if po in used:
+            continue
+        x = tcg_decode(r, po, pn)
+        if not x or (x[1] - 1) // 0x4000 != po // 0x4000:
+            continue
+        res.append([po, pn, x[1] - po, 'tcgprm', {'n': pn, 'refs': tuple(prefs)}])
+        used.add(po)
+    for p, n, cl in _sgb(r):
+        if p not in used:
+            res.append([p, n, cl, 'tcgsgb', {'n': n}])
+    res.sort(key=lambda e: e[0])
+    return res
+
+
+# ---------------------------------------------------------------------
+#  Вставка
+# ---------------------------------------------------------------------
+class TcgFmt(Fmt):
+    """Hudson LZ. Розмір даних фіксований (його задає заголовок карти чи поле перед потоком)."""
+    WARN_BIGGER = True
+
+    def _meta(self, e):
+        m = e[4] if len(e) > 4 else None
+        return m if isinstance(m, dict) else {}
+
+    def _refs(self, e):
+        return self._meta(e).get('refs', ())
+
+    def pointers(self, app, e):
+        return list(self._refs(e))
+
+    def dialog_pointers(self, dlg):
+        return list(self._refs(dlg.entry))
+
+    def in_place(self, dlg):
+        return not self._refs(dlg.entry)
+
+    def in_place_err(self, dlg):
+        return 'на нього вказує код гри, не таблиця.'
+
+    def bank_size(self, dlg):
+        return 0x4000
+
+    def rom_limit(self, dlg):
+        return 0x400000, '4 МБ (номер банку — один байт)'
+
+    def _hdr(self, e):
+        return 5 if e[3] == 'tcgmap' else 0
+
+    def _perm(self, app, e):
+        """(адреса, довжина) потоку прохідності карти e або None."""
+        if e[3] != 'tcgmap':
+            return None
+        h = e[0] - 5
+        rom = app.rom
+        w, hh, pl, ph = rom[h:h + 4]
+        a = pl | ph << 8
+        if not 0x4000 <= a < 0x8000:
+            return None
+        po = h // 0x4000 * 0x4000 + a - 0x4000
+        x = tcg_decode(rom, po, ((w + 1) // 2) * ((hh + 1) // 2))
+        return (po, x[1] - po) if x else None
+
+    def _need(self, app, e, n, bank):
+        extra = self._hdr(e)
+        if e[3] == 'tcgmap' and bank != e[0] // 0x4000:
+            pm = self._perm(app, e)
+            if pm:
+                extra += pm[1]
+        return n + extra
+
+    def _bank_free(self, app, bk, e, n):
+        lo, hi = bk * 0x4000, min(len(app.rom), (bk + 1) * 0x4000)
+        if hi - lo < 0x4000:
+            return None
+        z = hi
+        while z > lo and app.rom[z - 1] == 0xFF:
+            z -= 1
+        for x in app.entries:
+            if lo <= x[0] < hi:
+                z = max(z, x[0] + x[2])
+        t = (z + 1 if z > lo else lo) + self._hdr(e)
+        return t if t - self._hdr(e) + self._need(app, e, n, bk) <= hi else None
+
+    def free_target(self, dlg):
+        app, e = dlg.app, dlg.entry
+        if not self._refs(e):
+            return None
+        n = len(dlg.blob())
+        t = self._bank_free(app, e[0] // 0x4000, e, n)
+        if t is None and e[3] == 'tcgmap':
+            for b in range(1, min(len(app.rom) // 0x4000, 0x100)):
+                t = self._bank_free(app, b, e, n)
+                if t is not None:
+                    break
+        return t
+
+    def end_target(self, dlg):
+        app, e = dlg.app, dlg.entry
+        t = self.free_target(dlg)
+        if t is not None or e[3] != 'tcgmap':
+            return t if t is not None else e[0]
+        return len(app.rom) + 5            # новий банк: заголовок, потік, копія прохідності
+
+    def _problem(self, dlg, tgt):
+        app, e = dlg.app, dlg.entry
+        if tgt == e[0]:
+            return None
+        n = len(dlg.blob())
+        bk = tgt // 0x4000
+        hd = self._hdr(e)
+        if bk == 0 or tgt - hd < bk * 0x4000:
+            return 'Блок разом із заголовком (%d байт) має лежати в банку 1 і далі, не раніше %s.' % (
+                hd, hx(max(bk, 1) * 0x4000 + hd))
+        if bk != e[0] // 0x4000 and e[3] != 'tcgmap':
+            return ('Гра шукає цей блок у тому самому банку, що й %s: перенести можна лише в межах банку '
+                    '%02X.' % ('карту' if e[3] == 'tcgprm' else 'код SGB', e[0] // 0x4000))
+        need = self._need(app, e, n, bk)
+        if (tgt - hd + need - 1) // 0x4000 != bk:
+            return 'Блок %sмає лежати в одному банку: не далі %s.' % (
+                'з копією прохідності карти ' if need > n + hd else '', hx(bk * 0x4000 + 0x3FFF))
+        if bk >= 0x100:
+            return 'Номер банку — один байт: блок має лежати в перших 4 МБ.'
+        if tgt - hd < e[0] + e[2] and e[0] - hd < tgt - hd + need:
+            return 'Нове місце перекриває старий блок: оберіть адресу поза ним.'
+        return None
+
+    def target_problem(self, dlg, tgt):
+        p = self._problem(dlg, tgt)
+        return (p, True) if p else None
+
+    def go_check(self, dlg, tgt, blob):
+        p = self._problem(dlg, tgt)
+        if p:
+            return ('Не можна вставити', p)
+        if tgt == dlg.entry[0] and len(blob) > dlg.avail():
+            return ('Не поміщається', 'Стиснені дані довші за оригінальний блок і перезаписали б сусідні дані. '
+                    + ('Вставте блок у вільне місце або в кінець ROM.' if self._refs(dlg.entry)
+                       else 'Перенести його не можна: ' + self.in_place_err(dlg)))
+        return None
+
+    def pre_write(self, app, entry, compressed):
+        # заголовок і прохідність карти читаємо до запису (нове місце могло їх перекрити — тоді
+        # _problem уже відмовив би, але копія надійніша)
+        if entry[3] != 'tcgmap':
+            return None
+        h = entry[0] - 5
+        pm = self._perm(app, entry)
+        return {'hdr': bytes(app.rom[h:h + 5]),
+                'perm': bytes(app.rom[pm[0]:pm[0] + pm[1]]) if pm else None}
+
+    def post_write(self, app, entry, target, state):
+        rom = app.rom
+        if entry[3] == 'tcgmap' and target != entry[0] and state:
+            n = self._meta(entry).get('n', entry[1])
+            x = tcg_decode(rom, target, n)
+            hdr = bytearray(state['hdr'])
+            if target // 0x4000 != entry[0] // 0x4000 and state['perm'] and x:
+                po = x[1]
+                if po + len(state['perm']) > len(rom):
+                    rom.extend(b'\xFF' * (po + len(state['perm']) - len(rom)))
+                rom[po:po + len(state['perm'])] = state['perm']
+                a = po % 0x4000 + 0x4000
+                hdr[2], hdr[3] = a & 0xFF, a >> 8
+            rom[target - 5:target] = hdr
+        n = len(rom)
+        code = rom[0x148]
+        if code < 9 and n > (0x8000 << code):
+            size, c = 0x8000, 0
+            while size < n:
+                size <<= 1
+                c += 1
+            rom.extend(b'\xFF' * (size - n))
+            rom[0x148] = c
+            x = 0
+            for b in rom[0x134:0x14D]:
+                x = (x - b - 1) & 0xFF
+            rom[0x14D] = x
+
+    def repoint(self, app, entry, target, ptrs):
+        rom = app.rom
+        k = 0
+        if entry[3] == 'tcgmap':
+            h = target - 5
+            a = h % 0x4000 + 0x4000
+            tb = _map_table(bytes(rom))
+            base = tb[2] if tb else 0x20
+            fm = tb[3] if tb else 1
+            for p in ptrs:
+                if fm == 1:
+                    rom[p], rom[p + 1] = a & 0xFF, a >> 8
+                    rom[p + 2] = (h // 0x4000 - base) & 0xFF
+                else:
+                    rom[p] = (h // 0x4000 - base) & 0xFF
+                    rom[p + 1], rom[p + 2] = a & 0xFF, a >> 8
+                k += 1
+        else:
+            a = target % 0x4000 + 0x4000
+            for p in ptrs:
+                rom[p], rom[p + 1] = a & 0xFF, a >> 8
+                k += 1
+        if set(self._refs(entry)) <= set(ptrs):
+            # старий запис більше нікому не потрібен — затираємо (разом із заголовком карти),
+            # щоб він не знаходився знову
+            hd = self._hdr(entry)
+            o = entry[0] - hd
+            rom[o:entry[0] + entry[2]] = b'\xFF' * (entry[2] + hd)
+            self._wiped = True
+        return k
+
+    def after_refs(self, app, entry, target, ptrs, data_len, state):
+        w = getattr(self, '_wiped', False)
+        self._wiped = False
+        return ', старий запис затерто байтами FF' if w else ''
+
+
+
+# =====================================================================
+#  Felix the Cat (GB): тайли з масками рядків. Тайл: [маска площини 0][маска площини 1], далі байти
+#  площини 0, потім площини 1: біт k маски (молодший першим) = 1 — новий байт рядка k, 0 — повторити
+#  попередній (перед першим рядком «попередній» — сама маска). Списки завантаження: записи
+#  [банк][джерело lo hi][куди lo hi][кількість тайлів], кінець — FF; на списки вказують таблиці
+#  (номер рівня → список). Деякі блоки мають спільні тайли (кінець одного — початок іншого): такі блоки
+#  переносяться у вільне місце, а не перезаписуються на місці.
+# =====================================================================
+_FX_SIG = bytes.fromhex('1ae0d0131ae0d1130e08f0d047e5cb0830021a13772323')
+_FX_LISTS = _re.compile(rb'\x87\x5f\x16\x00\xfa..\xf5\xcd..\x19\x2a\x66\x6f\x2a\xfe\xff', _re.S)
+
+
+def fx_decode(r, p, cnt):
+    try:
+        out = bytearray()
+        q = p
+        for _ in range(cnt or 256):
+            m = (r[q], r[q + 1])
+            q += 2
+            tile = [0] * 16
+            for pl in (0, 1):
+                a = m[pl]
+                for k in range(8):
+                    if m[pl] >> k & 1:
+                        a = r[q]
+                        q += 1
+                    tile[2 * k + pl] = a
+            out += bytes(tile)
+        return bytes(out), q
+    except IndexError:
+        return None
+
+
+def fx_encode(data):
+    d = bytes(data)
+    if len(d) % 16:
+        d += bytes(16 - len(d) % 16)
+    out = bytearray()
+    for t in range(0, len(d), 16):
+        tile = d[t:t + 16]
+        masks, bodies = [], []
+        for pl in (0, 1):
+            rows = tile[pl::2]
+            best = None
+            for first_new in (True, False):
+                m = 0
+                prev = None
+                body = bytearray()
+                for k in range(8):
+                    if k == 0 and first_new:
+                        m |= 1
+                        body.append(rows[0])
+                    elif k > 0 and rows[k] != rows[k - 1]:
+                        m |= 1 << k
+                        body.append(rows[k])
+                if not first_new and rows[0] != m:
+                    continue                    # без першого байта рядок 0 = сама маска
+                if best is None or len(body) < len(best[1]):
+                    best = (m, body)
+            masks.append(best[0])
+            bodies.append(best[1])
+        out += bytes(masks) + bodies[0] + bodies[1]
+    return bytes(out)
+
+
+def _fx_records(r):
+    """[(позиція запису, банк, джерело, кількість)] з усіх списків."""
+    res = []
+    for m in _FX_LISTS.finditer(r, 0, 0x4000):
+        fn = m.start()
+        sig = bytes((0xCD, fn & 0xFF, fn >> 8))
+        a = r.find(sig, 0, 0x4000)
+        while a >= 0:
+            if a >= 3 and r[a - 3] == 0x21:
+                tab = r[a - 2] | r[a - 1] << 8
+                first = r[tab] | r[tab + 1] << 8 if tab + 2 <= 0x4000 else 0
+                if tab < first < 0x4000 and not (first - tab) % 2:
+                    for i in range((first - tab) // 2):
+                        q = r[tab + 2 * i] | r[tab + 2 * i + 1] << 8
+                        while q < 0x3FFA and r[q] != 0xFF:
+                            bk, sl, sh, _dl, _dh, c = r[q:q + 6]
+                            res.append((q, bk, sl | sh << 8, c))
+                            q += 6
+            a = r.find(sig, a + 1, 0x4000)
+    if res:
+        return res
+    # інші ігри (Bomberman GB 3): списки шукаємо напряму — слово в банку 0 указує на список, у якому
+    # всі записи коректні (банк, джерело в $4000–$7FFF, куди у VRAM, тайли розпаковуються в межах банку)
+    nb = len(r) // 0x4000
+
+    def plist(q):
+        out = []
+        while q + 6 <= 0x4000 and r[q] != 0xFF:
+            bk, sl, sh, dl, dh, c = r[q:q + 6]
+            src, dst = sl | sh << 8, dl | dh << 8
+            if not (0 < bk < nb and 0x4000 <= src < 0x8000 and 0x8000 <= dst < 0xA000 and c):
+                return None
+            x = fx_decode(r, bk * 0x4000 + src - 0x4000, c)
+            if not x or (x[1] - 1) // 0x4000 != bk:
+                return None
+            out.append((q, bk, src, c))
+            q += 6
+            if len(out) > 64:
+                return None
+        return out if out and q < 0x4000 else None
+
+    seen = set()
+    for p in range(0x150, 0x3FFF):
+        w = r[p] | r[p + 1] << 8
+        if 0x150 <= w < 0x4000 and w not in seen:
+            seen.add(w)
+            lst = plist(w)
+            if lst:
+                res += lst
+    return list(dict.fromkeys(res))
+
+
+def fx_scan(rom):
+    r = bytes(rom)
+    if r.find(_FX_SIG) < 0:
+        return []
+    nb = len(r) // 0x4000
+    blocks = {}
+    for q, bk, src, c in _fx_records(r):
+        if not (0 < bk < nb and 0x4000 <= src < 0x8000):
+            continue
+        o = bk * 0x4000 + src - 0x4000
+        x = fx_decode(r, o, c)
+        if not x or (x[1] - 1) // 0x4000 != bk:
+            continue
+        b = blocks.setdefault(o, [0, set()])
+        b[0] = max(b[0], c or 256)
+        b[1].add(q)
+    res = []
+    for o in sorted(blocks):
+        c, refs = blocks[o]
+        x = fx_decode(r, o, c)
+        res.append([o, c * 16, x[1] - o, 'fxtl', {'n': c * 16, 'refs': tuple(sorted(refs))}])
+    return res
+
+
+class FxFmt(Fmt):
+    """Felix the Cat: на блок указують записи списків [банк][адреса] — блок можна перенести в будь-який
+    банк. Блок, що ділить тайли з сусіднім, лише переноситься (інакше зіпсувався б і сусід)."""
+    WARN_BIGGER = True
+
+    def _refs(self, e):
+        m = e[4] if len(e) > 4 and isinstance(e[4], dict) else {}
+        return list(m.get('refs', ()))
+
+    def _shared(self, app, e):
+        return any(x[0] != e[0] and x[3] == 'fxtl' and x[0] < e[0] + e[2] and e[0] < x[0] + x[2]
+                   for x in app.entries)
+
+    def pointers(self, app, e):
+        return self._refs(e)
+
+    def dialog_pointers(self, dlg):
+        return self._refs(dlg.entry)
+
+    def in_place(self, dlg):
+        return not self._refs(dlg.entry)
+
+    def bank_size(self, dlg):
+        return 0x4000
+
+    def rom_limit(self, dlg):
+        return 0x80000, '512 КБ (MBC1, номер банку в записі — один байт)'
+
+    def _bank_free(self, app, bk, n):
+        lo, hi = bk * 0x4000, min(len(app.rom), (bk + 1) * 0x4000)
+        if hi - lo < 0x4000:
+            return None
+        z = hi
+        while z > lo and app.rom[z - 1] == 0xFF:
+            z -= 1
+        for x in app.entries:
+            if lo <= x[0] < hi:
+                z = max(z, x[0] + x[2])
+        t = z + 1
+        return t if t + n <= hi else None
+
+    def free_target(self, dlg):
+        app, e = dlg.app, dlg.entry
+        if not self._refs(e):
+            return None
+        n = len(dlg.blob())
+        for b in [e[0] // 0x4000] + list(range(1, len(app.rom) // 0x4000)):
+            t = self._bank_free(app, b, n)
+            if t is not None:
+                return t
+        return None
+
+    def end_target(self, dlg):
+        t = self.free_target(dlg)
+        if t is not None or not self._refs(dlg.entry):
+            return t if t is not None else dlg.entry[0]
+        return len(dlg.app.rom)
+
+    def _problem(self, dlg, tgt):
+        app, e = dlg.app, dlg.entry
+        n = len(dlg.blob())
+        if tgt == e[0]:
+            if self._shared(app, e) and self._refs(e):
+                return ('Цей блок ділить тайли з сусіднім блоком, тож запис на місці зіпсував би й сусіда. '
+                        'Вставте його у вільне місце або в кінець ROM.')
+            return None
+        bk = tgt // 0x4000
+        if bk == 0 or (tgt + n - 1) // 0x4000 != bk:
+            return 'Блок має лежати в одному банку 1 і далі (не в банку 0).'
+        if bk > 0x1F:
+            return 'MBC1: номер банку не більше $1F (512 КБ).'
+        if tgt < e[0] + e[2] and e[0] < tgt + n:
+            return 'Нове місце перекриває старий блок: оберіть адресу поза ним.'
+        return None
+
+    def target_problem(self, dlg, tgt):
+        p = self._problem(dlg, tgt)
+        return (p, True) if p else None
+
+    def go_check(self, dlg, tgt, blob):
+        p = self._problem(dlg, tgt)
+        if p:
+            return ('Не можна вставити', p)
+        if tgt == dlg.entry[0] and len(blob) > dlg.avail():
+            return ('Не поміщається', 'Стиснені дані довші за оригінальний блок і перезаписали б сусідні дані. '
+                    + ('Вставте блок у вільне місце або в кінець ROM.' if self._refs(dlg.entry)
+                       else 'Перенести його не можна.'))
+        return None
+
+    def post_write(self, app, entry, target, state):
+        rom = app.rom
+        n = len(rom)
+        code = rom[0x148]
+        if code < 9 and n > (0x8000 << code):
+            size, c = 0x8000, 0
+            while size < n:
+                size <<= 1
+                c += 1
+            rom.extend(b'\xFF' * (size - n))
+            rom[0x148] = c
+            x = 0
+            for b in rom[0x134:0x14D]:
+                x = (x - b - 1) & 0xFF
+            rom[0x14D] = x
+
+    def repoint(self, app, entry, target, ptrs):
+        a = target % 0x4000 + 0x4000
+        for p in ptrs:
+            app.rom[p:p + 3] = bytes((target // 0x4000, a & 0xFF, a >> 8))
+        return len(ptrs)
+
+
+# =====================================================================
+#  Super Bomberman 5 (SNES, HiROM). Потік із груп: байт [режим·32 + довжина − 1] і далі
+#  довжина байтів: режим 0 — байти з потоку; 1 — попередній + 1; 2 — попередній; 3–7 — байт
+#  на 2, 4, 16, 32, 64 позиції раніше (кільце 256 байтів, спершу нулі). Розмір задає запис:
+#  таблиці записів [VRAM][розмір][адреса 3 байти][прапорці] (біт 7 прапорців — без стиснення).
+# =====================================================================
+_SB_GET = _re.compile(rb'\xda\xa6(.)\xfc..\xa6(.)\x9d\x00\x02\xe6.\xc6.\xd0\x03\x20..\xbd\x00\x02\xfa\x6b', _re.S)
+_SB_TAB = _re.compile(rb'\xa9(.)\x85\xc8\xc2\x20\xbf(...)\x85\xc6', _re.S)
+_SB_D = (0, 0, 1, 2, 4, 16, 32, 64)
+
+
+def sb_decode(r, o, n):
+    try:
+        ring = bytearray(256)
+        pos = 0
+        q = o
+        h = r[q]
+        q += 1
+        m, c = h >> 5, (h & 0x1F) + 1
+        out = bytearray()
+        while len(out) < n:
+            if m == 0:
+                b = r[q]
+                q += 1
+            elif m == 1:
+                b = (ring[(pos - 1) & 255] + 1) & 255
+            else:
+                b = ring[(pos - _SB_D[m]) & 255]
+            ring[pos] = b
+            pos = (pos + 1) & 255
+            out.append(b)
+            c -= 1
+            if not c and len(out) < n:
+                h = r[q]
+                q += 1
+                m, c = h >> 5, (h & 0x1F) + 1
+        return bytes(out), q - o
+    except IndexError:
+        return None
+
+
+def sb_encode(data):
+    d = bytes(data)
+    n = len(d)
+    if not n:
+        raise ValueError('Порожні дані.')
+
+    def at(i):
+        return d[i] if i >= 0 else 0
+    INF = 1 << 30
+    cost = [INF] * (n + 1)
+    how = [None] * (n + 1)
+    cost[n] = 0
+    for i in range(n - 1, -1, -1):
+        best = cost[i + 1] + 2
+        h = (0, 1)
+        # байти як є: 1 + L
+        for L in range(1, min(32, n - i) + 1):
+            v = cost[i + L] + 1 + L
+            if v < best:
+                best, h = v, (0, L)
+        for m in range(1, 8):
+            L = 0
+            while L < 32 and i + L < n:
+                k = i + L
+                if m == 1:
+                    ok = d[k] == (at(k - 1) + 1) & 255
+                else:
+                    ok = d[k] == at(k - _SB_D[m])
+                if not ok:
+                    break
+                L += 1
+                v = cost[k + 1] + 1
+                if v < best:
+                    best, h = v, (m, L)
+        cost[i] = best
+        how[i] = h
+    out = bytearray()
+    i = 0
+    while i < n:
+        m, L = how[i]
+        out.append(m << 5 | (L - 1))
+        if m == 0:
+            out += d[i:i + L]
+        i += L
+    return bytes(out)
+
+
+def sb_scan(rom):
+    r = bytes(rom)
+    if not snes_is_hirom(r) or not _SB_GET.search(r, 0, 0x10000):
+        return []
+    res = {}
+    for mt in _SB_TAB.finditer(r, 0, 0x40000):
+        bank = mt.group(1)[0]
+        a = mt.group(2)[0] | mt.group(2)[1] << 8 | (mt.group(2)[2] & 0x3F) << 16
+        for t in range(8):
+            w = r[a + 2 * t] | r[a + 2 * t + 1] << 8
+            if w < 0x8000:
+                continue
+            o = (bank & 0x3F) << 16 | w
+            recs = []
+            for k in range(1024):
+                p = o + 8 * k
+                if p + 8 > len(r):
+                    break
+                sz = r[p + 2] | r[p + 3] << 8
+                bk = r[p + 6]
+                if bk < 0xC0 or not sz:
+                    break
+                src = (bk & 0x3F) << 16 | r[p + 4] | r[p + 5] << 8
+                if src >= len(r):
+                    break
+                if r[p + 7] < 0x80:
+                    recs.append((p, src, sz))
+            for p, src, sz in recs:
+                x = res.setdefault(src, [0, []])
+                x[0] = max(x[0], sz)
+                x[1].append(p)
+    if not res:
+        return []
+    starts = sorted(res)
+    out = []
+    for k, src in enumerate(starts):
+        n, ps = res[src]
+        x = sb_decode(r, src, n)
+        if not x:
+            continue
+        nx = starts[k + 1] if k + 1 < len(starts) else None
+        if nx is not None and src + x[1] > nx:
+            continue
+        out.append([src, n, x[1], 'sbrl', {'refs': tuple(ps), 'n': n}])
+    return out
+
+
+class SbFmt(Fmt):
+    """Super Bomberman 5: адреса й розмір — у записах, тож блок можна переносити."""
+    SNES_POINTERS = True
+    WARN_BIGGER = True
+
+    def pointers(self, app, e):
+        return [p + 4 for p in e[4]['refs']]
+
+    def repoint(self, app, entry, target, ptrs):
+        n = 0
+        for p in entry[4]['refs']:
+            if p + 4 not in ptrs:
+                continue
+            app.rom[p + 4] = target & 0xFF
+            app.rom[p + 5] = target >> 8 & 0xFF
+            app.rom[p + 6] = 0xC0 | (target >> 16)
+            n += 1
+        return n
+
+    def target_problem(self, dlg, tgt):
+        if tgt >= 0x400000:
+            return ('Блок має лежати в перших 4 МБ ROM.', True)
+        return None
+
+    def reprobe(self, app, e):
+        x = sb_decode(app.rom, e[0], e[1])
+        return [e[0], e[1], x[1], 'sbrl', e[4]] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        x = sb_decode(app.rom, target, entry[1])
+        return [[target, entry[1], x[1], 'sbrl', entry[4]]] if x else []
+
+
+# =====================================================================
+#  Підключення до Rozpack
+# =====================================================================
+# =====================================================================
+#  Super Adventure Island II (SNES, HiROM): 'hslz'. [розмір (u16)][2 байти, не читаються] + LZSS Окумури:
+#  прапорці молодшим бітом уперед (1 — байт як є), посилання — позиція в кільці 4 КБ (молодший байт +
+#  старші 4 біти другого) і довжина (молодші 4 біти) + 3. Кільце $7E:6000: $FEE нулів, запис з $FEE
+#  (останні 18 байтів кільця не очищаються — на них не посилаємось). Виклики: LDX #адреса / STX $56 /
+#  LDX #банк / STX $58 … JSL на розпаковувач. Блок має лежати в одному банку (адреса зростає без переносу).
+# =====================================================================
+_HS_DEC = _re.compile(rb'\x8b\x08\xe2\x20\xa9\x7e\x48\xab\xc2\x20\xa0\x00\x00\xa7\x56\x85\x0a\x85\x0c', _re.S)
+_HS_REF = _re.compile(rb'\xa2(..)\x86\x56\xa2(.)\x00\x86\x58', _re.S)
+
+
+def hs_decode(r, o):
+    try:
+        n = r[o] | r[o + 1] << 8
+        if not n:
+            return None
+        q = o + 4
+        ring = bytearray(0x1000)
+        known = bytearray(b'\x01' * 0xFEE + b'\x00' * 0x12)
+        rp = 0xFEE
+        out = bytearray()
+        f = 0
+        while len(out) < n:
+            f >>= 1
+            if not f & 0x100:
+                f = r[q] | 0xFF00
+                q += 1
+            if f & 1:
+                b = r[q]
+                q += 1
+                out.append(b)
+                ring[rp] = b
+                known[rp] = 1
+                rp = (rp + 1) & 0xFFF
+            else:
+                b0, b1 = r[q], r[q + 1]
+                q += 2
+                p = ((b1 & 0xF0) << 4) | b0
+                for k in range((b1 & 15) + 3):
+                    s_ = (p + k) & 0xFFF
+                    if not known[s_]:
+                        return None
+                    b = ring[s_]
+                    out.append(b)
+                    ring[rp] = b
+                    known[rp] = 1
+                    rp = (rp + 1) & 0xFFF
+                    if len(out) >= n:
+                        break
+        return bytes(out), q - o
+    except IndexError:
+        return None
+
+
+def _hs_body(data, tie):
+    data = bytes(data)
+    n = len(data)
+    N = 0x1000
+    K = 0xFEE
+    Z = bytes(K) + data
+    bl = [0] * n
+    bd = [0] * n
+    heads = {}
+    for j in range(K + n):
+        if j + 3 > K + n:
+            break
+        key = Z[j:j + 3]
+        lst = heads.get(key)
+        if lst is None:
+            lst = heads[key] = []
+        i = j - K
+        if i >= 0 and lst:
+            lim = min(18, n - i)
+            for s_ in reversed(lst):
+                if j - s_ > N - 18:
+                    break
+                L = 3
+                while L < lim and Z[s_ + L] == Z[j + L]:
+                    L += 1
+                if L > bl[i]:
+                    bl[i], bd[i] = L, j - s_
+                    if L == lim:
+                        break
+        lst.append(j)
+        if len(lst) > 4096:
+            del lst[:2048]
+    cost = [[0] * 8 for _ in range(n + 1)]
+    how = [[1] * 8 for _ in range(n + 1)]
+    for i in range(n - 1, -1, -1):
+        ci = cost[i]
+        hi_ = how[i]
+        b = bl[i]
+        for k in range(8):
+            k1 = (k + 1) & 7
+            base = 1 if k == 0 else 0
+            c = base + 1 + cost[i + 1][k1]
+            h = 1
+            for L in range(3, b + 1):
+                v = base + 2 + cost[i + L][k1]
+                if v < c or (tie and v == c):
+                    c, h = v, L
+            ci[k] = c
+            hi_[k] = h
+    out = bytearray()
+    i = 0
+    while i < n:
+        fpos = len(out)
+        out.append(0)
+        f = 0
+        for b in range(8):
+            if i >= n:
+                break
+            L = how[i][b]
+            if L == 1:
+                f |= 1 << b
+                out.append(data[i])
+            else:
+                pos = (0xFEE + i - bd[i]) & (N - 1)
+                out += bytes((pos & 0xFF, ((pos >> 4) & 0xF0) | (L - 3)))
+            i += L
+        out[fpos] = f
+    return bytes(out)
+
+
+def hs_encode(data):
+    if not 0 < len(data) <= 0xFFFF:
+        raise ValueError('Розмір розпакованих даних має бути від 1 до 65535 байтів.')
+    body = min((_hs_body(data, t) for t in (False, True)), key=len)
+    return struct.pack('<H', len(data)) + b'\0\0' + body
+
+
+def hs_scan(rom):
+    r = bytes(rom)
+    if not snes_is_hirom(r):
+        return []
+    hdr = snes_copier_header(r)
+    b = r[hdr:] if hdr else r
+    m = _HS_DEC.search(b)
+    if not m:
+        return []
+    ent = m.start() & 0xFFFF
+    # входи: сам розпаковувач і переходи JMP на нього в тому ж банку
+    tg = {ent}
+    base = m.start() & ~0xFFFF
+    j = b.find(b'\x4c' + bytes((ent & 0xFF, ent >> 8)), base, base + 0x10000)
+    while j >= 0:
+        tg.add(j & 0xFFFF)
+        j = b.find(b'\x4c' + bytes((ent & 0xFF, ent >> 8)), j + 1, base + 0x10000)
+    bk0 = (m.start() >> 16) & 0x3F
+    calls = [b'\x22' + bytes((t & 0xFF, t >> 8, bb | bk0)) for t in tg for bb in (0xC0, 0x80, 0x40, 0x00)]
+    found = {}
+    for mm in _HS_REF.finditer(b):
+        tail = b[mm.end():mm.end() + 24]
+        if not any(c in tail for c in calls):
+            continue
+        bk = mm.group(2)[0]
+        o = ((bk & 0x3F) << 16) | mm.group(1)[0] | mm.group(1)[1] << 8
+        if o >= len(b):
+            continue
+        x = hs_decode(b, o)
+        if not x:
+            continue
+        found.setdefault(o, [x, []])[1].append(hdr + mm.start())
+    res = []
+    end = -1
+    for o in sorted(found):
+        x, refs = found[o]
+        if o < end:
+            continue
+        res.append([hdr + o, len(x[0]), x[1], 'hslz', {'refs': refs}])
+        end = o + x[1]
+    return res
+
+
+class HsFmt(Fmt):
+    """Адреси — у коді (LDX #адреса / LDX #банк): блок можна переносити в межах одного банку."""
+    SNES_POINTERS = True
+    WARN_BIGGER = True
+
+    def pointers(self, app, e):
+        return list((e[4] or {}).get('refs', ()))
+
+    def bank_size(self, dlg):
+        return 0x10000
+
+    def target_problem(self, dlg, tgt):
+        if tgt - snes_copier_header(dlg.app.rom) >= 0x400000:
+            return ('Блок має лежати в перших 4 МБ ROM.', True)
+        return None
+
+    def repoint(self, app, entry, target, ptrs):
+        o = target - snes_copier_header(app.rom)
+        n = 0
+        for p in (entry[4] or {}).get('refs', ()):
+            if p in ptrs:
+                app.rom[p + 1] = o & 0xFF
+                app.rom[p + 2] = o >> 8 & 0xFF
+                app.rom[p + 6] = 0xC0 | (o >> 16)
+                n += 1
+        return n
+
+    def reprobe(self, app, e):
+        x = hs_decode(app.rom, e[0])
+        return [e[0], len(x[0]), x[1], 'hslz', e[4]] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        x = hs_decode(app.rom, target)
+        return [[target, len(x[0]), x[1], 'hslz', entry[4]]] if x else []
+
+
+# =====================================================================
+#  Super Bomberman (SNES, HiROM). Групи по 8 байтів: [маска, старшим бітом уперед] — біт 1: новий байт
+#  із потоку, 0: повтор попереднього (на початку групи «попередній» = 0). Байти пишуться через один.
+#  'sbtu' — блок тайлів: 128 груп; спершу парні байти, потім непарні, по 4 відрізки × 16 груп
+#  (256 байтів = 8 тайлів 4bpp кожен); розпаковане показуємо як 4 відрізки поспіль (1 КБ).
+#  Блоки йдуть поспіль, на кожен — 3-байтовий вказівник у списку (сусідній вказівник = кінець блоку).
+#  'sbtm' — потік з маркером: парні байти групами до маркера 81 AA 00, потім так само непарні;
+#  вказівники — в описах сцен. Розмір розпакованого не змінюється (межу задає код гри).
+# =====================================================================
+_SBT_DEC = _re.compile(rb'\xa9\x08\x85\x44\x64\x42\xb9\x00\x00\x85\x43\xc8\xc9\x81\xd0\x0b\xb9\x00\x00\xc9\xaa', _re.S)
+
+
+def _sbt_groups(r, q, ng):
+    out = []
+    for _ in range(ng):
+        m = r[q]
+        q += 1
+        prev = 0
+        for _k in range(8):
+            if m & 0x80:
+                prev = r[q]
+                q += 1
+            out.append(prev)
+            m = (m << 1) & 0xFF
+    return out, q
+
+
+def sbt_unit_decode(r, o):
+    try:
+        buf = bytearray(0x400)
+        q = o
+        for half in (0, 1):
+            for seg in range(4):
+                vals, q = _sbt_groups(r, q, 16)
+                for i, v in enumerate(vals):
+                    buf[seg * 0x100 + 2 * i + half] = v
+        return bytes(buf), q - o
+    except IndexError:
+        return None
+
+
+def _sbt_pass(r, q, lim=0x2000):
+    out = []
+    while True:
+        m = r[q]
+        q += 1
+        if m == 0x81 and r[q] == 0xAA:
+            return out, q + 2
+        prev = 0
+        for _k in range(8):
+            if m & 0x80:
+                prev = r[q]
+                q += 1
+            out.append(prev)
+            m = (m << 1) & 0xFF
+        if len(out) > lim:
+            return None
+
+
+def sbt_mark_decode(r, o):
+    try:
+        x = _sbt_pass(r, o)
+        if not x:
+            return None
+        y = _sbt_pass(r, x[1])
+        if not y or len(y[0]) != len(x[0]) or not x[0]:
+            return None
+        buf = bytearray(2 * len(x[0]))
+        buf[0::2] = bytes(x[0])
+        buf[1::2] = bytes(y[0])
+        return bytes(buf), y[1] - o
+    except IndexError:
+        return None
+
+
+def _sbt_enc_groups(vals, marker_safe):
+    out = bytearray()
+    for g in range(0, len(vals), 8):
+        grp = vals[g:g + 8]
+        m = 0
+        lit = bytearray()
+        prev = 0
+        for k, v in enumerate(grp):
+            if v != prev:
+                m |= 0x80 >> k
+                lit.append(v)
+                prev = v
+        if marker_safe and m == 0x81 and lit[0] == 0xAA:
+            # маска 81 з першим байтом AA — це маркер кінця: додаємо зайвий біт (повтор байта)
+            m |= 0x40
+            lit.insert(1, grp[1])
+        out.append(m)
+        out += lit
+    return out
+
+
+def sbt_unit_encode(data):
+    d = bytes(data)
+    if len(d) != 0x400:
+        raise ValueError('Блок тайлів має бути рівно 1024 байти.')
+    out = bytearray()
+    for half in (0, 1):
+        for seg in range(4):
+            out += _sbt_enc_groups(list(d[seg * 0x100 + half:(seg + 1) * 0x100:2]), False)
+    return bytes(out)
+
+
+def sbt_mark_encode(data, meta):
+    d = bytes(data)
+    n = (meta or {}).get('n')
+    if n is not None and len(d) != n:
+        raise ValueError('Розмір даних має лишитися %d байтів (межу задає код гри).' % n)
+    if not d or len(d) % 16:
+        raise ValueError('Розмір даних має бути кратний 16 байтам.')
+    out = bytearray()
+    for half in (0, 1):
+        out += _sbt_enc_groups(list(d[half::2]), True)
+        out += b'\x81\xaa\x00'
+    return bytes(out)
+
+
+def sbt_scan(rom):
+    r = bytes(rom)
+    if not snes_is_hirom(r):
+        return []
+    hdr = snes_copier_header(r)
+    b = r[hdr:] if hdr else r
+    if not _SBT_DEC.search(b):
+        return []
+    n = len(b)
+    nb = (n + 0xFFFF) >> 16
+    ptr = {}
+    for p in range(n - 2):
+        bk = b[p + 2]
+        if 0xC0 <= bk < 0xC0 + nb:
+            o = ((bk & 0x3F) << 16) | b[p] | b[p + 1] << 8
+            if o < n:
+                ptr.setdefault(o, []).append(p)
+
+    def at(pp):
+        if 0 <= pp < n - 2 and 0xC0 <= b[pp + 2] < 0xC0 + nb:
+            return ((b[pp + 2] & 0x3F) << 16) | b[pp] | b[pp + 1] << 8
+        return None
+    units = {}
+    ends = {}
+    for o in ptr:
+        x = sbt_unit_decode(b, o)
+        if x:
+            ends[o] = o + x[1]
+    for o, q in ends.items():
+        for p in ptr[o]:
+            if at(p + 3) == q and q in ends:
+                units.setdefault(o, set()).add(p)
+                units.setdefault(q, set()).add(p + 3)
+    # сусідні записи тих самих списків (у т. ч. блоки, перенесені вставкою, — ланцюжок уже розірвано)
+    slots = {p for v in units.values() for p in v}
+    todo = list(slots)
+    while todo:
+        p0 = todo.pop()
+        for pp in (p0 - 3, p0 + 3):
+            if pp in slots:
+                continue
+            o = at(pp)
+            if o is not None and o in ends:
+                units.setdefault(o, set()).add(pp)
+                slots.add(pp)
+                todo.append(pp)
+    res = {}
+    cov = []
+    marks = []
+    for o, ps in ptr.items():
+        x = sbt_mark_decode(b, o)
+        if x and len(x[0]) >= 128:
+            marks.append((o, x, ps))
+    marks.sort(key=lambda t: (-len(t[2]), t[0]))
+    for o, x, ps in marks:
+        if any(s < o + x[1] and o < e for s, e in cov):
+            continue
+        res[o] = [hdr + o, len(x[0]), x[1], 'sbtm', {'refs': sorted(hdr + p for p in ps), 'n': len(x[0])}]
+        cov.append((o, o + x[1]))
+    for o in sorted(units):
+        if any(s < ends[o] and o < e for s, e in cov):
+            continue
+        x = sbt_unit_decode(b, o)
+        res[o] = [hdr + o, len(x[0]), x[1], 'sbtu', {'refs': sorted(hdr + p for p in units[o])}]
+        cov.append((o, o + x[1]))
+    return [res[o] for o in sorted(res)]
+
+
+class SbtFmt(Fmt):
+    """Super Bomberman: адреси — у списках і описах сцен; блок можна переносити в межах банку 64 КБ."""
+    SNES_POINTERS = True
+    WARN_BIGGER = True
+
+    def pointers(self, app, e):
+        return list((e[4] or {}).get('refs', ()))
+
+    def bank_size(self, dlg):
+        return 0x10000
+
+    def target_problem(self, dlg, tgt):
+        if tgt - snes_copier_header(dlg.app.rom) >= 0x400000:
+            return ('Блок має лежати в перших 4 МБ ROM.', True)
+        return None
+
+    def repoint(self, app, entry, target, ptrs):
+        o = target - snes_copier_header(app.rom)
+        k = 0
+        for p in (entry[4] or {}).get('refs', ()):
+            if p in ptrs:
+                app.rom[p:p + 3] = bytes((o & 0xFF, o >> 8 & 0xFF, 0xC0 | (o >> 16)))
+                k += 1
+        return k
+
+    def reprobe(self, app, e):
+        x = (sbt_unit_decode if e[3] == 'sbtu' else sbt_mark_decode)(app.rom, e[0])
+        return [e[0], len(x[0]), x[1], e[3], e[4]] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        x = (sbt_unit_decode if entry[3] == 'sbtu' else sbt_mark_decode)(app.rom, target)
+        return [[target, len(x[0]), x[1], entry[3], entry[4]]] if x else []
+
+
+def detect(rom, platform):
+    r = bytes(rom)
+    if platform == 'snes':
+        return _SB_GET.search(r, 0, 0x10000) is not None or _HS_DEC.search(r) is not None or _SBT_DEC.search(r) is not None
+    return platform == 'gb' and (_map_table(r) is not None or r.find(_SGB_SIG) >= 0 or r.find(_FX_SIG) >= 0)
+
+
+def scan_tables(rom, platform):
+    if platform == 'snes':
+        return sb_scan(rom) + hs_scan(rom) + sbt_scan(rom)
+    return tcg_scan(rom) + fx_scan(rom) if platform == 'gb' else []
+
+
+def scan_full(rom, platform, opt):
+    return []
+
+
+def _size_of(rom, e):
+    m = e[4] if len(e) > 4 and isinstance(e[4], dict) else {}
+    return m.get('n', e[1])
+
+
+def unpack(rom, e):
+    if e[3] == 'sbtu':
+        return sbt_unit_decode(rom, e[0])
+    if e[3] == 'sbtm':
+        return sbt_mark_decode(rom, e[0])
+    if e[3] == 'hslz':
+        return hs_decode(rom, e[0])
+    if e[3] == 'sbrl':
+        return sb_decode(rom, e[0], e[1])
+    if e[3] == 'fxtl':
+        r = fx_decode(rom, e[0], _size_of(rom, e) // 16)
+        return (r[0], r[1] - e[0]) if r else None
+    r = tcg_decode(rom, e[0], _size_of(rom, e))
+    return (r[0], r[1] - e[0]) if r else None
+
+
+def pack(data, kind, meta):
+    if kind == 'hslz':
+        return hs_encode(data)
+    if kind == 'sbtu':
+        return sbt_unit_encode(data)
+    if kind == 'sbtm':
+        return sbt_mark_encode(data, meta)
+    d = bytes(data)
+    n = meta.get('n') if isinstance(meta, dict) else None
+    if n:
+        d = d[:n] + bytes(max(0, n - len(d)))   # розмір задає гра: доповнюємо нулями або обрізаємо
+    if not d:
+        raise ValueError('Порожні дані.')
+    if kind == 'sbrl':
+        return sb_encode(d)
+    return fx_encode(d) if kind == 'fxtl' else tcg_encode(d)
+
+
+def probe_block(rom, off, kind, max_size, strict):
+    if kind in ('sbtu', 'sbtm'):
+        x = (sbt_unit_decode if kind == 'sbtu' else sbt_mark_decode)(rom, off)
+        return (len(x[0]), x[1]) if x else None
+    if kind == 'hslz':
+        x = hs_decode(rom, off)
+        return (len(x[0]), x[1]) if x else None
+    if kind == 'sbrl':
+        return None
+    if kind == 'tcgmap' and off >= 5:
+        w, h, _l, _h, cgb = rom[off - 5:off]
+        n = w * h * (2 if cgb else 1)
+    elif kind == 'tcgsgb' and off >= 2:
+        n = rom[off - 2] | rom[off - 1] << 8
+    else:
+        return None
+    if not n or n > max_size:
+        return None
+    r = tcg_decode(rom, off, n)
+    return (n, r[1] - off) if r else None
+
+
+BEHAVIORS = {'tcgmap': TcgFmt, 'tcgprm': TcgFmt, 'tcgsgb': TcgFmt, 'fxtl': FxFmt, 'sbrl': SbFmt, 'hslz': HsFmt, 'sbtu': SbtFmt, 'sbtm': SbtFmt}

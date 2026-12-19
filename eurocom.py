@@ -1,0 +1,571 @@
+# -*- coding: utf-8 -*-
+"""Плагін Rozpack. Virgin Games / Eurocom: LZ зі змінною шириною полів (The Jungle Book,
+RoboCop versus The Terminator, Mega Drive); зворотний LZ Atlantis: The Lost Empire (Game Boy Color).
+
+Інтерфейс плагінів описано в README.txt у цій теці."""
+from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
+from collections import deque
+
+API = 1
+NAME = 'Virgin / Eurocom'
+PLATFORMS = ('md', 'gb')
+ORDER = 72
+FORMATS = {'eurolz': 'Virgin LZ', 'eglz': 'Eurocom LZ з кінця (Atlantis, GBC)'}
+
+
+# =====================================================================
+#  Бітовий потік від старшого біта (гра читає його словами; початок може бути непарним).
+#  [4 біти D][4 біти L] — ширина поля відстані і довжини; далі:
+#    1 + 8 біт — байт як є;  0 + D біт відстані (0 — кінець) + L біт довжини − 3 — копія.
+#  The Jungle Book: вихід іде в кільце 4 КБ (і звідти у VRAM) — відстань до 4095.
+#  RoboCop versus The Terminator: розпаковка прямо в RAM — відстань обмежена лише шириною поля.
+#  Блоки вказано 32-бітними адресами (описи рівнів тощо).
+# =====================================================================
+_EURO_SIG2 = bytes.fromhex('2c499cc0bdfcffff00006a04dcfc1000')        # копія з кільця 4 КБ
+_EURO_SIG_RAM = bytes.fromhex('244994c03005c481b6406a08')            # копія прямо з виводу
+EURO_MAX_OUT = 0x20000
+
+
+def euro_window(rom):
+    """Найбільша відстань копії для розпаковувача в цьому ROM (0 — розпаковувача немає)."""
+    if rom.find(_EURO_SIG2) >= 0:
+        return 0xFFF
+    if rom.find(_EURO_SIG_RAM) >= 0:
+        return 0x7FFF
+    return 0
+
+
+def euro_decompress(rom, off, max_out=EURO_MAX_OUT, strict=True, maxd=0x7FFF):
+    """(дані, довжина_стисненого) або None. strict — без читань ще не записаних даних."""
+    N = len(rom) * 8
+    p = off * 8
+
+    def get(k):
+        nonlocal p
+        if p + k > N:
+            raise IndexError
+        v = 0
+        for _ in range(k):
+            v = (v << 1) | ((rom[p >> 3] >> (7 - (p & 7))) & 1)
+            p += 1
+        return v
+    out = bytearray()
+    try:
+        db = get(4)
+        lb = get(4)
+        if not db:
+            return None
+        while True:
+            if get(1):
+                out.append(get(8))
+            else:
+                d = get(db)
+                if d == 0:
+                    break
+                L = get(lb) + 3
+                if d > maxd:
+                    return None
+                if d > len(out):
+                    if strict:
+                        return None
+                    out += bytes(L)
+                    continue
+                q = len(out) - d
+                if d >= L:
+                    out += out[q:q + L]
+                else:
+                    for _ in range(L):
+                        out.append(out[q])
+                        q += 1
+            if len(out) > max_out:
+                return None
+    except IndexError:
+        return None
+    if not out:
+        return None
+    return bytes(out), (p + 7) // 8 - off
+
+
+def _euro_matches(data, win):
+    """Для кожної позиції і кожного вікна 2^db−1 (db 10…15) — найдовший збіг (до 66) і його відстань."""
+    n = len(data)
+    wins = [w for w in (1023, 2047, 4095, 8191, 16383, 32767) if w <= win]
+    nw = len(wins)
+    bl = [[0] * nw for _ in range(n)]
+    bd = [[0] * nw for _ in range(n)]
+    heads = {}
+    prev = [-1] * n
+    for i in range(n):
+        if i + 3 <= n:
+            key = data[i:i + 3]
+            s = heads.get(key, -1)
+            prev[i] = s
+            heads[key] = i
+            lim = min(66, n - i)
+            top = 0
+            tries = 0
+            bli = bl[i]
+            bdi = bd[i]
+            while s >= 0 and i - s <= win and tries < 256:
+                if top < lim and (top < 3 or data[s + top] == data[i + top]):
+                    L = 3
+                    while L < lim and data[s + L] == data[i + L]:
+                        L += 1
+                    if L > top:
+                        top = L
+                        d = i - s
+                        for w in range(nw):
+                            if d <= wins[w] and L > bli[w]:
+                                bli[w] = L
+                                bdi[w] = d
+                        if L == lim:
+                            break
+                s = prev[s]
+                tries += 1
+    return wins, bl, bd
+
+
+def euro_compress(data, win=0xFFF):
+    data = bytes(data)
+    n = len(data)
+    if not n or n > EURO_MAX_OUT:
+        raise ValueError('Розмір даних — від 1 до %d байт.' % EURO_MAX_OUT)
+    wins, bl, bd = _euro_matches(data, win)
+    best = None
+    for w, wv in enumerate(wins):
+        db = wv.bit_length()
+        if w and wins[w - 1] >= n:
+            break                       # ширше вікно вже нічого не дасть
+        for lb in (3, 4, 5, 6):
+            maxL = (1 << lb) + 2
+            mc = 1 + db + lb
+            cost = [0] * (n + 1)
+            how = [1] * (n + 1)
+            for i in range(n - 1, -1, -1):
+                c, h = 9 + cost[i + 1], 1
+                top = min(bl[i][w], maxL)
+                if top >= 3:
+                    for L in range(3, min(top, 10) + 1):
+                        v = mc + cost[i + L]
+                        if v < c:
+                            c, h = v, L
+                    if top > 10:
+                        for L in (top, top - 1, (top + 10) // 2):
+                            v = mc + cost[i + L]
+                            if v < c:
+                                c, h = v, L
+                cost[i], how[i] = c, h
+            if best is None or cost[0] < best[0]:
+                best = (cost[0], db, lb, w, how)
+    _c, db, lb, w, how = best
+    out = bytearray()
+    acc = 0
+    nb = 0
+
+    def put(v, k):
+        nonlocal acc, nb
+        acc = (acc << k) | v
+        nb += k
+        while nb >= 8:
+            nb -= 8
+            out.append((acc >> nb) & 0xFF)
+        acc &= (1 << nb) - 1
+    put(db, 4)
+    put(lb, 4)
+    i = 0
+    while i < n:
+        L = how[i]
+        if L == 1:
+            put(1, 1)
+            put(data[i], 8)
+        else:
+            put(0, 1)
+            put(bd[i][w], db)
+            put(L - 3, lb)
+        i += L
+    put(0, 1 + db)
+    if nb:
+        put(0, 8 - nb)
+    return bytes(out) + (b'\x00' if len(out) & 1 else b'')
+
+
+def euro_scan(rom):
+    n = len(rom)
+    win = euro_window(rom)
+    if not win:
+        return []
+    ring = win == 0xFFF
+    cand = set()
+    for st in (0, 2):
+        a = array('I')
+        a.frombytes(bytes(rom[st:st + ((n - st) & ~3)]))
+        if sys.byteorder == 'little':
+            a.byteswap()
+        cand.update(x for x in a if 0x200 <= x < n)
+    res = []
+    for o in sorted(cand):
+        h = rom[o]
+        if h >> 4 < (10 if ring else 8) or not 2 <= (h & 15) <= 8:
+            continue
+        r = euro_decompress(rom, o, maxd=win)
+        if not r or not r[1] < len(r[0]) <= r[1] * (20 if ring else 64):
+            continue
+        if ring and (len(r[0]) < 1024 or len(r[0]) & 31):
+            continue
+        if not ring and len(r[0]) < 256:
+            continue
+        res.append([o, len(r[0]), r[1], 'eurolz', {'win': win}])
+    out = []
+    end = -1
+    for e in res:
+        if e[0] >= end:
+            out.append(e)
+            end = e[0] + e[2]
+    return out
+
+
+# =====================================================================
+#  Atlantis: The Lost Empire (GBC): [розмір LE][довжина потоку LE] + потік, який читається з кінця
+#  (байти назад, біти старшим уперед), вивід теж будується з кінця. Числа: 2 біти — ширина (4/8/12/16
+#  бітів), далі значення. Перший біт: 0 — серія байтів як є (к-сть — число), 1 — повтор; після серії
+#  завжди повтор, після повтору біт. Повтор: зсув (число) і довжина (число + 3). Адреси блоків — у
+#  записах рівнів разом із банком, тож блок можна замінити лише на тому ж місці.
+# =====================================================================
+_EG_RE = _re.compile(rb'\x7b\xea..\x7a\xea..\x4e\x23\x46\x23\xe5\x62\x6b\x09\x54\x5d', _re.S)
+def eg_decode(r,o,maxn=0x8000):
+    """o — [розмір LE][W2 LE] + потік; біти читаються з кінця (o+3+W2) назад."""
+    try:
+        n=r[o]|r[o+1]<<8; w2=r[o+2]|r[o+3]<<8
+        if not 0<n<=maxn or w2<1 or o+3+w2>=len(r): return None
+        st={'p':o+3+w2}
+        b=r[st['p']]; st['p']-=1
+        st['reg']=((b<<1)|1)&0xff; first=b>>7
+        def bit():
+            c=st['reg']>>7; st['reg']=(st['reg']<<1)&0xff
+            if st['reg']==0:
+                nb=r[st['p']]; st['p']-=1
+                if st['p']<o+3: raise IndexError
+                st['reg']=((nb<<1)|1)&0xff; c=nb>>7
+            return c
+        def num():
+            s=bit()*2+bit()
+            k=(4,8,12,16)[s]; v=0
+            for _ in range(k): v=(v<<1)|bit()
+            return v
+        R=bytearray(); flag=first
+        while True:
+            if not flag:
+                c=num()
+                if c==0 or len(R)+c>n: return None
+                for _ in range(c):
+                    v=0
+                    for _ in range(8): v=(v<<1)|bit()
+                    R.append(v)
+                if len(R)==n: break
+            off=num(); L=num()+3
+            if off<1 or off>len(R) or len(R)+L>n: return None
+            for _ in range(L): R.append(R[-off])
+            if len(R)==n: break
+            flag=bit()
+        return bytes(R[::-1]), w2+4, st['p']
+    except IndexError: return None
+
+_EG_T = ((16, 6), (256, 10), (4096, 14), (65536, 18))   # (межа, біти коду числа)
+
+
+def _eg_nb(v):
+    for lim, b in _EG_T:
+        if v < lim:
+            return b
+    return None
+
+
+def eg_encode(data):
+    d = bytes(data)
+    n = len(d)
+    if not 0 < n < 0x10000:
+        raise ValueError('Розмір даних: 1–65535 байтів.')
+    R = d[::-1]
+    INF = 1 << 60
+    dpm = [INF] * (n + 1)     # після збігу / на початку
+    dpl = [INF] * (n + 1)     # після серії
+    bm = [None] * (n + 1)
+    bl = [0] * (n + 1)
+    dpm[0] = 0
+    tiers = ((1, 15, 6), (16, 255, 10), (256, 4095, 14), (4096, 65535, 18))
+    dqs = [deque() for _ in tiers]
+    heads = {}
+    for i in range(n + 1):
+        if i:
+            best = INF
+            for t, (a, b, cb) in enumerate(tiers):
+                dq = dqs[t]
+                k = i - a
+                if k >= 0 and dpm[k] < INF:
+                    v = dpm[k] - 8 * k
+                    while dq and dq[-1][0] >= v:
+                        dq.pop()
+                    dq.append((v, k))
+                while dq and dq[0][1] < i - b:
+                    dq.popleft()
+                if dq:
+                    c = dq[0][0] + 8 * i + 1 + cb
+                    if c < best:
+                        best = c
+                        bl[i] = dq[0][1]
+            dpl[i] = best
+        if i == n:
+            break
+        # збіг: з dpl без біта, з dpm з бітом
+        base = min(dpl[i], dpm[i] + 1)
+        src = 1 if dpl[i] <= dpm[i] + 1 else 0
+        if base < INF and i + 3 <= n:
+            lst = heads.get(R[i:i + 3])
+            if lst:
+                bestL = 2
+                for j in reversed(lst[-256:]):
+                    o = i - j
+                    if o > 0xFFFF:
+                        break
+                    L = 0
+                    m = min(n - i, 0xFFFF + 3)
+                    while L < m and R[j + L] == R[i + L]:
+                        L += 1
+                    if L <= bestL:
+                        continue
+                    ob = _eg_nb(o)
+                    cand = set(range(bestL + 1, min(L, 18) + 1))
+                    cand.update(x for x in (L, 18, 258, 4098) if bestL < x <= L)
+                    for LL in cand:
+                        c = base + ob + _eg_nb(LL - 3)
+                        if c < dpm[i + LL]:
+                            dpm[i + LL] = c
+                            bm[i + LL] = (i, src, o, LL)
+                    bestL = L
+                    if L == m:
+                        break
+        if i + 3 <= n:
+            heads.setdefault(R[i:i + 3], []).append(i)
+    toks = []
+    j = n
+    st = 1 if dpl[n] < dpm[n] else 0
+    while j > 0:
+        if st:
+            k = bl[j]
+            toks.append(('L', k, j - k))
+            j = k
+            st = 0
+        else:
+            i, src, o, LL = bm[j]
+            toks.append(('M', o, LL))
+            j = i
+            st = src
+    toks.reverse()
+    bits = []
+
+    def num(v):
+        for t, (lim, b) in enumerate(_EG_T):
+            if v < lim:
+                bits.append(t >> 1)
+                bits.append(t & 1)
+                w = b - 2
+                for k in range(w - 1, -1, -1):
+                    bits.append(v >> k & 1)
+                return
+        raise ValueError
+    prev = None
+    for t in toks:
+        if t[0] == 'L':
+            bits.append(0)
+            i, c = t[1], t[2]
+            num(c)
+            for x in R[i:i + c]:
+                for k in range(7, -1, -1):
+                    bits.append(x >> k & 1)
+        else:
+            if prev != 'L':
+                bits.append(1)
+            num(t[1])
+            num(t[2] - 3)
+        prev = t[0]
+    while len(bits) % 8:
+        bits.append(0)
+    stream = bytes(int(''.join(map(str, bits[k:k + 8])), 2) for k in range(0, len(bits), 8))
+    body = stream[::-1]
+    return struct.pack('<HH', n, len(body)) + body
+
+
+def _eg_ok(r, o):
+    x = eg_decode(r, o)
+    if not x or not o + 3 <= x[2] <= o + 4:
+        return None
+    if (o >> 14) != ((o + x[1] - 1) >> 14):
+        return None
+    return x
+
+
+def eg_scan_tables(rom):
+    r = bytes(rom)
+    m = _EG_RE.search(r, 0, min(len(r), 0x4000))
+    if not m:
+        return []
+    entry = m.start()
+    call = b'\xcd' + struct.pack('<H', entry)
+    nb = len(r) // 0x4000
+    ok = {}
+
+    def dec(p):
+        if p not in ok:
+            ok[p] = _eg_ok(r, p) if 0 <= p < len(r) - 4 else None
+        return ok[p]
+
+    def off(bk, ad):
+        return bk * 0x4000 + ad - 0x4000 if 0x4000 <= ad < 0x8000 and 1 <= bk < nb else None
+    seeds = set()
+    for i in range(len(r) - 9):
+        bk = r[i]
+        if not 1 <= bk < nb:
+            continue
+        ps = [off(bk, r[i + 1 + 2 * k] | r[i + 2 + 2 * k] << 8) for k in range(4)]
+        if None in ps or not all(dec(p) for p in ps):
+            continue
+        seeds.update(ps)
+    for mm in _re.finditer(rb'\x21(..)\x11..' + _re.escape(call), r, _re.S):
+        ad = int.from_bytes(mm.group(1), 'little')
+        seg = r[max(0, mm.start() - 12):mm.start()]
+        k = seg.rfind(b'\xc7')
+        if k >= 2 and seg[k - 2] == 0x3E:
+            p = off(seg[k - 1], ad)
+            if p is not None and dec(p):
+                seeds.add(p)
+    return _eg_entries(r, seeds, dec)
+
+
+def _eg_entries(r, seeds, dec):
+    got = set()
+    todo = list(seeds)
+    while todo:
+        p = todo.pop()
+        if p in got:
+            continue
+        got.add(p)
+        e = p + dec(p)[1]
+        for q in (e, e + 1):
+            if dec(q):
+                todo.append(q)
+                break
+    res = []
+    end = 0
+    for p in sorted(got):
+        if p < end:
+            continue
+        x = dec(p)
+        res.append([p, len(x[0]), x[1], 'eglz', None])
+        end = p + x[1]
+    return res
+
+
+def eg_scan_full(rom, opt):
+    r = bytes(rom)
+    if not _EG_RE.search(r, 0, min(len(r), 0x4000)):
+        return []
+    n = len(r)
+    seeds = set()
+    prog = opt.get('progress') if isinstance(opt, dict) else None
+    cancel = opt.get('cancel') if isinstance(opt, dict) else None
+    ok = {}
+
+    def dec(p):
+        if p not in ok:
+            ok[p] = _eg_ok(r, p) if 0 <= p < n - 4 else None
+        return ok[p]
+    for o in range(0, n - 4):
+        if not o & 0xFFFF:
+            if prog:
+                prog(o / n)
+            if cancel and cancel():
+                return None
+        sz = r[o] | r[o + 1] << 8
+        if not 16 <= sz <= 0x4000:
+            continue
+        w2 = r[o + 2] | r[o + 3] << 8
+        if not 4 <= w2 <= sz + sz // 8 + 64:
+            continue
+        e = o + 3 + w2
+        if e >= n or r[e] & 0x80 or (e >> 14) != (o >> 14):
+            continue
+        if dec(o):
+            seeds.add(o)
+    # записи, що їх уже дає scan_tables, не дублюємо
+    have = {e[0] for e in eg_scan_tables(r)}
+    return [e for e in _eg_entries(r, seeds, dec) if e[0] not in have]
+
+
+class EGFmt(Fmt):
+    """Адреса блоку — у записах рівнів гри разом із банком: лише заміна на місці."""
+    WARN_BIGGER = True
+
+    def in_place(self, dlg):
+        return True
+
+    def in_place_err(self, dlg):
+        return 'адреса блоку записана в записах рівнів гри разом із банком.'
+
+    def go_check(self, dlg, tgt, blob):
+        e = dlg.entry
+        if tgt != e[0]:
+            return ('Не можна перенести', 'Адреса блоку записана в записах рівнів гри: блок можна замінити лише на тому ж місці.')
+        if len(blob) > e[2]:
+            return ('Не поміщається', 'Стиснені дані на %d байт довші за оригінальний блок, а перенести його не можна.'
+                    % (len(blob) - e[2]))
+        return None
+
+    def reprobe(self, app, e):
+        x = eg_decode(app.rom, e[0])
+        return [e[0], len(x[0]), x[1], 'eglz', None] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        return []
+
+
+# =====================================================================
+#  Підключення до Rozpack
+# =====================================================================
+def detect(rom, platform):
+    if platform == 'gb':
+        return _EG_RE.search(bytes(rom[:0x4000])) is not None
+    return platform == 'md' and euro_window(rom) > 0
+
+
+def scan_tables(rom, platform):
+    return eg_scan_tables(rom) if platform == 'gb' else []
+
+
+def scan_full(rom, platform, opt):
+    if platform == 'gb':
+        return eg_scan_full(rom, opt)
+    return euro_scan(rom) if platform == 'md' else []
+
+
+def unpack(rom, e):
+    if e[3] == 'eglz':
+        x = eg_decode(rom, e[0])
+        return (x[0], x[1]) if x else None
+    return euro_decompress(rom, e[0], strict=False)
+
+
+def pack(data, kind, meta):
+    if kind == 'eglz':
+        return eg_encode(data)
+    return euro_compress(data, meta.get('win', 0xFFF) if isinstance(meta, dict) else 0xFFF)
+
+
+def probe_block(rom, off, kind, max_size, strict):
+    if kind == 'eglz':
+        x = eg_decode(rom, off)
+        return (len(x[0]), x[1]) if x else None
+    r = euro_decompress(rom, off, max(max_size, EURO_MAX_OUT), maxd=euro_window(rom) or 0xFFF)
+    return (len(r[0]), r[1]) if r else None
+
+
+BEHAVIORS = {'eurolz': MDGameBigFmt, 'eglz': EGFmt}
