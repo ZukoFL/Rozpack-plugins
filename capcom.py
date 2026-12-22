@@ -1085,7 +1085,13 @@ def oosz_scan(rom):
                 by[src] = [src, rows * 16, r[1] - src, 'oosz', (p,)]
             elif e[1] == rows * 16:
                 e[4] = e[4] + (p,)
-    return sorted(by.values(), key=lambda e: e[0])
+    res = sorted(by.values(), key=lambda e: e[0])
+    # Oracle of Seasons: гра читає кінець одного потоку з початку наступного (у заголовку завелика
+    # кількість рядків) — блок обрізається до наступного, щоб вставка не затерла сусіда
+    for a, b in zip(res, res[1:]):
+        if a[0] + a[2] > b[0]:
+            a[2] = b[0] - a[0]
+    return res
 
 def oosz_decompress(rom, e):
     p = e[4][0]

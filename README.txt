@@ -21,7 +21,6 @@
                    RLE першого кадру (8 КБ тайлів) і різницеві кадри по ніблах; показуються всі кадри підряд
                    (8 КБ на кадр, ширина 32 тайли). Кількість кадрів лишається; блок переноситься — зсув
                    у таблиці ресурсів переписується
-  croc2.py         LZSS графіки й карт Croc 2 (GBC); записи йдуть ланцюжками — лише заміна на місці
   rtype_dx.py      R-Type DX (GBC): тайли з масками нульових байтів; кількість тайлів задана в коді — лише заміна на місці
   spiderman_gb.py  The Amazing Spider-Man (GB): тайли з палітрою на пів тайла; заміна на місці, таблиця гри виправляється
   dracula_gb.py    Bram Stoker's Dracula (GB): LZ тайлів, карт рівнів і екранів; блоки з адресою й банком можна переносити
@@ -201,7 +200,7 @@
   taz_mania.py     зворотний RLE/LZ (Taz-Mania, GB: тайли й карти рівнів — лише заміна на місці)
   brainware.py     Recreational Brainware: коди змінної довжини для пікселів (Taz-Mania, X-Men 2, Spider-Man vs
                    The Kingpin, MD): ресурси спрайтів, ресурси кадрів $13 і блоки тайлів
-  natsume.py       Natsume LZSS (Action Man: Search for Base X, GBC); повтори з 7 відстаней (Ninja Gaiden Shadow, GB)
+  natsume.py       Natsume LZSS (Action Man: Search for Base X, Croc 2, GBC; у Croc 2 — лише заміна на місці); повтори з 7 відстаней (Ninja Gaiden Shadow, GB)
                    LZSS із 16-бітними прапорцями (The Ninja Warriors, SNES)
   tose.py          Tose LZ (Dragon Warrior I & II, Dragon Warrior III, Dragon Warrior Monsters 1–2, GBC)
   torus.py         Torus Games: бітовий LZ (Duke Nukem, Spider-Man 2: The Sinister Six, The Lion King: Simba's Mighty Adventure, GBC)
