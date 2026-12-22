@@ -229,7 +229,9 @@
                    Pitfall: The Mayan Adventure (SNES)
   bluesky.py       BlueSky Software: LZSS із RLE Desert Demolition (Mega Drive): графіка й карти зі скриптів і списків
                    Ren & Stimpy: Stimpy's Invention (Mega Drive): графіка з таблиць вказівників
-  arcadezone.py    Arcade Zone: LZ з окремими потоками літер і бітів (Legend, SNES)
+  arcadezone.py    Arcade Zone: LZ з окремими потоками літер і бітів (Legend, SNES);
+                   Iron Commando (SNES): такий самий LZ з короткими відстанями і банки спрайтів (128 шматків
+                   по 4 тайли, пословне стиснення); блоки можна переносити в межах 32-КБ банку
   appaloosa.py     Appaloosa Interactive: LZSS тайлів і карти екранів (PackBits) The Lost World: Jurassic Park (Mega Drive);
                    Ecco the Dolphin (MD): той самий LZSS з нульовим кільцем і лічильником байтів (набори тайлів рівнів)
   sunsoft.py       Sunsoft: LZ із читанням потоку від кінця (The Pirates of Dark Water, Mega Drive);
