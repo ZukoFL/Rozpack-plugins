@@ -9,7 +9,7 @@ API = 1
 NAME = 'Capcom'
 PLATFORMS = ('gba', 'nds', 'snes', 'gb')
 ORDER = 10
-FORMATS = {'capcom': 'Capcom LZ', 'mmx': 'Capcom MMX', 'bofm': 'Capcom BoF', 'bof2': 'Capcom BoF2', 'cap8': 'Capcom 8', 'gbcap': 'Capcom GB', 'oosz': 'Capcom GBC', 'dwrl': 'Capcom RLE з маркером', 'cff3': 'Capcom LZ (Final Fight 3)', 'dcbg': "Capcom, тайли фонів (Demon's Crest)", 'dcsp': "Capcom, спрайти (Demon's Crest)", 'cff2': 'Capcom LZ (Final Fight 2)', 'wglz': 'Capcom LZ (War of the Gems)', 'wgtl': 'Capcom, тайли з масками (War of the Gems)', 'wgsz': 'Capcom LZSS 2 КБ (War of the Gems)', 'sf2m': 'Capcom, групи з масками (Super Street Fighter II)'}
+FORMATS = {'capcom': 'Capcom LZ', 'mmx': 'Capcom MMX', 'bofm': 'Capcom BoF', 'bof2': 'Capcom BoF2', 'cap8': 'Capcom 8', 'gbcap': 'Capcom GB', 'oosz': 'Capcom GBC', 'dwrl': 'Capcom RLE з маркером', 'cff3': 'Capcom LZ (Final Fight 3)', 'dcbg': "Capcom, тайли фонів (Demon's Crest)", 'dcsp': "Capcom, спрайти (Demon's Crest)", 'cff2': 'Capcom LZ (Final Fight 2)', 'wglz': 'Capcom LZ (War of the Gems)', 'wgtl': 'Capcom, тайли з масками (War of the Gems)', 'wgsz': 'Capcom LZSS 2 КБ (War of the Gems)', 'ssf2': 'Capcom, групи з масками (Super Street Fighter II)'}
 
 
 _CAPCOM_SIG = _re.compile(
@@ -3030,7 +3030,7 @@ def sf_scan(rom):
     res = []
     for o, e in sorted(keep):
         n, c, refs, w = found[o]
-        res.append([o, (n + 15) // 16 * 16, c, 'sf2m', {'n': n}])
+        res.append([o, (n + 15) // 16 * 16, c, 'ssf2', {'n': n}])
     return res
 
 
@@ -3132,13 +3132,13 @@ class CapcomSFFmt(Fmt):
 
     def reprobe(self, app, e):
         x = sf_decode(app.rom, e[0], e[4]['n'])
-        return [e[0], len(x[0]), x[1], 'sf2m', e[4]] if x else None
+        return [e[0], len(x[0]), x[1], 'ssf2', e[4]] if x else None
 
     def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
         if any(f[0] == target for f in found):
             return []
         x = sf_decode(app.rom, target, entry[4]['n'])
-        return [[target, len(x[0]), x[1], 'sf2m', entry[4]]] if x else []
+        return [[target, len(x[0]), x[1], 'ssf2', entry[4]]] if x else []
 
 
 def scan_full(rom, platform, opt):
@@ -3186,7 +3186,7 @@ def unpack(rom, e):
         return dwrl_decompress(rom, e[0])
     if f == 'cff3':
         return cff3_decompress(rom, e[0])
-    if f == 'sf2m':
+    if f == 'ssf2':
         return sf_decode(rom, e[0], e[4]['n'])
     return None
 
@@ -3220,7 +3220,7 @@ def pack(data, kind, meta):
         return dwrl_compress(data)
     if kind == 'cff3':
         return cff3_compress(data)
-    if kind == 'sf2m':
+    if kind == 'ssf2':
         return sf_encode(data, meta)
     raise ValueError(kind)
 
@@ -3238,4 +3238,4 @@ def probe_block(rom, off, kind, max_size, strict):
 BEHAVIORS = {'capcom': CapcomTableFmt, 'mmx': CapcomTableFmt, 'bofm': CapcomBoFFmt, 'bof2': CapcomBoFFmt,
              'cap8': Capcom8Fmt, 'gbcap': CapcomGBFmt, 'oosz': CapcomOraFmt, 'dwrl': CapcomDWFmt,
              'cff3': CapcomFF3Fmt, 'dcbg': CapcomDCFmt, 'dcsp': CapcomDCFmt, 'cff2': CapcomFF2Fmt,
-             'wglz': CapcomWGFmt, 'wgsz': CapcomWGFmt, 'wgtl': CapcomWGFmt, 'sf2m': CapcomSFFmt}
+             'wglz': CapcomWGFmt, 'wgsz': CapcomWGFmt, 'wgtl': CapcomWGFmt, 'ssf2': CapcomSFFmt}

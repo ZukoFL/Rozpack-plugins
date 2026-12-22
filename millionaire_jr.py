@@ -7,7 +7,7 @@ API = 1
 NAME = 'Who Wants to Be a Millionaire Junior (GBA)'
 PLATFORMS = ('gba',)
 ORDER = 80
-FORMATS = {'wwlz': 'Millionaire Jr: LZ77 у банках зображень'}
+FORMATS = {'wmjr': 'Millionaire Jr: LZ77 у банках зображень'}
 
 # =====================================================================
 #  Зображення лежать у «банках»: [кількість 16][2 байти][4 байти][зсуви записів 32 × кількість,
@@ -73,7 +73,7 @@ def ww_scan(rom):
         e = (cl + 3) & ~3
         if E + e <= n and not any(r[E + cl:E + e]):
             cl = e
-        out.append([E, b[0], cl, 'wwlz', {'slots': sl, 'bases': bs, 'pre': r[E:E + 4].hex(), 'n': b[0]}])
+        out.append([E, b[0], cl, 'wmjr', {'slots': sl, 'bases': bs, 'pre': r[E:E + 4].hex(), 'n': b[0]}])
     return out
 
 
@@ -144,4 +144,4 @@ def probe_block(rom, off, kind, max_size, strict):
     return (b[0], 4 + b[1]) if b and b[2] == 'lz77' else None
 
 
-BEHAVIORS = {'wwlz': WWFmt}
+BEHAVIORS = {'wmjr': WWFmt}
