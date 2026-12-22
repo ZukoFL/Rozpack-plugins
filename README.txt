@@ -260,6 +260,8 @@
                    Jurassic Park (SNES): LZ бітовим потоком (16-бітні слова; графіка поза RNC); блоки з адресою в коді можна переносити
   heartbeat.py     Heartbeat LZSS (Dragon Quest III і Dragon Quest VI, SNES): карти міст, підземель і світу,
                    розкладки вікон і екранів (тайли в цих іграх не стиснені); адреси з таблиць гри
+  pocketstudios.py Pocket Studios: Alone in the Dark: The New Nightmare (GBC): бітовий LZ (заставки, вікна)
+                   і словниковий формат (фони кімнат, портрети); лише заміна на місці
   hotgen.py        HotGen: LZ Star Wars Episode I: Obi-Wan's Adventures (GBC): рівні (карта + тайли),
                    кімнати, графіка з коду; лише заміна на місці
   jaleco.py        Jaleco: LZSS Brawl Brothers (SNES): графіка й дані з коду та суміжні блоки; лише заміна на місці
