@@ -85,7 +85,7 @@ def zl_scan(rom):
                 continue
             if p not in refs:
                 b = bios_probe(r, p, 0x40000, strict=True)
-                if not b or b[2] != 'lz77':
+                if not b or b[2] != 'lz77' or b[0] < 32:     # крихітні «блоки» за голим зсувом — випадкові збіги
                     continue
                 probe[p] = b
             refs.setdefault(p, []).append((i * 4, 'off', g))

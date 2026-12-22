@@ -78,6 +78,8 @@ def ex_scan(rom, g):
         b = bios_probe(r, o, 0x40000, strict=True)
         if not b or b[2] != _KINDS[r[o]]:
             continue
+        if b[1] > b[0] and len(set(r[o:o + b[1]])) < 8:
+            continue            # «потік» довший за дані і майже з самих нулів — це палітра чи таблиця, не LZ77
         if b[2] == 'rle' and b[1] > b[0]:
             continue
         out.append([o, b[0], b[1], b[2], None])
