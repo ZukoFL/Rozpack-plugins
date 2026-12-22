@@ -257,6 +257,7 @@
   core_design.py   Core Design: RNC ProPack 2 без заголовка (Tomb Raider, Tomb Raider: Curse of the Sword, GBC):
                    тайли, карти, повноекранні картинки; лише заміна на місці
   ocean.py         Ocean: LZW The Addams Family (GB): тайли, карти; лише заміна на місці
+                   Jurassic Park (SNES): LZ бітовим потоком (16-бітні слова; графіка поза RNC); блоки з адресою в коді можна переносити
   hotgen.py        HotGen: LZ Star Wars Episode I: Obi-Wan's Adventures (GBC): рівні (карта + тайли),
                    кімнати, графіка з коду; лише заміна на місці
   jaleco.py        Jaleco: LZSS Brawl Brothers (SNES): графіка й дані з коду та суміжні блоки; лише заміна на місці
