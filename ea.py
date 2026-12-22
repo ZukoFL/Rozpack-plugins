@@ -13,7 +13,7 @@ ORDER = 45
 FORMATS = {'ealz': 'EA LZSS', 'shlz': 'WayForward LZSS (GBC)', 'eads': 'EA LZSS 2 КБ',
            'eazm': 'EA маска нулів', 'eadt': 'EA тайли (зміни)', 'eapb': 'EA карта (PackBits)',
            'eabm': 'EA карта (словник)', 'easn': 'EA LZSS (SNES)',
-           'mjlz': 'EA LZ (Michael Jordan: Chaos in the Windy City)'}
+           'mjlz': 'EA LZ (Michael Jordan: Chaos in the Windy City)', 'mjhf': 'EA Гаффман, тайлсети (Michael Jordan)'}
 
 
 # =====================================================================
@@ -1041,6 +1041,129 @@ def mj_encode(data):
 
 
 
+def _mj_tokens(d):
+    """Оптимальний розбір: список ('l', байт) / ('m', відстань, довжина)."""
+    n = len(d)
+    head = {}; best = [None] * n
+    for i in range(n):
+        if i + 3 <= n:
+            key = d[i:i + 3]
+            lst = head.get(key)
+            if lst:
+                bl = 0; bj = 0; lim = min(272, n - i); cnt = 0
+                for j in reversed(lst):
+                    if i - j > 4095: break
+                    cnt += 1
+                    if cnt > 256: break
+                    if bl and (bl >= lim or d[j + bl] != d[i + bl]): continue
+                    L = 3
+                    while L < lim and d[j + L] == d[i + L]: L += 1
+                    if L > bl:
+                        bl, bj = L, j
+                        if L == lim: break
+                if bl >= 3: best[i] = (bl, i - bj)
+                lst.append(i)
+            else:
+                head[key] = [i]
+    INF = 1 << 60
+    cost = [INF] * (n + 1); how = [1] * (n + 1); cost[n] = 0
+    for i in range(n - 1, -1, -1):
+        c = 9 + cost[i + 1]; h = 1
+        if best[i]:
+            L0 = best[i][0]
+            for L in (range(3, L0 + 1) if L0 <= 40 else list(range(3, 41)) + [L0]):
+                v = (17 if L <= 17 else 25) + cost[i + L]
+                if v < c: c, h = v, L
+        cost[i] = c; how[i] = h
+    toks = []; i = 0
+    while i < n:
+        L = how[i]
+        if L == 1: toks.append(['l', d[i]]); i += 1
+        else: toks.append(['m', best[i][1], L, L > 17]); i += L
+    return toks
+
+
+def _mj_emit(toks):
+    out = bytearray(); fp = -1; nb = 0
+    def flag(b):
+        nonlocal fp, nb
+        if nb == 0:
+            fp = len(out); out.append(0); nb = 8
+        nb -= 1
+        if b: out[fp] |= 1 << nb
+    for t in toks:
+        if t[0] == 'l':
+            flag(1); out.append(t[1])
+        else:
+            _, dist, L, lng = t
+            flag(0)
+            if not lng:
+                w = dist | (L - 2) << 12
+                out += bytes((w & 255, w >> 8))
+            else:
+                out += bytes((dist & 255, dist >> 8, L - 17))
+    flag(0); out += b'\0\0'
+    return bytes(out)
+
+
+def mj_encode_exact(data, target):
+    """Стиснення рівно в target байтів (гра шукає дані після блока за його довжиною)."""
+    d = bytes(data)
+    toks = _mj_tokens(d)
+    k0 = len(toks) + 1
+    B0 = sum(1 if x[0] == 'l' else (3 if x[3] else 2) for x in toks) + 2
+    S = B0 + (k0 + 7) // 8
+    if S > target:
+        raise ValueError('Стиснений блок більший за оригінал (%d > %d байт).' % (S, target))
+    D = target - S
+    # дії: A — копія L=17 коротка→довга (+1 Б); C — копія 4..17 → літерал + копія L-1 (+1 Б, +1 прапорець);
+    # T — копія L=3 → 3 літерали (+1 Б, +2 прапорці); E — копія L≥6 (коротка) → дві копії (+2 Б, +1 прапорець)
+    nA = sum(1 for t in toks if t[0] == 'm' and t[2] == 17 and not t[3])
+    nC = sum(1 for t in toks if t[0] == 'm' and 4 <= t[2] <= 17 and not t[3])
+    nT = sum(1 for t in toks if t[0] == 'm' and t[2] == 3)
+    nE = sum(1 for t in toks if t[0] == 'm' and 6 <= t[2] <= 17 and not t[3])
+    plan = None
+    for e in range(0, min(nE, D // 2 + 2) + 1):
+        for t3 in range(0, min(nT, D + 2) + 1):
+            for c in range(0, min(nC, D + 2) + 1):
+                if c + e > nC: break
+                k = k0 + c + 2 * t3 + e
+                base = B0 + c + t3 + 2 * e + (k + 7) // 8
+                a = target - base
+                if 0 <= a <= nA - 0:
+                    plan = (a, c, t3, e)
+                    break
+            if plan: break
+        if plan: break
+    if plan is None:
+        raise ValueError('Не вдалося підігнати стиснений блок точно під %d байт.' % target)
+    a, c, t3, e = plan
+    new = []; pos = 0
+    for t in toks:
+        if t[0] == 'l':
+            new.append(t); pos += 1; continue
+        _, dist, L, lng = t
+        if e and 6 <= L <= 17 and not lng and not (a and L == 17):
+            h = L // 2
+            new += [['m', dist, h, False], ['m', dist, L - h, False]]; e -= 1
+        elif a and L == 17 and not lng:
+            new.append(['m', dist, 17, True]); a -= 1
+        elif c and 4 <= L <= 17 and not lng:
+            new += [['l', d[pos]], ['m', dist, L - 1, False]]; c -= 1
+        elif t3 and L == 3:
+            new += [['l', d[pos]], ['l', d[pos + 1]], ['l', d[pos + 2]]]; t3 -= 1
+        else:
+            new.append(t)
+        pos += L
+    out = _mj_emit(new)
+    if len(out) != target:
+        raise ValueError('Не вдалося підігнати стиснений блок точно під %d байт (вийшло %d).' % (target, len(out)))
+    x = mj_decode(out, 0)
+    if not x or x[0] != d:
+        raise ValueError('mj: самоперевірка не пройшла')
+    return out
+
+
 def mj_scan(rom):
     r = bytes(rom)
     if not _MJ_SIG.search(r, 0, min(len(r), 0x80000)):
@@ -1070,7 +1193,11 @@ def mj_scan(rom):
         o = (((m.group(2)[0] & 0x3F) << 16) | m.group(1)[0] | m.group(1)[1] << 8) + hdr
         if o in starts and not any(k == 'c' and q <= m.start() <= q + 5 for k, q in refs.get(o, ())):
             refs.setdefault(o, []).append(('t', m.start()))
-    return [[p, len(x[0]), x[1] - p, 'mjlz', {'refs': tuple(refs.get(p, ()))}] for p, x in found]
+    res = [[p, len(x[0]), x[1] - p, 'mjlz', {'refs': tuple(refs.get(p, ()))}] for p, x in found]
+    hf = mjhf_scan(r, starts, hdr)
+    taken = [(e[0], e[0] + e[2]) for e in hf]
+    res = [e for e in res if not any(a < e[0] + e[2] and e[0] < b for a, b in taken)]
+    return sorted(res + hf)
 
 
 class MJFmt(Fmt):
@@ -1085,7 +1212,16 @@ class MJFmt(Fmt):
         return [p for _k, p in self._refs(e)]
 
     def pack_for(self, rom, e, data):
+        if not self._refs(e):
+            # блок з архіву рівня: гра шукає наступні дані за довжиною стисненого потоку — довжина має лишитися тією ж
+            return mj_encode_exact(data, e[2])
         return mj_encode(data)
+
+    def in_place(self, dlg):
+        return not self._refs(dlg.entry)
+
+    def in_place_why(self, dlg):
+        return 'блок з архіву рівня: гра шукає наступні дані за довжиною потоку, тож пакуємо рівно в старий розмір'
 
     def target_problem(self, dlg, tgt):
         if tgt != dlg.entry[0] and not self._refs(dlg.entry):
@@ -1125,6 +1261,201 @@ class MJFmt(Fmt):
         return [[target, len(x[0]), x[1] - target, 'mjlz', entry[4]]] if x else []
 
 
+
+# =====================================================================
+#  Michael Jordan: тайлсети рівнів — стиснення Гаффмана з контекстом ($C1:8CD5). Розділ архіву рівня:
+#  16×16 частот (дерево для кожного «попереднього пікселя»; для першого пікселя рядка — піксель над ним,
+#  для першого пікселя тайла — 0), далі тайли поспіль: молодші 6 біт першого байта — довжина тайла в байтах,
+#  біти коду — з 6-го біта першого байта, далі молодший біт першим. 64 пікселі 4bpp на тайл.
+#  Адреса розділу — зсув у заголовку архіву; розділ можна лише замінити на місці (не більшого розміру).
+# =====================================================================
+def mj_tree(freq):
+    """Дерево як у грі ($C1:8F0C): вузли 0–15 — листки, далі внутрішні. Повертає (корінь, діти)."""
+    f = list(freq) + [0] * 16
+    kids = {}
+    nxt = 16
+    while True:
+        m1 = m2 = 0x8000; i1 = i2 = None
+        for x in range(nxt - 1, -1, -1):
+            a = f[x]
+            if a == 0: continue
+            if a < m1:
+                m2, i2 = m1, i1; m1, i1 = a, x
+            elif a < m2:
+                m2, i2 = a, x
+        if m2 & 0x8000:
+            return i1, kids
+        f[nxt] = m1 + m2
+        f[i1] = 0
+        f[i2] = 0
+        kids[nxt] = (i1, i2)
+        nxt += 1
+
+
+def mj_codes(freq):
+    root, kids = mj_tree(freq)
+    codes = {}
+    def walk(n, c):
+        if n < 16: codes[n] = c; return
+        a, b = kids[n]
+        walk(a, c + [0]); walk(b, c + [1])
+    if root is not None and root >= 16: walk(root, [])
+    return root, kids, codes
+
+
+def mjhf_tile(r, p, trees):
+    """64 пікселі тайла з чанка за адресою p (довжина — молодші 6 біт першого байта)."""
+    L = r[p] & 0x3F
+    if L == 0: return None
+    bits = [(r[p] >> 6) & 1, (r[p] >> 7) & 1]
+    for q in range(p + 1, p + L):
+        b = r[q]
+        bits += [(b >> k) & 1 for k in range(8)]
+    bi = 0; px = []
+    ctx = 0
+    for i in range(64):
+        root, kids = trees[ctx]
+        if root is None or root < 16: return None
+        n = root
+        while n >= 16:
+            if bi >= len(bits): return None
+            n = kids[n][bits[bi]]; bi += 1
+        px.append(n)
+        ctx = px[i - 7] if (i & 7) == 7 and i >= 7 else n
+    return px, L
+
+
+def mjhf_decode(r, h, count):
+    trees = [mj_tree(r[h + 16 * k:h + 16 * k + 16]) for k in range(16)]
+    p = h + 256; out = bytearray()
+    for t in range(count):
+        x = mjhf_tile(r, p, trees)
+        if not x: return None
+        px, L = x
+        tile = bytearray(32)
+        for y in range(8):
+            for c in range(8):
+                v = px[y * 8 + c]
+                for b in range(4):
+                    if v >> b & 1: tile[2 * y + (b >> 1) * 16 + (b & 1)] |= 0x80 >> c
+        out += tile; p += L
+    return bytes(out), p
+
+
+def _mj_px(t):
+    px = []
+    for y in range(8):
+        for c in range(8):
+            v = 0
+            for b in range(4):
+                if t[2 * y + (b >> 1) * 16 + (b & 1)] & (0x80 >> c): v |= 1 << b
+            px.append(v)
+    return px
+
+
+def mjhf_encode(data):
+    d = bytes(data)
+    if not d or len(d) % 32:
+        raise ValueError('Розмір має бути кратним 32 байтам (тайли 4bpp).')
+    tiles = [_mj_px(d[i:i + 32]) for i in range(0, len(d), 32)]
+    cnt = [[0] * 16 for _ in range(16)]
+    for px in tiles:
+        ctx = 0
+        for i, v in enumerate(px):
+            cnt[ctx][v] += 1
+            ctx = px[i - 7] if (i & 7) == 7 else v
+    best = None
+    for scale in (255, 240, 224, 208, 192, 176, 160, 144, 128, 112, 96, 80, 64, 48):
+        freq = []
+        for k in range(16):
+            c = cnt[k]
+            m = max(c)
+            if m == 0:
+                freq.append([0] * 16); continue
+            f = [0 if x == 0 else max(1, (x * scale + m - 1) // m) for x in c]
+            if sum(1 for x in f if x) == 1:          # дереву потрібні щонайменше два листки
+                f[1 if f[0] else 0] = 1
+            freq.append(f)
+        codes = [mj_codes(f)[2] for f in freq]
+        out = bytearray(bytes(sum(freq, [])))
+        okk = True
+        for px in tiles:
+            bits = []
+            ctx = 0
+            for i, v in enumerate(px):
+                bits += codes[ctx][v]
+                ctx = px[i - 7] if (i & 7) == 7 else v
+            L = 1 + max(0, (len(bits) - 2 + 7) // 8)
+            if L > 63:
+                okk = False; break
+            ch = bytearray(L)
+            ch[0] = L
+            for j, b in enumerate(bits):
+                if b:
+                    if j < 2: ch[0] |= 1 << (6 + j)
+                    else: ch[1 + (j - 2) // 8] |= 1 << ((j - 2) % 8)
+            out += ch
+        if okk and (best is None or len(out) < len(best)):
+            best = out
+    if best is None:
+        raise ValueError('Тайл не вміщається в 63 байти стисненого потоку.')
+    return bytes(best)
+
+
+
+def mjhf_scan(r, lzstarts, hdr):
+    res = []
+    n = len(r)
+    for b in range(hdr, n - 8):
+        if r[b + 1] or r[b] < 0x0B:
+            continue
+        rel2 = r[b + 2] | r[b + 3] << 8 | r[b + 4] << 16
+        rel5 = r[b + 5] | r[b + 6] << 8 | r[b + 7] << 16
+        if not (r[b] < rel2 and 0x100 < rel5 - rel2 and b + rel5 in lzstarts):
+            continue
+        h = b + rel2
+        e = b + rel5
+        p = h + 256
+        cnt = 0
+        ok = True
+        while p < e:
+            L = r[p] & 0x3F
+            if L == 0:
+                ok = False
+                break
+            if L == 1 and cnt:                   # доповнення після останнього тайла (наш пакувальник)
+                p += 1
+                continue
+            p += L
+            cnt += 1
+        if not ok or p != e or not cnt:
+            continue
+        x = mjhf_decode(r, h, cnt)
+        if x:
+            res.append([h, len(x[0]), e - h, 'mjhf', {'n': cnt, 'arch': b}])
+    return res
+
+
+class MJHFFmt(Fmt):
+    """Тайлсет рівня (Гаффман): лише на місці — розмір не може перевищувати оригінальний."""
+    WARN_BIGGER = True
+
+    def in_place(self, dlg):
+        return True
+
+    def in_place_why(self, dlg):
+        return 'розділ лежить усередині архіву рівня (зсуви в заголовку архіву) — замінити можна лише на місці'
+
+    def pack_for(self, rom, e, data):
+        x = mjhf_encode(data)
+        if len(x) > e[2]:
+            raise ValueError('Стиснений тайлсет більший за оригінал (%d > %d байт).' % (len(x), e[2]))
+        return x + b'\x01' * (e[2] - len(x))   # доповнення однобайтовими «тайлами» до старого розміру
+
+    def reprobe(self, app, e):
+        x = mjhf_decode(app.rom, e[0], e[4]['n'])
+        return [e[0], len(x[0]), e[2], 'mjhf', e[4]] if x else None
+
 # =====================================================================
 #  Підключення до Rozpack
 # =====================================================================
@@ -1145,6 +1476,9 @@ def unpack(rom, e):
     if k == 'mjlz':
         x = mj_decode(rom, e[0])
         return (x[0], x[1] - e[0]) if x else None
+    if k == 'mjhf':
+        x = mjhf_decode(rom, e[0], e[4]['n']) if isinstance(e[4], dict) else None
+        return (x[0], e[2]) if x else None
     if k == 'easn':
         return easn_decompress(rom, e[0])
     if k == 'ealz':
@@ -1169,6 +1503,8 @@ def unpack(rom, e):
 def pack(data, kind, meta):
     if kind == 'mjlz':
         return mj_encode(data)
+    if kind == 'mjhf':
+        return mjhf_encode(data)
     if kind == 'easn':
         return easn_compress(data)
     if kind == 'ealz':
@@ -1204,4 +1540,4 @@ def probe_block(rom, off, kind, max_size, strict):
 
 
 BEHAVIORS = {'ealz': EALZFmt, 'shlz': ShantaeFmt, 'eads': EADSFmt, 'eazm': EADSFmt, 'eadt': EADSFmt,
-             'eapb': EAMapFmt, 'eabm': EAMapFmt, 'easn': EASnesFmt, 'mjlz': MJFmt}
+             'eapb': EAMapFmt, 'eabm': EAMapFmt, 'easn': EASnesFmt, 'mjlz': MJFmt, 'mjhf': MJHFFmt}
