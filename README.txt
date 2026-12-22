@@ -163,6 +163,7 @@
                    LZSS 2 КБ, маска нулів (кадри спрайтів), тайли «зміни щодо попереднього», карти тайлів
                    (PackBits слів і словник з бітовими індексами)
                    Desert Strike: Return to the Gulf (SNES, EA LZSS: тайли й карти — лише заміна на місці)
+                   Michael Jordan: Chaos in the Windy City (SNES): LZ (прапорці, відстань 12 біт); частина блоків — в архівах рівнів (лише на місці)
   sega.py          Comix Zone (MD); Sonic the Hedgehog 2 (MD): Kosinski з таблиці 16-бітних зсувів
                    (розкладки рівнів) і з коду гри;
                    Streets of Rage (MD): Kosinski і Enigma з таблиць рівнів;

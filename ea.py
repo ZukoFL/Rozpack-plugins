@@ -12,7 +12,8 @@ PLATFORMS = ('md', 'gb', 'snes')
 ORDER = 45
 FORMATS = {'ealz': 'EA LZSS', 'shlz': 'WayForward LZSS (GBC)', 'eads': 'EA LZSS 2 КБ',
            'eazm': 'EA маска нулів', 'eadt': 'EA тайли (зміни)', 'eapb': 'EA карта (PackBits)',
-           'eabm': 'EA карта (словник)', 'easn': 'EA LZSS (SNES)'}
+           'eabm': 'EA карта (словник)', 'easn': 'EA LZSS (SNES)',
+           'mjlz': 'EA LZ (Michael Jordan: Chaos in the Windy City)'}
 
 
 # =====================================================================
@@ -941,6 +942,189 @@ class EASnesFmt(Fmt):
         return []
 
 
+
+# =====================================================================
+#  Michael Jordan: Chaos in the Windy City (SNES): LZ ($C2:2D84) — байт-прапорці (старший біт першим):
+#  1 — байт як є; 0 — слово W: відстань W & FFF (0 — кінець), довжина (W >> 12) + 2, а якщо W >> 12 = 0 —
+#  ще байт: довжина байт + 17. Копія — MVN (байт за байтом). Адреси в коді: LDY #(банк:адреса_ст) / LDA #адреса;
+#  частина блоків лежить в архівах рівнів (зсуви в заголовку архіву) — їх можна замінити лише на місці.
+# =====================================================================
+_MJ_SIG = _re.compile(rb'\xab\xa0\x00\x00\xb7(.)\xc8\x29\xff\x00\xeb\x09\x80\x00\x85(.)\x06\2\x90.\xf0.\xb7\1\xc8', _re.S)
+
+def mj_decode(r, p, maxo=0x10000):
+    """(дані, кінець) або None."""
+    try:
+        q = p; out = bytearray(); fl = 0; nb = 0
+        while True:
+            if nb == 0:
+                fl = r[q]; q += 1; nb = 8
+            nb -= 1
+            b = fl >> 7 & 1; fl = (fl << 1) & 0xFF
+            if b:
+                out.append(r[q]); q += 1
+            else:
+                w = r[q] | r[q + 1] << 8
+                d = w & 0xFFF
+                if d == 0:
+                    return bytes(out), q + 2
+                n = w >> 12; q += 2
+                if n:
+                    L = n + 2
+                else:
+                    L = r[q] + 17; q += 1
+                s = len(out) - d
+                if s < 0: return None
+                for k in range(L): out.append(out[s + k])
+            if len(out) > maxo: return None
+    except IndexError:
+        return None
+
+
+def mj_encode(data):
+    d = bytes(data); n = len(d)
+    if not 1 <= n <= 0xFFFF:
+        raise ValueError('Розмір даних має бути від 1 до 65535 байтів.')
+    head = {}; best = [None] * n
+    for i in range(n):
+        if i + 3 <= n:
+            key = d[i:i + 3]
+            lst = head.get(key)
+            if lst:
+                bl = 0; bj = 0; lim = min(272, n - i); cnt = 0
+                for j in reversed(lst):
+                    if i - j > 4095: break
+                    cnt += 1
+                    if cnt > 256: break
+                    if bl and (bl >= lim or d[j + bl] != d[i + bl]): continue
+                    L = 3
+                    while L < lim and d[j + L] == d[i + L]: L += 1
+                    if L > bl:
+                        bl, bj = L, j
+                        if L == lim: break
+                if bl >= 3: best[i] = (bl, i - bj)
+                lst.append(i)
+            else:
+                head[key] = [i]
+    INF = 1 << 60
+    cost = [INF] * (n + 1); how = [1] * (n + 1); cost[n] = 0
+    for i in range(n - 1, -1, -1):
+        c = 9 + cost[i + 1]; h = 1
+        if best[i]:
+            L0 = best[i][0]
+            for L in (range(3, L0 + 1) if L0 <= 40 else list(range(3, 41)) + [L0]):
+                v = (17 if L <= 17 else 25) + cost[i + L]
+                if v < c: c, h = v, L
+        cost[i] = c; how[i] = h
+    out = bytearray(); fp = -1; nb = 0
+    def flag(b):
+        nonlocal fp, nb
+        if nb == 0:
+            fp = len(out); out.append(0); nb = 8
+        nb -= 1
+        if b: out[fp] |= 1 << nb
+    i = 0
+    while i < n:
+        L = how[i]
+        if L == 1:
+            flag(1); out.append(d[i]); i += 1
+        else:
+            dist = best[i][1]
+            flag(0)
+            if L <= 17:
+                w = dist | (L - 2) << 12
+                out += bytes((w & 255, w >> 8))
+            else:
+                out += bytes((dist & 255, dist >> 8, L - 17))
+            i += L
+    flag(0); out += b'\0\0'
+    return bytes(out)
+
+
+
+def mj_scan(rom):
+    r = bytes(rom)
+    if not _MJ_SIG.search(r, 0, min(len(r), 0x80000)):
+        return []
+    hdr = snes_copier_header(r)
+    found = []
+    p = hdr
+    while p < len(r):
+        if r[p] == r[p + 1] == r[p + 2] == r[p + 3] if p + 4 <= len(r) else True:
+            p += 1                              # заповнення (FF/00) — не потік
+            continue
+        x = mj_decode(r, p)
+        if x and len(x[0]) >= 128 and 32 <= x[1] - p < len(x[0]) and len(x[0]) <= 12 * (x[1] - p):
+            found.append((p, x))
+            p = x[1]
+        else:
+            p += 1
+    starts = {p for p, _ in found}
+    refs = {}
+    for m in _re.finditer(rb'\xa0(.)([\xc0-\xff])\xa9(.)(.)', r, _re.S):   # LDY #(банк, адреса ст.) / LDA #адреса
+        if m.group(1) != m.group(4):
+            continue
+        o = (((m.group(2)[0] & 0x3F) << 16) | m.group(3)[0] | m.group(4)[0] << 8) + hdr
+        if o in starts:
+            refs.setdefault(o, []).append(('c', m.start()))
+    for m in _re.finditer(rb'(?=(..)([\xc0-\xff]))', r, _re.S):            # таблиці [адреса][банк]
+        o = (((m.group(2)[0] & 0x3F) << 16) | m.group(1)[0] | m.group(1)[1] << 8) + hdr
+        if o in starts and not any(k == 'c' and q <= m.start() <= q + 5 for k, q in refs.get(o, ())):
+            refs.setdefault(o, []).append(('t', m.start()))
+    return [[p, len(x[0]), x[1] - p, 'mjlz', {'refs': tuple(refs.get(p, ()))}] for p, x in found]
+
+
+class MJFmt(Fmt):
+    """Michael Jordan: блоки з адресою в коді чи таблиці можна переносити; блоки з архівів — лише на місці."""
+    SNES_POINTERS = True
+    WARN_BIGGER = True
+
+    def _refs(self, e):
+        return e[4]['refs'] if len(e) > 4 and isinstance(e[4], dict) else ()
+
+    def pointers(self, app, e):
+        return [p for _k, p in self._refs(e)]
+
+    def pack_for(self, rom, e, data):
+        return mj_encode(data)
+
+    def target_problem(self, dlg, tgt):
+        if tgt != dlg.entry[0] and not self._refs(dlg.entry):
+            return ('Вказівника на блок не знайдено (блок з архіву рівня): замінити можна лише на тому ж місці.', True)
+        return None
+
+    def repoint(self, app, entry, target, ptrs):
+        o = target - snes_copier_header(app.rom)
+        a = o & 0xFFFF
+        b = 0xC0 | (o >> 16)
+        n = 0
+        for k, p in self._refs(entry):
+            if p not in ptrs:
+                continue
+            if k == 'c':
+                app.rom[p + 1] = a >> 8
+                app.rom[p + 2] = b
+                app.rom[p + 4] = a & 0xFF
+                app.rom[p + 5] = a >> 8
+            else:
+                app.rom[p] = a & 0xFF
+                app.rom[p + 1] = a >> 8
+                app.rom[p + 2] = b
+            n += 1
+        return n
+
+    def reprobe(self, app, e):
+        x = mj_decode(app.rom, e[0])
+        return [e[0], len(x[0]), x[1] - e[0], 'mjlz', e[4]] if x else None
+
+    REPROBE_KEEP_OFF = False
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        x = mj_decode(app.rom, target)
+        return [[target, len(x[0]), x[1] - target, 'mjlz', entry[4]]] if x else []
+
+
 # =====================================================================
 #  Підключення до Rozpack
 # =====================================================================
@@ -952,12 +1136,15 @@ def scan_tables(rom, platform):
     if platform == 'md':
         return eads_scan(rom) + ea_us_scan(rom)
     if platform == 'snes':
-        return easn_scan(rom)
+        return easn_scan(rom) + mj_scan(rom)
     return shlz_scan(rom) if platform == 'gb' else []
 
 
 def unpack(rom, e):
     k = e[3]
+    if k == 'mjlz':
+        x = mj_decode(rom, e[0])
+        return (x[0], x[1] - e[0]) if x else None
     if k == 'easn':
         return easn_decompress(rom, e[0])
     if k == 'ealz':
@@ -980,6 +1167,8 @@ def unpack(rom, e):
 
 
 def pack(data, kind, meta):
+    if kind == 'mjlz':
+        return mj_encode(data)
     if kind == 'easn':
         return easn_compress(data)
     if kind == 'ealz':
@@ -1006,10 +1195,13 @@ def probe_block(rom, off, kind, max_size, strict):
         r = eads_decode(rom, off, max(max_size, 0x10000))
     elif kind == 'eadt':
         r = eadt_decode(rom, off)
+    elif kind == 'mjlz':
+        r = mj_decode(rom, off)
+        return (len(r[0]), r[1] - off) if r else None
     else:
         return None
     return (len(r[0]), r[1]) if r else None
 
 
 BEHAVIORS = {'ealz': EALZFmt, 'shlz': ShantaeFmt, 'eads': EADSFmt, 'eazm': EADSFmt, 'eadt': EADSFmt,
-             'eapb': EAMapFmt, 'eabm': EAMapFmt, 'easn': EASnesFmt}
+             'eapb': EAMapFmt, 'eabm': EAMapFmt, 'easn': EASnesFmt, 'mjlz': MJFmt}
