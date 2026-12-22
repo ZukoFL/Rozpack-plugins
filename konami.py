@@ -2,7 +2,7 @@
 """Плагін Rozpack. Konami: Konami LZ (Contra III, TMNT IV, Castlevania: Dracula X), Konami LZSS на Mega Drive (TMNT: The Hyperstone Heist,
 Tiny Toon Adventures), Konami LZ (Contra: Hard Corps), Metal Gear Solid (GBC), LZSS Castlevania Legends і TMNT III (GB),
 RLE TMNT: Back from the Sewers (GB),
-RLE і LZSS Tiny Toon Adventures: Babs' Big Break (GB), LZSS Yu-Gi-Oh! Dark Duel Stories (GBC).
+RLE і LZSS Tiny Toon Adventures: Babs' Big Break (GB), LZSS Yu-Gi-Oh! Dark Duel Stories (GBC), LZ Axelay (SNES).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
@@ -11,7 +11,7 @@ API = 1
 NAME = 'Konami'
 PLATFORMS = ('snes', 'md', 'gb')
 ORDER = 20
-FORMATS = {'kon': 'Konami LZ', 'kon2': 'Konami LZ (ранній)', 'kon3': 'Konami LZ (маска)', 'kmd': 'Konami LZSS (MD)', 'kmd0': 'Konami LZSS (MD, без розміру)', 'kmdg': 'Konami LZSS (MD, архів)', 'kmd2': 'Konami LZ (MD)', 'kmd3': 'Konami LZ (MD, кільце 1 КБ)', 'mgsz': 'Konami LZ (GBC)', 'cvlz': 'Konami LZSS (GB)', 'tmrl': 'Konami RLE (TMNT GB)', 'tbrl': 'Konami RLE (Tiny Toon GB)', 'tblz': 'Konami LZSS (Tiny Toon GB)', 'gmlz': 'Konami LZ (Goemon GBC)', 'kdlz': 'Konami LZSS (Kid Dracula GB)', 'kdrl': 'Konami RLE (Kid Dracula GB)', 'ygoz': 'Konami LZSS (Yu-Gi-Oh! GBC)', 'ksrz': 'Konami LZ (Sunset Riders)'}
+FORMATS = {'kon': 'Konami LZ', 'kon2': 'Konami LZ (ранній)', 'kon3': 'Konami LZ (маска)', 'kmd': 'Konami LZSS (MD)', 'kmd0': 'Konami LZSS (MD, без розміру)', 'kmdg': 'Konami LZSS (MD, архів)', 'kmd2': 'Konami LZ (MD)', 'kmd3': 'Konami LZ (MD, кільце 1 КБ)', 'mgsz': 'Konami LZ (GBC)', 'cvlz': 'Konami LZSS (GB)', 'tmrl': 'Konami RLE (TMNT GB)', 'tbrl': 'Konami RLE (Tiny Toon GB)', 'tblz': 'Konami LZSS (Tiny Toon GB)', 'gmlz': 'Konami LZ (Goemon GBC)', 'kdlz': 'Konami LZSS (Kid Dracula GB)', 'kdrl': 'Konami RLE (Kid Dracula GB)', 'ygoz': 'Konami LZSS (Yu-Gi-Oh! GBC)', 'ksrz': 'Konami LZ (Sunset Riders)', 'kaxl': 'Konami LZ (Axelay)'}
 
 
 # =====================================================================
@@ -4213,6 +4213,295 @@ class KonamiSRFmt(Fmt):
         return [[target, len(x[0]), x[1], 'ksrz', entry[4]]] if x else []
 
 
+# =====================================================================
+#  SNES: Axelay — LZ із бітами-прапорцями, що йдуть упереміш із байтами (старший біт першим).
+#    1 + байт                       — байт як є;
+#    0 0 nn + байт b                — копія nn+2 байтів з відстані 256−b (1–256);
+#    0 1 + b0 b1                    — відстань 8192 − (b0<<5 | b1>>3); довжина (b1&7)+2, а якщо b1&7 = 0 —
+#                                     ще байт c: c = 0 — кінець, інакше c+1 байтів.
+#  Заголовка немає. Розпаковувач $00:8922: X = адреса, A = банк<<8 | банк призначення, Y = куди.
+#  Адреси — у коді (LDX #адреса / LDA #банк / XBA / LDY # / LDA # / JSL); блоки здебільшого йдуть
+#  один за одним, тож Rozpack знаходить і ті, що йдуть за ними.
+# =====================================================================
+_KAX_SIG = bytes.fromhex('a7e0eb4a4a4a0900e085e9')
+_KAX_CALL = _re.compile(rb'\xa2(..)\xa9(.)\xeb\xa0..\xa9.\x22(..)[\x00\x80]', _re.S)
+
+
+def kax_decode(r, p, maxo=0x10000):
+    n = len(r)
+    q = p
+    out = bytearray()
+    f = 0
+    c = 0
+    try:
+        while True:
+            if not c:
+                f = r[q]
+                q += 1
+                c = 8
+            c -= 1
+            b = f & 0x80
+            f = (f << 1) & 0xFF
+            if b:
+                out.append(r[q])
+                q += 1
+                continue
+            if not c:
+                f = r[q]
+                q += 1
+                c = 8
+            c -= 1
+            b = f & 0x80
+            f = (f << 1) & 0xFF
+            if b:
+                b0 = r[q]
+                b1 = r[q + 1]
+                q += 2
+                d = 8192 - ((b0 << 5) | (b1 >> 3))
+                L = b1 & 7
+                if L:
+                    L += 2
+                else:
+                    L = r[q]
+                    q += 1
+                    if not L:
+                        break
+                    L += 1
+            else:
+                nn = 0
+                for _ in range(2):
+                    if not c:
+                        f = r[q]
+                        q += 1
+                        c = 8
+                    c -= 1
+                    nn = (nn << 1) | (f >> 7)
+                    f = (f << 1) & 0xFF
+                d = 256 - r[q]
+                q += 1
+                L = nn + 2
+            s = len(out) - d
+            if s < 0:
+                return None
+            for i in range(L):
+                out.append(out[s + i])
+            if len(out) > maxo:
+                return None
+    except IndexError:
+        return None
+    if q > n:
+        return None
+    return bytes(out), q
+
+
+def kax_encode(data):
+    d = bytes(data)
+    n = len(d)
+    if not n:
+        raise ValueError('Порожні дані.')
+    heads = {}
+    ml = [0] * n
+    md = [0] * n
+    sh = [0] * n
+    shd = [0] * n
+    for i in range(n):
+        if i + 2 <= n:
+            key = d[i:i + 2]
+            lst = heads.get(key)
+            if lst:
+                lim = min(256, n - i)
+                bl = 0
+                cnt = 0
+                for s in reversed(lst):
+                    dist = i - s
+                    if dist > 8192:
+                        break
+                    cnt += 1
+                    if cnt > 1024:
+                        break
+                    if dist <= 256 and sh[i] < 5:
+                        L = 2
+                        while L < 5 and i + L < n and d[s + L] == d[i + L]:
+                            L += 1
+                        if L > sh[i]:
+                            sh[i] = L
+                            shd[i] = dist
+                    if bl and (bl >= lim or d[s + bl] != d[i + bl]):
+                        continue
+                    L = 2
+                    while L < lim and d[s + L] == d[i + L]:
+                        L += 1
+                    if L > bl:
+                        bl = L
+                        ml[i] = L
+                        md[i] = dist
+                        if L == lim and sh[i] >= min(5, lim):
+                            break
+                lst.append(i)
+            else:
+                heads[key] = [i]
+    INF = 1 << 60
+    cost = [INF] * (n + 1)
+    how = [None] * (n + 1)
+    cost[n] = 0
+    for i in range(n - 1, -1, -1):
+        c = 9 + cost[i + 1]
+        h = ('l',)
+        for L in range(2, sh[i] + 1):
+            v = 12 + cost[i + L]
+            if v < c:
+                c, h = v, ('s', L, shd[i])
+        for L in range(2, ml[i] + 1):
+            v = (18 if L <= 9 else 26) + cost[i + L]
+            if v < c:
+                c, h = v, ('g', L, md[i])
+        cost[i] = c
+        how[i] = h
+    out = bytearray()
+    st = {'fp': -1, 'k': 0}
+
+    def bit(b):
+        if not st['k']:
+            st['fp'] = len(out)
+            out.append(0)
+            st['k'] = 8
+        st['k'] -= 1
+        if b:
+            out[st['fp']] |= 1 << st['k']
+
+    def long_ref(dist, cval, extra=None):
+        bit(0)
+        bit(1)
+        o13 = 8192 - dist
+        out.append(o13 >> 5)
+        out.append(((o13 & 31) << 3) | cval)
+        if extra is not None:
+            out.append(extra)
+    i = 0
+    while i < n:
+        h = how[i]
+        if h[0] == 'l':
+            bit(1)
+            out.append(d[i])
+            i += 1
+        elif h[0] == 's':
+            L, dd = h[1], h[2]
+            bit(0)
+            bit(0)
+            bit((L - 2) >> 1)
+            bit((L - 2) & 1)
+            out.append(256 - dd)
+            i += L
+        else:
+            L, dd = h[1], h[2]
+            if L <= 9:
+                long_ref(dd, L - 2)
+            else:
+                long_ref(dd, 0, L - 1)
+            i += L
+    long_ref(8192, 0, 0)              # кінець
+    return bytes(out)
+
+
+def kax_scan(rom):
+    r = bytes(rom)
+    if r.find(_KAX_SIG) < 0:
+        return []
+    hdr = snes_copier_header(r)
+    fn = r.find(_KAX_SIG) - 0xC1 - hdr                  # початок розпаковувача ($8922 у Axelay)
+    ent = 0x8000 | (fn & 0x7FFF)
+    refs = {}
+    for m in _KAX_CALL.finditer(r):
+        if (m.group(3)[0] | m.group(3)[1] << 8) != ent:
+            continue
+        a = m.group(1)[0] | m.group(1)[1] << 8
+        if a < 0x8000:
+            continue
+        o = hdr + (m.group(2)[0] & 0x7F) * 0x8000 + a - 0x8000
+        if o < len(r):
+            refs.setdefault(o, []).append(m.start())
+    blocks = {}
+
+    def good(o, x):
+        return x and len(x[0]) >= 64 and (x[1] - 1 - hdr) // 0x8000 == (o - hdr) // 0x8000
+
+    for s in sorted(refs):
+        p = s
+        while p not in blocks:
+            x = kax_decode(r, p)
+            if not (x if p in refs else good(p, x)):
+                break
+            blocks[p] = (len(x[0]), x[1] - p)
+            p = x[1]
+    res = []
+    for p in sorted(blocks):
+        s, c = blocks[p]
+        res.append([p, s, c, 'kaxl', {'refs': tuple(refs.get(p, ()))}])
+    return res
+
+
+class KonamiAxFmt(Fmt):
+    """Axelay: адреса блоку в коді — тоді блок можна переносити (Rozpack перепише код);
+    блоки, на які вказівника в коді немає (йдуть за іншими), — лише на місце оригіналу."""
+    SNES_POINTERS = True
+    WARN_BIGGER = True
+
+    def _meta(self, e):
+        return e[4] if len(e) > 4 and isinstance(e[4], dict) else {}
+
+    def pointers(self, app, e):
+        return list(self._meta(e).get('refs', ()))
+
+    def dialog_pointers(self, dlg):
+        return self.pointers(dlg.app, dlg.entry)
+
+    def in_place(self, dlg):
+        return not self._meta(dlg.entry).get('refs')
+
+    def in_place_why(self, dlg):
+        return 'адреси блоку в коді гри не знайдено'
+
+    def bank_size(self, dlg):
+        return 0x8000
+
+    def pack_for(self, rom, e, data):
+        return kax_encode(data)
+
+    def target_problem(self, dlg, tgt):
+        hdr = snes_copier_header(dlg.app.rom)
+        n = len(kax_encode(dlg.cur_data()))
+        if (tgt - hdr) // 0x8000 != (tgt - hdr + n - 1) // 0x8000:
+            return ('Блок не може переходити межу банку SNES (32 КБ): розпаковувач гри не міняє банк.', True)
+        return None
+
+    def repoint(self, app, entry, target, ptrs):
+        hdr = snes_copier_header(app.rom)
+        o = target - hdr
+        k = 0
+        for p in ptrs:
+            app.rom[p + 1] = (o & 0x7FFF) & 0xFF
+            app.rom[p + 2] = 0x80 | ((o & 0x7FFF) >> 8)
+            app.rom[p + 4] = (app.rom[p + 4] & 0x80) | (o // 0x8000)
+            k += 1
+        return k
+
+    def reprobe(self, app, e):
+        x = kax_decode(app.rom, e[0])
+        if not x:
+            return None
+        return [e[0], len(x[0]), x[1] - e[0], 'kaxl', e[4]]
+
+    REPROBE_KEEP_OFF = False
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(x[0] == target for x in found):
+            return []
+        x = kax_decode(app.rom, target)
+        if not x:
+            return []
+        return [[target, len(x[0]), x[1] - target, 'kaxl', dict(self._meta(entry))]]
+
+
 def scan_full(rom, platform, opt):
     if platform == 'snes':
         return kon_scan(rom)
@@ -4223,7 +4512,7 @@ def scan_full(rom, platform, opt):
 
 def scan_tables(rom, platform):
     if platform == 'snes':
-        return ksr_scan(rom)
+        return ksr_scan(rom) + kax_scan(rom)
     if platform == 'md':
         return kmdg_scan(rom)
     if platform == 'gb':
@@ -4259,6 +4548,9 @@ def unpack(rom, e):
         return kd_unpack(rom, e)
     if f == 'ygoz':
         return yg_decode(rom, e[0], e[1])
+    if f == 'kaxl':
+        x = kax_decode(rom, e[0])
+        return (x[0], x[1] - e[0]) if x else None
     if f == 'ksrz':
         return ksr_decode(rom, e[0])
     return None
@@ -4294,6 +4586,8 @@ def pack(data, kind, meta):
         return yg_encode(data)
     if kind == 'ksrz':
         return ksr_encode(data)
+    if kind == 'kaxl':
+        return kax_encode(data)
     raise ValueError(kind)
 
 
@@ -4319,4 +4613,4 @@ def probe_block(rom, off, kind, max_size, strict):
 BEHAVIORS = {'kon': KonamiSnesFmt, 'kon2': KonamiSnesFmt, 'kon3': KonamiDXFmt,
              'kmd': KonamiMDFmt, 'kmd0': KonamiMDFmt, 'kmd2': KonamiMD2Fmt, 'kmd3': KonamiMD2Fmt, 'kmdg': KonamiArcFmt,
              'mgsz': KonamiGBCFmt, 'cvlz': KonamiGBFmt, 'tmrl': KonamiTMFmt, 'tbrl': KonamiTBFmt, 'tblz': KonamiTBFmt, 'gmlz': KonamiGMFmt,
-             'kdlz': KonamiKDFmt, 'kdrl': KonamiKDFmt, 'ygoz': KonamiYGFmt, 'ksrz': KonamiSRFmt}
+             'kdlz': KonamiKDFmt, 'kdrl': KonamiKDFmt, 'ygoz': KonamiYGFmt, 'ksrz': KonamiSRFmt, 'kaxl': KonamiAxFmt}
