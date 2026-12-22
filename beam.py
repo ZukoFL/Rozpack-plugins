@@ -302,10 +302,12 @@ def bm_scan(rom):
         w1 = b[o + 2] | b[o + 3] << 8
         if nn < 16 or w1 < 3 or o + 2 + w1 >= len(b):
             continue
+        refs = ptr.get(o, [])
+        if not refs and nn < 1024:       # такий блок однаково не взяли б — не розпаковуємо даремно
+            continue
         x = bm_decode(b, o)
         if not x or any(cov[o:o + x[1]]):
             continue
-        refs = ptr.get(o, [])
         if refs or (nn >= 1024 and 64 <= x[1] <= nn):
             cands.append((0 if refs else 1, o, x, refs))
     # з перекритих — спершу ті, на які є посилання, потім довші
