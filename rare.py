@@ -1090,7 +1090,13 @@ def btgb_scan(rom):
             by[src][4]['pos'] += (p,)
         else:
             by[src] = [src, len(d), q - src, 'btgb', {'pos': (p,), 'tree': tree}]
-    return [by[k] for k in sorted(by)]
+    res = [by[k] for k in sorted(by)]
+    # у таблиці буває більше тайлів, ніж у самого блоку: останні гра читає з початку наступного блоку —
+    # блок обрізається до наступного, щоб вставка на місце не затерла сусіда
+    for a, b in zip(res, res[1:]):
+        if a[0] + a[2] > b[0]:
+            a[2] = b[0] - a[0]
+    return res
 
 def btgb_decompress(rom, e):
     if len(e) > 4 and isinstance(e[4], dict):
