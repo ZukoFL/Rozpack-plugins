@@ -175,7 +175,7 @@
   clockwork.py     Clockwork Tortoise LZ (The Adventures of Batman & Robin, MD)
   arcsys.py        Arc System Works, тайли (Battletoads, MD)
   ancient.py       Ancient LZ, байтовий і бітовий (Beyond Oasis, MD); байтовий — Streets of Rage 2 (MD)
-  alexandria.py    Alexandria LZ (Demolition Man, MD)
+  alexandria.py    Alexandria LZ (Demolition Man, MD); RLE графіки рівнів Demolition Man (SNES)
   adrenalin.py     Adrenalin LZSS (Doom Troopers, MD)
   taito.py         Taito LZ (The Flintstones, MD), LZ The Treasure of Sierra Madrock (SNES),
                    The Flintstones: King Rock Treasure Island (GB: тайли з XOR-різницею площин)

@@ -1,14 +1,14 @@
 # -*- coding: utf-8 -*-
-"""Плагін Rozpack. Alexandria: стиснення ресурсів Demolition Man (Mega Drive).
+"""Плагін Rozpack. Alexandria: стиснення ресурсів Demolition Man (Mega Drive і SNES).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
 NAME = 'Alexandria'
-PLATFORMS = ('md',)
+PLATFORMS = ('md', 'snes')
 ORDER = 69
-FORMATS = {'alxlz': 'Alexandria LZ'}
+FORMATS = {'alxlz': 'Alexandria LZ', 'alxrl': 'Alexandria RLE (SNES)'}
 
 
 # =====================================================================
@@ -206,27 +206,242 @@ def alx_scan(rom):
 
 
 # =====================================================================
+#  SNES (Demolition Man): RLE для графіки рівнів. [E1][E2], далі два проходи — спершу парні байти
+#  результату, потім непарні (площини тайлів по черзі):
+#    E2 c      — c&7F байтів 00 (біт 7 c — байтів FF);
+#    E1 v c    — c байтів v;  E1 E1 00 — кінець першого проходу (другий триває до тієї ж довжини);
+#    інше      — байт як є.
+#  Розпаковувач $8B:E7E9 (і копія $A1:E7E4) читає потік і через межу банку. Адреси блоків —
+#  у заголовках рівнів (записи по $57 байтів, поля +0, +6, +F, +15, +1B, +4F: [адреса][банк]).
+# =====================================================================
+_ARL_SIG = bytes.fromhex('c57fd025c8d005a00080e676b774100729')
+_ARL_FIELDS = (0x00, 0x06, 0x0F, 0x15, 0x1B, 0x4F)
+
+
+def _arl_lo(r, hdr, o):
+    if o + 3 > len(r) or r[o + 1] < 0x80 or not 0x80 <= r[o + 2] < 0xC0:
+        return None
+    t = hdr + (r[o + 2] & 0x7F) * 0x8000 + (r[o] | r[o + 1] << 8) - 0x8000
+    return t if t < len(r) else None
+
+
+def arl_decode(r, p, maxo=0x10000):
+    """(дані, кінець) або None."""
+    n = len(r)
+    if p + 3 > n:
+        return None
+    e1, e2 = r[p], r[p + 1]
+    if e1 == e2:
+        return None
+    q = p + 2
+    out = bytearray(2 * maxo + 260)
+    w = 0
+    end = None
+    lim = 2 * maxo
+    try:
+        for pas in (0, 1):
+            if pas:
+                w = 1
+            while True:
+                if pas and w >= end:
+                    break
+                b = r[q]
+                q += 1
+                if b == e2:
+                    c = r[q]
+                    q += 1
+                    v = 0xFF if c & 0x80 else 0
+                    c &= 0x7F
+                elif b == e1:
+                    v = r[q]
+                    c = r[q + 1]
+                    q += 2
+                    if not pas and v == e1 and not c:
+                        end = w
+                        break
+                else:
+                    out[w] = b
+                    w += 2
+                    if w > lim:
+                        return None
+                    continue
+                if not c:
+                    return None
+                for _ in range(c):
+                    out[w] = v
+                    w += 2
+                if w > lim + 2:
+                    return None
+    except IndexError:
+        return None
+    if w != end + 1 or not end:
+        return None
+    return bytes(out[:end]), q
+
+
+def _arl_stream(vals, e1, e2, final):
+    out = bytearray()
+    i = 0
+    n = len(vals)
+    while i < n:
+        v = vals[i]
+        L = 1
+        while i + L < n and vals[i + L] == v:
+            L += 1
+        if v in (0, 0xFF) and (L >= 2 or v in (e1, e2)):
+            k = L
+            while k:
+                c = min(k, 127)
+                out += bytes((e2, c | (0x80 if v else 0)))
+                k -= c
+        elif L >= 4 or v in (e1, e2):
+            k = L
+            while k:
+                c = min(k, 255)
+                if c < 4 and v not in (e1, e2):
+                    out += bytes((v,)) * c
+                else:
+                    out += bytes((e1, v, c))
+                k -= c
+        else:
+            out += bytes((v,)) * L
+        i += L
+    if final:
+        out += bytes((e1, e1, 0))
+    return out
+
+
+def arl_encode(data):
+    d = bytes(data)
+    if not d or len(d) & 1:
+        raise ValueError('Розмір даних має бути парним (дані йдуть парами байтів).')
+    cnt = [0] * 256
+    for b in d:
+        cnt[b] += 1
+    order = [v for c, v in sorted((c, v) for v, c in enumerate(cnt))][:6]
+    ev, od = d[0::2], d[1::2]
+    best = None
+    for e1 in order:
+        for e2 in order:
+            if e1 == e2:
+                continue
+            x = bytes((e1, e2)) + bytes(_arl_stream(ev, e1, e2, True)) + bytes(_arl_stream(od, e1, e2, False))
+            if best is None or len(x) < len(best):
+                best = x
+    return best
+
+
+def arl_scan(rom):
+    r = bytes(rom)
+    if r.find(_ARL_SIG) < 0:
+        return []
+    hdr = snes_copier_header(r)
+    D = {}
+
+    def dec(t):
+        if t not in D:
+            D[t] = arl_decode(r, t) if t is not None else None
+        return D[t]
+
+    found = {}
+    for h in range(hdr, len(r) - 0x58):
+        if r[h + 2] < 0x80 or r[h + 0x17] < 0x80 or r[h + 0x51] < 0x80:
+            continue
+        a = _arl_lo(r, hdr, h)
+        b = _arl_lo(r, hdr, h + 0x15)
+        c = _arl_lo(r, hdr, h + 0x4F)
+        if not (a and b and c and dec(a) and dec(b) and dec(c)):
+            continue
+        for k in _ARL_FIELDS:
+            t = _arl_lo(r, hdr, h + k)
+            x = dec(t)
+            if x and len(x[0]) >= 64:
+                found.setdefault(t, []).append(h + k)
+    res = []
+    for t in sorted(found):
+        x = D[t]
+        res.append([t, len(x[0]), x[1] - t, 'alxrl', {'refs': tuple(sorted(set(found[t])))}])
+    return res
+
+
+class AlxSnesFmt(Fmt):
+    """Demolition Man (SNES): адреса блоку — у заголовках рівнів, тож блок можна переносити."""
+    SNES_POINTERS = True
+    WARN_BIGGER = True
+
+    def _meta(self, e):
+        return e[4] if len(e) > 4 and isinstance(e[4], dict) else {}
+
+    def pointers(self, app, e):
+        return list(self._meta(e).get('refs', ()))
+
+    def dialog_pointers(self, dlg):
+        return self.pointers(dlg.app, dlg.entry)
+
+    def pack_for(self, rom, e, data):
+        return arl_encode(data)
+
+    def repoint(self, app, entry, target, ptrs):
+        o = target - snes_copier_header(app.rom)
+        k = 0
+        for p in ptrs:
+            app.rom[p] = (o & 0x7FFF) & 0xFF
+            app.rom[p + 1] = 0x80 | ((o & 0x7FFF) >> 8)
+            app.rom[p + 2] = 0x80 | (o // 0x8000)
+            k += 1
+        return k
+
+    def reprobe(self, app, e):
+        x = arl_decode(app.rom, e[0])
+        if not x:
+            return None
+        return [e[0], len(x[0]), x[1] - e[0], 'alxrl', e[4]]
+
+    REPROBE_KEEP_OFF = False
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(x[0] == target for x in found):
+            return []
+        x = arl_decode(app.rom, target)
+        if not x:
+            return []
+        return [[target, len(x[0]), x[1] - target, 'alxrl', dict(self._meta(entry))]]
+
+
+# =====================================================================
 #  Підключення до Rozpack
 # =====================================================================
 def detect(rom, platform):
+    if platform == 'snes':
+        return bytes(rom).find(_ARL_SIG) >= 0
     return platform == 'md' and rom.find(_ALX_SIG) >= 0
 
 
 def scan_tables(rom, platform):
+    if platform == 'snes':
+        return arl_scan(rom)
     return alx_scan(rom) if platform == 'md' else []
 
 
 def unpack(rom, e):
+    if e[3] == 'alxrl':
+        x = arl_decode(rom, e[0])
+        return (x[0], x[1] - e[0]) if x else None
     return alx_decompress(rom, e[0])
 
 
 def pack(data, kind, meta):
+    if kind == 'alxrl':
+        return arl_encode(data)
     return alx_compress(data, meta)
 
 
 def probe_block(rom, off, kind, max_size, strict):
+    if kind == 'alxrl':
+        x = arl_decode(rom, off)
+        return (len(x[0]), x[1] - off) if x else None
     r = alx_decompress(rom, off, max_size)
     return (len(r[0]), r[1]) if r else None
 
 
-BEHAVIORS = {'alxlz': MDGameBigFmt}
+BEHAVIORS = {'alxlz': MDGameBigFmt, 'alxrl': AlxSnesFmt}
