@@ -570,7 +570,7 @@ def _hal_compress(d, deep):
 #  [адреса][00] або [адреса] поспіль і в коді LDA #банк / LDX #адреса / LDY #куди / JSL. Блоки лежать
 #  щільно — за прийнятим блоком перевіряємо наступний (тайли: розмір кратний 16, стиснення дає виграш).
 # =====================================================================
-_HAL_SNES_SIG = _re.compile(rb'\xb7(.)\xc9\xff\xd0.(?:\xc2\x20\x98\x38\x65\1\x85\1|\x28\x2b\xab\x6b\x29\xe0\xc9\xe0)', _re.S)
+_HAL_SNES_SIG = _re.compile(rb'\xb7(.)\xc9\xff\xd0.(?:\xc2\x20\x98\x38\x65\1\x85\1|\x28\x2b\xab\x6b\x29\xe0\xc9\xe0|\x28\x6b\x29\xe0\xc9\xe0)', _re.S)
 
 
 def hal_snes_scan(rom):
@@ -580,7 +580,9 @@ def hal_snes_scan(rom):
     m = _HAL_SNES_SIG.search(body, 0, min(n, 0x100000))
     if not m:
         return []
-    eb = body[m.end() - 1] == 0xE0              # розпаковувач EarthBound: «байти як є» бувають поспіль
+    sig0 = m.start()
+    # розпаковувач EarthBound: «байти як є» бувають поспіль (у Kirby's Dream Land 3 — ні)
+    eb = body[m.end() - 8:m.end()] == bytes.fromhex('282bab6b29e0c9e0')
     cache = {}
 
     def ok(o):
@@ -609,6 +611,16 @@ def hal_snes_scan(rom):
         o = ((m.group(1)[0] & 0x3F) << 16) | m.group(2)[0] | (m.group(2)[1] << 8)
         if ok(o):
             refs.setdefault(o, []).append((m.start() + 4, m.start() + 1, 'c'))
+    # Kirby's Dream Land 3: LDA #адреса / LDX #банк / LDY #куди / JSL|JML на обгортку розпаковувача (поруч із ним)
+    sig_a = 0x8000 | sig0 if sig0 < 0x8000 else None
+    if sig_a is not None:
+        for m2 in _re.finditer(rb'\xa9(..)\xa2([\xc0-\xff])\x00\xa0..[\x22\x5c](..)[\x00\x80]', body, _re.S):
+            t = m2.group(3)[0] | m2.group(3)[1] << 8
+            if not 0 <= t - sig_a <= 0x200:
+                continue
+            o = ((m2.group(2)[0] & 0x3F) << 16) | m2.group(1)[0] | (m2.group(1)[1] << 8)
+            if ok(o):
+                refs.setdefault(o, []).append((m2.start() + 1, m2.start() + 4, 'c'))
     # EarthBound: LDA #адреса / STA $0E / LDA #банк / STA $10 (… / JSL розпаковувач); тут розпаковувач
     # гри відомий, тож потік перевіряємо м'якше (пакувальник EarthBound ставить «байти як є» поспіль)
     sig = m.start() if eb else -1

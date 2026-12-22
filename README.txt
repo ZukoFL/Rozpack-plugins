@@ -171,6 +171,7 @@
   harry_potter.py  Harry Potter 1/2, Heroes of Might and Magic I–II (GBC)
   gamefreak.py     Pokémon Gen 1 і Gen 2
   hal.py           HAL Laboratory (Kirby's Dream Land 1/2, Kirby's Pinball Land, Ghostbusters II, Adventures of Lolo — GB; Kirby Super Star SNES; EarthBound SNES)
+                   Kirby's Dream Land 3 (SNES, SA-1): той самий формат HAL, адреси з таблиць і з коду
   camelot.py       Golden Sun 1 і 2 (GBA), Mario Tennis і Mario Golf (GBC, LZSS: тайли й карти; лише заміна
                    на місці)
   clockwork.py     Clockwork Tortoise LZ (The Adventures of Batman & Robin, MD)
