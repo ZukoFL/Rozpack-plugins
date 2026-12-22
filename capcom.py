@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """Плагін Rozpack. Capcom: Capcom LZ (Mega Man & Bass, Rockman & Forte), Capcom MMX (Mega Man X), Breath of Fire I/II,
-Capcom 8 (Aladdin SNES), Capcom FF3 (Final Fight 3), Final Fight 2, Demon's Crest і Super Street Fighter II (SNES), Capcom GB (Mega Man Xtreme), Zelda: Oracle of Seasons/Ages, Darkwing Duck (GB).
+Capcom 8 (Aladdin SNES), Capcom FF3 (Final Fight 3), Final Fight 2, Demon's Crest, Super Street Fighter II і Knights of the Round (SNES), Capcom GB (Mega Man Xtreme), Zelda: Oracle of Seasons/Ages, Darkwing Duck (GB).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
@@ -9,7 +9,7 @@ API = 1
 NAME = 'Capcom'
 PLATFORMS = ('gba', 'nds', 'snes', 'gb')
 ORDER = 10
-FORMATS = {'capcom': 'Capcom LZ', 'mmx': 'Capcom MMX', 'bofm': 'Capcom BoF', 'bof2': 'Capcom BoF2', 'cap8': 'Capcom 8', 'gbcap': 'Capcom GB', 'oosz': 'Capcom GBC', 'dwrl': 'Capcom RLE з маркером', 'cff3': 'Capcom LZ (Final Fight 3)', 'dcbg': "Capcom, тайли фонів (Demon's Crest)", 'dcsp': "Capcom, спрайти (Demon's Crest)", 'cff2': 'Capcom LZ (Final Fight 2)', 'wglz': 'Capcom LZ (War of the Gems)', 'wgtl': 'Capcom, тайли з масками (War of the Gems)', 'wgsz': 'Capcom LZSS 2 КБ (War of the Gems)', 'ssf2': 'Capcom, групи з масками (Super Street Fighter II)'}
+FORMATS = {'capcom': 'Capcom LZ', 'mmx': 'Capcom MMX', 'bofm': 'Capcom BoF', 'bof2': 'Capcom BoF2', 'cap8': 'Capcom 8', 'gbcap': 'Capcom GB', 'oosz': 'Capcom GBC', 'dwrl': 'Capcom RLE з маркером', 'cff3': 'Capcom LZ (Final Fight 3)', 'dcbg': "Capcom, тайли фонів (Demon's Crest)", 'dcsp': "Capcom, спрайти (Demon's Crest)", 'cff2': 'Capcom LZ (Final Fight 2)', 'wglz': 'Capcom LZ (War of the Gems)', 'wgtl': 'Capcom, тайли з масками (War of the Gems)', 'wgsz': 'Capcom LZSS 2 КБ (War of the Gems)', 'ssf2': 'Capcom, групи з масками (Super Street Fighter II)', 'krlz': 'Capcom LZSS (Knights of the Round)'}
 
 
 _CAPCOM_SIG = _re.compile(
@@ -3147,6 +3147,258 @@ class CapcomSFFmt(Fmt):
         return [[target, len(x[0]), x[1], 'ssf2', entry[4]]] if x else []
 
 
+
+# =====================================================================
+#  Knights of the Round (SNES): LZSS з кільцем 4 КБ (заповнене 20h, запис з FEEh) і окремим потоком прапорців.
+#  Блок: [u16 довжина потоку прапорців][прапорці, молодший біт першим][u16 розмір][4 «часті» байти][дані].
+#  Коди: 1 — байт із даних; 01 — копія з кільця: 2 байти (адреса 12 біт, довжина 3–18); 001/00001/000001/0000001 —
+#  один із чотирьох частих байтів; 0001 vvv — коротка копія v+2 байтів з відстані до 256 (1 байт);
+#  0000000 — n+16 байтів даних як є. Адреси — у списках завантаження [адреса][банк][00][розмір].
+# =====================================================================
+_KR_SIG = _re.compile(rb'\xa0\xee\x0f\x84.\x88\x88\xa9\x20\x20\x97', _re.S)
+
+def kr_decode(r, p, maxo=0x10000):
+    try:
+        fl = r[p] | r[p + 1] << 8
+        fp = p + 2
+        dp = fp + fl
+        n = r[dp] | r[dp + 1] << 8
+        if n == 0 or n > maxo: return None
+        sp = r[dp + 2:dp + 6]
+        dp += 6
+        ring = bytearray(b'\x20' * 4096); rp = 0xFEE
+        out = bytearray()
+        st = [0, 0, fp]
+        def bit():
+            if st[1] == 0:
+                st[0] = r[st[2]]; st[2] += 1; st[1] = 8
+            st[1] -= 1
+            b = st[0] & 1; st[0] >>= 1
+            return b
+        def put(v):
+            nonlocal rp
+            out.append(v); ring[rp] = v; rp = (rp + 1) & 0xFFF
+        while len(out) < n:
+            if bit():
+                put(r[dp]); dp += 1; continue
+            if bit():
+                b0 = r[dp]; b1 = r[dp + 1]; dp += 2
+                s = b0 | (b1 >> 4) << 8; L = (b1 & 15) + 3
+                for k in range(L): put(ring[(s + k) & 0xFFF])
+                continue
+            if bit(): put(sp[0]); continue
+            if bit():
+                v = bit() << 2; v |= bit() << 1; v |= bit()
+                L = v + 2
+                d = r[dp]; dp += 1
+                s = ((d | 0xF00) + rp) & 0xFFF
+                for k in range(L): put(ring[(s + k) & 0xFFF])
+                continue
+            if bit(): put(sp[1]); continue
+            if bit(): put(sp[2]); continue
+            if bit(): put(sp[3]); continue
+            L = r[dp] + 0x10; dp += 1
+            for k in range(L): put(r[dp]); dp += 1
+        if len(out) != n: return None
+        if not 0 <= fp + fl - st[2] <= 1: return None
+        return bytes(out), dp
+    except IndexError:
+        return None
+
+
+def kr_encode(data):
+    d = bytes(data); n = len(d)
+    if not 1 <= n <= 0xFFFF:
+        raise ValueError('Розмір даних має бути від 1 до 65535 байтів.')
+    import collections
+    sp = [b for b, _ in collections.Counter(d).most_common(4)]
+    while len(sp) < 4: sp.append((sp[-1] + 1) & 255 if sp else 0)
+    # пошук збігів: найдовший (до 18) на відстані до 4078 і найдовший (до 9) на відстані до 256
+    head = {}
+    lm = [None] * n; sm = [None] * n
+    for i in range(n):
+        if i + 2 <= n:
+            key = d[i:i + 2]
+            lst = head.get(key)
+            if lst:
+                bl = 0; bj = 0; nl = 0; nj = 0
+                lim = min(18, n - i)
+                for j in reversed(lst):
+                    if i - j > 4078: break
+                    L = 2
+                    while L < lim and d[j + L] == d[i + L]: L += 1
+                    if L > bl: bl, bj = L, j
+                    if i - j <= 256 and L > nl: nl, nj = min(L, 9), j
+                    if bl == lim and nl >= min(9, lim): break
+                if bl >= 3: lm[i] = (bl, bj)
+                if nl >= 2: sm[i] = (nl, nj)
+                lst.append(i)
+                if len(lst) > 300: del lst[:100]
+            else:
+                head[key] = [i]
+    INF = 1 << 60
+    for _pass in range(2):
+      spc = {sp[0]: 3, sp[1]: 5, sp[2]: 6, sp[3]: 7}
+      cost = [INF] * (n + 1); how = [None] * (n + 1); cost[n] = 0
+      for i in range(n - 1, -1, -1):
+          c = spc.get(d[i], 9) + cost[i + 1]; h = ('l',)
+          if lm[i]:
+              L0, j = lm[i]
+              for L in range(3, L0 + 1):
+                  v = 18 + cost[i + L]
+                  if v < c: c, h = v, ('m', L, j)
+          if sm[i]:
+              L0, j = sm[i]
+              for L in range(2, L0 + 1):
+                  v = 15 + cost[i + L]
+                  if v < c: c, h = v, ('s', L, j)
+          for L in (range(16, min(271, n - i) + 1) if not lm[i] and not sm[i] else ()):
+              v = 15 + 8 * L + cost[i + L]
+              if v < c: c, h = v, ('r', L)
+          cost[i] = c; how[i] = h
+      if _pass == 0:
+          cnt = collections.Counter(); i = 0
+          while i < n:
+              h = how[i]
+              if h[0] == 'l': cnt[d[i]] += 1; i += 1
+              else: i += h[1]
+          top = [b for b, _ in cnt.most_common(4)]
+          for b in sp:
+              if len(top) < 4 and b not in top: top.append(b)
+          sp = top
+
+    # ще раз — довжини серій «як є» точно (16..271) там, де вони вигідні
+    flags = []; data_out = bytearray()
+    i = 0
+    while i < n:
+        h = how[i]
+        if h[0] == 'l':
+            b = d[i]
+            if b in spc:
+                k = spc[b]
+                flags += [0] * (k - 1) + [1]
+            else:
+                flags.append(1); data_out.append(b)
+            i += 1
+        elif h[0] == 'm':
+            L, j = h[1], h[2]
+            s = (0xFEE + j) & 0xFFF
+            flags += [0, 1]
+            data_out += bytes((s & 255, ((s >> 8) << 4) | (L - 3)))
+            i += L
+        elif h[0] == 's':
+            L, j = h[1], h[2]
+            dist = i - j
+            v = L - 2
+            flags += [0, 0, 0, 1, (v >> 2) & 1, (v >> 1) & 1, v & 1]
+            data_out.append(0x100 - dist)
+            i += L
+        else:
+            L = h[1]
+            flags += [0] * 7
+            data_out.append(L - 0x10); data_out += d[i:i + L]
+            i += L
+    fb = bytearray()
+    for k in range(0, len(flags), 8):
+        v = 0
+        for t, b in enumerate(flags[k:k + 8]):
+            v |= b << t
+        fb.append(v)
+    return bytes((len(fb) & 255, len(fb) >> 8)) + bytes(fb) + bytes((n & 255, n >> 8)) + bytes(sp) + bytes(data_out)
+
+
+
+def kr_scan(rom):
+    r = bytes(rom)
+    if not _KR_SIG.search(r, 0, min(len(r), 0x80000)):
+        return []
+    hdr = snes_copier_header(r)
+    found = {}
+    refs = {}
+    for m in _re.finditer(rb'(?=.[\x80-\xff][\x80-\xbf]\x00..)', r, _re.S):
+        p = m.start()
+        o = ((r[p + 2] & 0x7F) << 15 | (r[p] | r[p + 1] << 8) & 0x7FFF) + hdr
+        if o + 8 >= len(r):
+            continue
+        sz = r[p + 4] | r[p + 5] << 8
+        dq = o + 2 + (r[o] | r[o + 1] << 8)    # розмір у заголовку блоку має збігтися з розміром у списку
+        if dq + 2 > len(r) or (r[dq] | r[dq + 1] << 8) != sz:
+            continue
+        if o not in found:
+            found[o] = kr_decode(r, o)
+        x = found[o]
+        if x and len(x[0]) == (r[p + 4] | r[p + 5] << 8) and (x[1] - 1 - hdr) >> 15 == (o - hdr) >> 15:
+            refs.setdefault(o, []).append(p)
+    acc = set(refs)
+    todo = list(acc)
+    while todo:                                  # блоки щільно один за одним — перевіряємо наступний
+        o = todo.pop()
+        e = found[o][1]
+        if e in acc or e >= len(r):
+            continue
+        x = found.get(e) or kr_decode(r, e)
+        found[e] = x
+        if x and len(x[0]) >= 32 and not len(x[0]) & 31 and (x[1] - 1 - hdr) >> 15 == (e - hdr) >> 15:
+            acc.add(e)
+            todo.append(e)
+    res = []
+    last = -1
+    for o in sorted(acc):
+        if o < last:
+            continue
+        x = found[o]
+        res.append([o, len(x[0]), x[1] - o, 'krlz', {'refs': tuple(refs.get(o, ()))}])
+        last = x[1]
+    return res
+
+
+class CapcomKRFmt(Fmt):
+    """Knights of the Round: адреса блоку — у списках завантаження; блок можна перенести в межах 32-КБ банку."""
+    SNES_POINTERS = True
+    WARN_BIGGER = True
+
+    def _refs(self, e):
+        return e[4]['refs'] if len(e) > 4 and isinstance(e[4], dict) else ()
+
+    def pointers(self, app, e):
+        return list(self._refs(e))
+
+    def bank_size(self, dlg):
+        return 0x8000
+
+    def pack_for(self, rom, e, data):
+        return kr_encode(data)
+
+    def target_problem(self, dlg, tgt):
+        if tgt != dlg.entry[0] and not self._refs(dlg.entry):
+            return ('Вказівника на блок не знайдено: замінити можна лише на тому ж місці.', True)
+        return None
+
+    def repoint(self, app, entry, target, ptrs):
+        o = target - snes_copier_header(app.rom)
+        a = 0x8000 | (o & 0x7FFF)
+        n = 0
+        for p in self._refs(entry):
+            if p in ptrs:
+                app.rom[p] = a & 0xFF
+                app.rom[p + 1] = a >> 8
+                app.rom[p + 2] = 0x80 | (o >> 15)
+                n += 1
+        return n
+
+    def reprobe(self, app, e):
+        x = kr_decode(app.rom, e[0])
+        return [e[0], len(x[0]), x[1] - e[0], 'krlz', e[4]] if x else None
+
+    REPROBE_KEEP_OFF = False
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        x = kr_decode(app.rom, target)
+        return [[target, len(x[0]), x[1] - target, 'krlz', entry[4]]] if x else []
+
+
 def scan_full(rom, platform, opt):
     if platform == 'snes':
         return cap8_scan(rom) + cff3_scan(rom)
@@ -3157,7 +3409,7 @@ def scan_full(rom, platform, opt):
 
 def scan_tables(rom, platform):
     if platform == 'snes':
-        return mmx_scan(rom) + capsnes_scan(rom) + bofm_scan(rom) + bof2_scan(rom) + dc_scan(rom) + ff2_scan(rom) + wg_scan(rom) + sf_scan(rom)
+        return mmx_scan(rom) + capsnes_scan(rom) + bofm_scan(rom) + bof2_scan(rom) + dc_scan(rom) + ff2_scan(rom) + wg_scan(rom) + sf_scan(rom) + kr_scan(rom)
     if platform == 'gb':
         return oosz_scan(rom) + dwrl_scan(rom)
     if platform in ('gba', 'nds'):
@@ -3194,6 +3446,9 @@ def unpack(rom, e):
         return cff3_decompress(rom, e[0])
     if f == 'ssf2':
         return sf_decode(rom, e[0], e[4]['n'])
+    if f == 'krlz':
+        x = kr_decode(rom, e[0])
+        return (x[0], x[1] - e[0]) if x else None
     return None
 
 
@@ -3228,6 +3483,8 @@ def pack(data, kind, meta):
         return cff3_compress(data)
     if kind == 'ssf2':
         return sf_encode(data, meta)
+    if kind == 'krlz':
+        return kr_encode(data)
     raise ValueError(kind)
 
 
@@ -3244,4 +3501,4 @@ def probe_block(rom, off, kind, max_size, strict):
 BEHAVIORS = {'capcom': CapcomTableFmt, 'mmx': CapcomTableFmt, 'bofm': CapcomBoFFmt, 'bof2': CapcomBoFFmt,
              'cap8': Capcom8Fmt, 'gbcap': CapcomGBFmt, 'oosz': CapcomOraFmt, 'dwrl': CapcomDWFmt,
              'cff3': CapcomFF3Fmt, 'dcbg': CapcomDCFmt, 'dcsp': CapcomDCFmt, 'cff2': CapcomFF2Fmt,
-             'wglz': CapcomWGFmt, 'wgsz': CapcomWGFmt, 'wgtl': CapcomWGFmt, 'ssf2': CapcomSFFmt}
+             'wglz': CapcomWGFmt, 'wgsz': CapcomWGFmt, 'wgtl': CapcomWGFmt, 'ssf2': CapcomSFFmt, 'krlz': CapcomKRFmt}

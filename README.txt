@@ -11,6 +11,7 @@
                    Demon's Crest (SNES: тайли фонів і спрайти, блоки по 16 байт з байтом заповнення)
                    Final Fight 2 (SNES: Capcom LZ з лічильником байтів потоку)
                    Super Street Fighter II (SNES: групи по 16 байт з байтом заповнення й маскою; лише на місці)
+                   Knights of the Round (SNES: LZSS з кільцем 4 КБ, окремим потоком прапорців і 4 частими байтами)
                    Marvel Super Heroes: War of the Gems (SNES: LZ ресурсів, LZSS 2 КБ і тайли з масками),
                    Mickey to Donald: Magical Adventure 3 (SNES: ті самі формати, виклики через JML і скрипти)
   kemco.py         Kemco: LZSS ресурсів тайлів і карт (Batman Beyond: Return of the Joker, GBC);
