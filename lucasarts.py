@@ -1,18 +1,19 @@
 # -*- coding: utf-8 -*-
 """Плагін Rozpack. LucasArts / Factor 5: «PH LZ» (Indiana Jones' Greatest Adventures, SNES);
 LucasArts / Sculptured: LZSS (Super Star Wars: Return of the Jedi, SNES);
-LucasArts: LZHUF (Zombies Ate My Neighbors, Mega Drive).
+LucasArts: LZHUF (Zombies Ate My Neighbors, Mega Drive);
+LucasArts: LZSS (Metal Warriors, SNES).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = "LucasArts (Indiana Jones' Greatest Adventures, Super Star Wars, Zombies Ate My Neighbors)"
+NAME = "LucasArts (Indiana Jones' Greatest Adventures, Super Star Wars, Zombies Ate My Neighbors, Metal Warriors)"
 PLATFORMS = ('snes', 'md')
 ORDER = 76
 FORMATS = {'phlz': 'LucasArts PH LZ', 'sswlz': 'LucasArts LZSS (Super Star Wars)',
            'sswdr': 'LucasArts: графіка для DMA у VRAM (Super Star Wars)',
-           'lalh': 'LucasArts LZHUF (Zombies Ate My Neighbors)'}
+           'lalh': 'LucasArts LZHUF (Zombies Ate My Neighbors)', 'mwlz': 'LucasArts LZSS (Metal Warriors)'}
 
 
 # =====================================================================
@@ -1063,16 +1064,232 @@ class LucasLZHFmt(MDGameBigFmt):
 # =====================================================================
 #  Підключення до Rozpack
 # =====================================================================
+
+# =====================================================================
+#  Metal Warriors (SNES): LZSS ($80:A946) — [u16 к-сть стиснених байтів] + байт-прапорці (молодший біт першим):
+#  1 — байт як є, 0 — 2 байти: адреса в кільці 4 КБ (заповнене 20h, запис з FEEh) і довжина 3–18.
+#  Адреси: у скриптах завантаження (команда 21h: [адреса][банк][00][куди]), у записах рівнів (банк $9F)
+#  і в коді (LDA #адреса / PHA / LDA #банк / … / JSL розпаковувач). Блоки лежать щільно один за одним.
+# =====================================================================
+_MW_SIG = _re.compile(rb'\xa9\x20\x20\x8f(..)\x7e\xa9\xed\x0f\xa2\1\xa0..\x54\x7e\x7e', _re.S)
+
+def mw_decode(r, p, maxo=0x20000, strict=False):
+    """(дані, кінець) або None. [u16 к-сть стиснених байтів] + LZSS (кільце 4 КБ, 20h, FEEh)."""
+    try:
+        n = r[p] | r[p + 1] << 8
+        if n == 0: return None
+        q = p + 2; end = q + n
+        if end > len(r): return None
+        ring = bytearray(b'\x20' * 4096); rp = 0xFEE
+        out = bytearray()
+        while q < end:
+            f = r[q]; q += 1
+            for k in range(8):
+                if q >= end: break
+                if f >> k & 1:
+                    v = r[q]; q += 1
+                    out.append(v); ring[rp] = v; rp = (rp + 1) & 0xFFF
+                else:
+                    if q + 1 >= end: return None
+                    b0 = r[q]; b1 = r[q + 1]; q += 2
+                    s = b0 | (b1 & 0xF0) << 4
+                    if strict and len(out) < 4078 and (s - 0xFEE) % 4096 + (b1 & 15) + 3 > len(out):
+                        return None             # копія з ще не записаної частини кільця
+                    for t in range((b1 & 15) + 3):
+                        v = ring[(s + t) & 0xFFF]
+                        out.append(v); ring[rp] = v; rp = (rp + 1) & 0xFFF
+                if len(out) > maxo: return None
+        return bytes(out), end
+    except IndexError:
+        return None
+
+
+def mw_encode(data):
+    d = bytes(data); n = len(d)
+    if not 1 <= n <= 0xFFFF:
+        raise ValueError('Розмір даних має бути від 1 до 65535 байтів.')
+    P = 4078                                   # початок кільця заповнено пробілами (20h)
+    V = b'\x20' * P + d
+    head = {}
+    best = [None] * n
+    for k in range(P - 2):                      # пробіли — теж можливе джерело копії
+        head.setdefault(V[k:k + 3], []).append(k)
+    for i in range(n):
+        ii = P + i
+        lim = min(18, n - i)
+        if lim >= 3:
+            key = V[ii:ii + 3]
+            lst = head.get(key)
+            bl = 0; bj = 0
+            if lst:
+                cnt = 0
+                for j in reversed(lst):
+                    if ii - j > 4078: break
+                    cnt += 1
+                    if cnt > 256: break
+                    if bl and (bl >= lim or V[j + bl] != V[ii + bl]): continue
+                    L = 3
+                    while L < lim and V[j + L] == V[ii + L]: L += 1
+                    if L > bl:
+                        bl, bj = L, j
+                        if L == lim: break
+            if bl >= 3: best[i] = (bl, bj)
+        if ii + 3 <= len(V):
+            head.setdefault(V[ii:ii + 3], []).append(ii)
+    INF = 1 << 60
+    cost = [INF] * (n + 1); how = [0] * (n + 1); cost[n] = 0
+    for i in range(n - 1, -1, -1):
+        c = 9 + cost[i + 1]; h = 1
+        if best[i]:
+            for L in range(3, best[i][0] + 1):
+                v = 17 + cost[i + L]
+                if v < c: c, h = v, L
+        cost[i] = c; how[i] = h
+    out = bytearray(); i = 0
+    while i < n:
+        fp = len(out); out.append(0); f = 0
+        for k in range(8):
+            if i >= n: break
+            L = how[i]
+            if L == 1:
+                f |= 1 << k; out.append(d[i]); i += 1
+            else:
+                j = best[i][1]                  # позиція у V → слот кільця
+                s = (j - P + 0xFEE) & 0xFFF
+                out += bytes((s & 255, ((s >> 8) << 4) | (L - 3)))
+                i += L
+        out[fp] = f
+    if len(out) > 0xFFFF:
+        raise ValueError('Стиснені дані задовгі.')
+    return bytes((len(out) & 255, len(out) >> 8)) + bytes(out)
+
+
+
+def _mw_off(a, b, hdr):
+    return ((b & 0x7F) << 15 | (a & 0x7FFF)) + hdr if a >= 0x8000 else None
+
+
+def mw_scan(rom):
+    r = bytes(rom)
+    sm = _MW_SIG.search(r, 0, min(len(r), 0x40000))
+    if not sm:
+        return []
+    hdr = snes_copier_header(r)
+    sig_a = ((sm.start() - hdr) >> 15) << 16 | 0x8000 | ((sm.start() - hdr) & 0x7FFF)
+    cache = {}
+
+    def ok(o):
+        if o not in cache:
+            x = mw_decode(r, o, 0x10000) if o is not None and o + 2 < len(r) else None
+            cache[o] = x if x and len(x[0]) >= 32 and not len(x[0]) & 31 and \
+                (x[1] - 1 - hdr) >> 15 == (o - hdr) >> 15 else None
+        return cache[o]
+    refs = {}
+    strong = set()
+    for m in _re.finditer(rb'\x21\x00(..)([\x80-\xbf])\x00', r, _re.S):     # скрипти: команда 21h
+        o = _mw_off(m.group(1)[0] | m.group(1)[1] << 8, m.group(2)[0], hdr)
+        if ok(o):
+            refs.setdefault(o, []).append(('t', m.start() + 2, 0))
+            strong.add(o)
+    for m in _re.finditer(rb'\xa9(..)\x48\xa9([\x80-\xbf])\x00\xa2..\xa0..\x22(...)', r, _re.S):
+        t = int.from_bytes(m.group(3), 'little') & 0x7FFFFF
+        if not 0 <= (sig_a & 0x7FFFFF) - t <= 0x20:     # JSL саме на розпаковувач
+            continue
+        o = _mw_off(m.group(1)[0] | m.group(1)[1] << 8, m.group(2)[0], hdr)
+        if ok(o):
+            refs.setdefault(o, []).append(('c', m.start() + 1, m.start() + 5))
+            strong.add(o)
+    # записи рівнів у банку $9F: [адреса][банк][00]
+    lo, hi = 0x1F * 0x8000 + hdr, 0x20 * 0x8000 + hdr
+    for m in _re.finditer(rb'(?=(..)([\x80-\xbf])\x00)', r[lo:hi], _re.S):
+        o = _mw_off(m.group(1)[0] | m.group(1)[1] << 8, m.group(2)[0], hdr)
+        x = ok(o)
+        if x and (o in strong or len(x[0]) >= 2048):
+            refs.setdefault(o, []).append(('t', lo + m.start(), 0))
+            strong.add(o)
+    acc = set(strong)
+    todo = list(acc)
+    while todo:
+        o = todo.pop()
+        e = cache[o][1]
+        if e not in acc and ok(e):
+            acc.add(e)
+            todo.append(e)
+    res = []
+    last = -1
+    for o in sorted(acc):
+        if o < last:
+            continue
+        x = cache[o]
+        res.append([o, len(x[0]), x[1] - o, 'mwlz', {'refs': tuple(refs.get(o, ()))}])
+        last = x[1]
+    return res
+
+
+class MWFmt(Fmt):
+    """Metal Warriors: адреси блоків у скриптах, записах рівнів і коді; блок можна перенести в межах 32-КБ банку."""
+    SNES_POINTERS = True
+    WARN_BIGGER = True
+
+    def _refs(self, e):
+        return e[4]['refs'] if len(e) > 4 and isinstance(e[4], dict) else ()
+
+    def pointers(self, app, e):
+        return [x[1] for x in self._refs(e)]
+
+    def bank_size(self, dlg):
+        return 0x8000
+
+    def pack_for(self, rom, e, data):
+        return mw_encode(data)
+
+    def target_problem(self, dlg, tgt):
+        if tgt != dlg.entry[0] and not self._refs(dlg.entry):
+            return ('Вказівника на блок не знайдено: замінити можна лише на тому ж місці.', True)
+        return None
+
+    def repoint(self, app, entry, target, ptrs):
+        o = target - snes_copier_header(app.rom)
+        a = 0x8000 | (o & 0x7FFF)
+        b = 0x80 | (o >> 15)
+        n = 0
+        for k, p, q in self._refs(entry):
+            if p not in ptrs:
+                continue
+            app.rom[p] = a & 0xFF
+            app.rom[p + 1] = a >> 8
+            if k == 't':
+                app.rom[p + 2] = b
+            else:
+                app.rom[q] = b
+            n += 1
+        return n
+
+    def reprobe(self, app, e):
+        x = mw_decode(app.rom, e[0])
+        return [e[0], len(x[0]), x[1] - e[0], 'mwlz', e[4]] if x else None
+
+    REPROBE_KEEP_OFF = False
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        x = mw_decode(app.rom, target)
+        return [[target, len(x[0]), x[1] - target, 'mwlz', entry[4]]] if x else []
+
+
 def detect(rom, platform):
     if platform == 'md':
         return _LH_SIG.search(bytes(rom)) is not None
     if platform != 'snes':
         return False
     hdr = snes_copier_header(rom)
-    return bool(phlz_dir(rom)) or _ssw_has(rom)
+    return bool(phlz_dir(rom)) or _ssw_has(rom) or _MW_SIG.search(bytes(rom), 0, min(len(rom), 0x40000)) is not None
 
 
 def scan_tables(rom, platform):
+    if platform == 'snes':
+        return mw_scan(rom)
     return lh_scan(rom) if platform == 'md' else []
 
 
@@ -1083,6 +1300,9 @@ def scan_full(rom, platform, opt):
 
 
 def unpack(rom, e):
+    if e[3] == 'mwlz':
+        x = mw_decode(rom, e[0])
+        return (x[0], x[1] - e[0]) if x else None
     if e[3] == 'lalh':
         return lh_decode(rom, e[0])
     if e[3] == 'sswlz':
@@ -1093,6 +1313,8 @@ def unpack(rom, e):
 
 
 def pack(data, kind, meta):
+    if kind == 'mwlz':
+        return mw_encode(data)
     if kind == 'lalh':
         return lh_encode(data)
     if kind == 'sswlz':
@@ -1103,6 +1325,9 @@ def pack(data, kind, meta):
 
 
 def probe_block(rom, off, kind, max_size, strict):
+    if kind == 'mwlz':
+        r = mw_decode(rom, off)
+        return (len(r[0]), r[1] - off) if r else None
     if kind == 'lalh':
         r = lh_decode(rom, off)
         return (len(r[0]), r[1]) if r else None
@@ -1112,4 +1337,4 @@ def probe_block(rom, off, kind, max_size, strict):
     return (len(r[0]), r[1]) if r else None
 
 
-BEHAVIORS = {'phlz': PHLZFmt, 'sswlz': SSWFmt, 'sswdr': SSDFmt, 'lalh': LucasLZHFmt}
+BEHAVIORS = {'phlz': PHLZFmt, 'sswlz': SSWFmt, 'sswdr': SSDFmt, 'lalh': LucasLZHFmt, 'mwlz': MWFmt}
