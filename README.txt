@@ -218,6 +218,7 @@
                    True Lies (MD): банки кадрів спрайтів (RLE, кадри по 128 байтів), банк можна переносити
   blackpearl.py    Black Pearl Software: LZ ресурсів The Mask (SNES), з перестановками бітів для тайлів
   realtime.py      Realtime Associates: LZ графіки й карт AAAHH!!! Real Monsters (SNES); тайли й карти показано вже готовими
+  quintet.py       Quintet: LZ з кільцем 256 байт (ActRaiser 2, SNES); блоки з адресою в коді можна переносити, решту — лише на місце
   triace.py        tri-Ace: стиснення чипа S-DD1 у Star Ocean (SNES): спрайти, тайлсети, анімації тайлів
                    і Street Fighter Alpha 2 (SNES): графіка персонажів (записи DMA) і потоки з коду
   blizzard.py      Blizzard Entertainment: LZSS ресурсів Blackthorne, The Lost Vikings, Lost Vikings II, RoboCop vs The Terminator,

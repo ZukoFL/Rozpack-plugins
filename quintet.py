@@ -1,0 +1,439 @@
+# -*- coding: utf-8 -*-
+"""Плагін Rozpack. Quintet: LZ з кільцем 256 байт (ActRaiser 2, SNES).
+
+Інтерфейс плагінів описано в README.txt у цій теці."""
+from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
+import bisect as _bisect
+
+API = 1
+NAME = 'Quintet (ActRaiser 2)'
+PLATFORMS = ('snes',)
+ORDER = 76
+FORMATS = {'qnlz': 'Quintet LZ (кільце 256 байт)'}
+
+
+# =====================================================================
+#  Блок: [u16 розмір] + потік бітів (старший біт першим):
+#    1 + 8 біт      — байт як є;
+#    0 + 8 + 4 біти — копія (n+2) байтів з кільця 256 байт, починаючи з позиції o.
+#  Кільце спочатку заповнене $20, запис з позиції $EF. Розпаковувач ($80:C178, у VRAM — $80:C1FD)
+#  читає блок через [$5A] і не міняє банк — потік не переходить межу банку 64 КБ.
+#  Таблиці з адресами блоків немає: адреси — у коді (LDX #адреса / STX $5A / LDA #банк / STA $5C)
+#  і в скриптах гри; блоки здебільшого лежать ланцюжками один за одним (інколи з 2 байтами розмірів
+#  картинки перед блоком). Rozpack знаходить їх так само.
+#  Блоки з адресою в коді можна переносити (Rozpack перепише код), решту — лише на місце оригіналу.
+# =====================================================================
+_SIG = bytes.fromhex('a920928ce68cd0faa9ef858ca980858a')
+_IMM = _re.compile(rb'\xa2(..)\x86\x5a\xa9(.)\x00?\x85\x5c', _re.S)
+
+
+def _bank_end(n, p, hdr=0):
+    return min(n, ((p - hdr) // 0x10000 + 1) * 0x10000 + hdr)
+
+
+def qn_decode(r, p, lim_unw=None, hdr=None):
+    """(дані, кінець) або None. lim_unw — скільки разів у перших 4 КБ можна читати ще не записане
+    кільце (заповнювач $20): у справжніх потоках це майже не трапляється, у випадкових байтах — постійно."""
+    n = len(r)
+    if p + 2 > n:
+        return None
+    size = r[p] | r[p + 1] << 8
+    if lim_unw is not None and (size < 16 or size == 0xFFFF):
+        return None
+    if not size:
+        size = 0x10000
+    if hdr is None:
+        hdr = snes_copier_header(r)
+    be = _bank_end(n, p, hdr)
+    ring = bytearray(b'\x20') * 256
+    wr = bytearray(256)
+    rp = 0xEF
+    q = p + 2
+    out = bytearray()
+    unw = 0
+    acc = 0
+    nb = 0
+    while len(out) < size:
+        if nb < 13:
+            while nb <= 24 and q < be:
+                acc = (acc << 8) | r[q]
+                q += 1
+                nb += 8
+            if nb < 1:
+                return None
+        nb -= 1
+        if (acc >> nb) & 1:
+            if nb < 8:
+                return None
+            nb -= 8
+            v = (acc >> nb) & 255
+            out.append(v)
+            ring[rp] = v
+            wr[rp] = 1
+            rp = (rp + 1) & 255
+        else:
+            if nb < 12:
+                return None
+            nb -= 12
+            v = (acc >> nb) & 0xFFF
+            o = v >> 4
+            L = (v & 15) + 2
+            for i in range(L):
+                if len(out) >= size:
+                    break
+                j = (o + i) & 255
+                if not wr[j]:
+                    unw += 1
+                    if lim_unw is not None and unw > lim_unw and len(out) < 4096:
+                        return None
+                c = ring[j]
+                out.append(c)
+                ring[rp] = c
+                wr[rp] = 1
+                rp = (rp + 1) & 255
+        acc &= (1 << nb) - 1
+    end = q - nb // 8
+    return bytes(out), end
+
+
+def _quick(r, p, toks=48):
+    n = len(r)
+    size = r[p] | r[p + 1] << 8
+    if size < 16 or size == 0xFFFF:
+        return False
+    wr = bytearray(256)
+    rp = 0xEF
+    q = p + 2
+    acc = 0
+    nb = 0
+    out = 0
+    unw = 0
+    for _ in range(toks):
+        if out >= size:
+            return True
+        if nb < 13:
+            while nb <= 24 and q < n:
+                acc = (acc << 8) | r[q]
+                q += 1
+                nb += 8
+            if nb < 13:
+                return False
+        nb -= 1
+        if (acc >> nb) & 1:
+            nb -= 8
+            wr[rp] = 1
+            rp = (rp + 1) & 255
+            out += 1
+        else:
+            nb -= 12
+            v = (acc >> nb) & 0xFFF
+            o = v >> 4
+            for i in range((v & 15) + 2):
+                if not wr[(o + i) & 255]:
+                    unw += 1
+                    if unw > 2:
+                        return False
+                wr[rp] = 1
+                rp = (rp + 1) & 255
+                out += 1
+        acc &= (1 << nb) - 1
+    return True
+
+
+def qn_encode(data):
+    d = bytes(data)
+    n = len(d)
+    if not 1 <= n <= 0x10000:
+        raise ValueError('Розмір даних — від 1 до 65 536 байт.')
+    V = b'\x20' * 256 + d          # кільце як потік: перед даними — 256 байт заповнювача
+    heads = {}
+    ml = [0] * n
+    mo = [0] * n
+    for t in range(256 + n - 1):
+        k = t - 256
+        if k >= 0 and k + 2 <= n:
+            key = V[t:t + 2]
+            lst = heads.get(key)
+            if lst:
+                lim = min(17, n - k)
+                bl = 0
+                bs = 0
+                for s in reversed(lst):
+                    if t - s > 256:
+                        break
+                    if bl and (bl >= lim or V[s + bl] != V[t + bl]):
+                        continue
+                    L = 2
+                    while L < lim and V[s + L] == V[t + L]:
+                        L += 1
+                    if L > bl:
+                        bl, bs = L, s
+                        if L == lim:
+                            break
+                if bl >= 2:
+                    ml[k] = bl
+                    mo[k] = (0xEF + k - (t - bs)) & 255
+        heads.setdefault(V[t:t + 2], []).append(t)
+    INF = 1 << 60
+    cost = [INF] * (n + 1)
+    how = [1] * (n + 1)
+    cost[n] = 0
+    for i in range(n - 1, -1, -1):
+        c = 9 + cost[i + 1]
+        h = 1
+        for L in range(2, ml[i] + 1):
+            v = 13 + cost[i + L]
+            if v < c:
+                c, h = v, L
+        cost[i] = c
+        how[i] = h
+    bits = []
+    i = 0
+    while i < n:
+        L = how[i]
+        if L == 1:
+            bits.append((1, 1))
+            bits.append((d[i], 8))
+            i += 1
+        else:
+            bits.append((0, 1))
+            bits.append(((mo[i] << 4) | (L - 2), 12))
+            i += L
+    out = bytearray((n & 0xFF, (n >> 8) & 0xFF))
+    acc = 0
+    nb = 0
+    for v, k in bits:
+        acc = (acc << k) | v
+        nb += k
+        while nb >= 8:
+            nb -= 8
+            out.append((acc >> nb) & 0xFF)
+        acc &= (1 << nb) - 1
+    if nb:
+        out.append((acc << (8 - nb)) & 0xFF)
+    return bytes(out)
+
+
+def _imm_refs(r):
+    """{зсув блоку: [позиції LDX #адреса у коді]}"""
+    res = {}
+    for m in _IMM.finditer(r):
+        a = m.group(1)[0] | m.group(1)[1] << 8
+        b = m.group(2)[0]
+        if b < 0x40 and a < 0x8000:
+            continue
+        res.setdefault(((b & 0x3F) << 16) | a, []).append(m.start())
+    return res
+
+
+def qn_scan(rom):
+    r = bytes(rom)
+    if r.find(_SIG) < 0:
+        return []
+    hdr = snes_copier_header(r)
+    n = len(r)
+    imm = {k + hdr: v for k, v in _imm_refs(r).items()}
+    D = {}
+
+    def dec(p):
+        if p not in D:
+            D[p] = qn_decode(r, p, 2, hdr) if (p + 2 < n and _quick(r, p)) else None
+        return D[p]
+
+    cand = set(imm)
+    nbk = (n + 0xFFFF) >> 16
+    for o in range(n - 2):
+        b = r[o + 2]
+        if 0xC0 <= b < 0xC0 + nbk:
+            cand.add((((b & 0x3F) << 16) | r[o + 1] << 8 | r[o]) + hdr)
+    cand |= set(range(hdr, n, 0x8000))
+    blocks = {}
+
+    def follow(p):
+        while p not in blocks:
+            x = dec(p)
+            if not x or x[1] - p >= len(x[0]):
+                return p
+            blocks[p] = (len(x[0]), x[1] - p)
+            e = x[1]
+            if dec(e):
+                p = e
+            elif e + 4 < n and r[e] * r[e + 1] * 256 == (r[e + 2] | r[e + 3] << 8) and dec(e + 2):
+                p = e + 2
+            else:
+                return e
+        return None
+
+    for s in sorted(cand):
+        if s < n:
+            follow(s)
+    sel = []
+    for it in range(3):
+        iv = sorted((p, p + blocks[p][1]) for p in blocks)
+        prev = 0
+        gaps = []
+        for s, e in iv:
+            if s > prev:
+                gaps.append((prev, s))
+            prev = max(prev, e)
+        gaps.append((prev, n))
+        for gs, ge in gaps:
+            p = gs
+            while p < ge - 2:
+                if r[p] == r[p + 1] and r[p] in (0, 0xFF):
+                    p += 1
+                    continue
+                if dec(p):
+                    e = follow(p)
+                    p = max(p + 1, e or p + 1)
+                else:
+                    p += 1
+        # вибір блоків, що не перетинаються: перевага — адреса в коді, ланцюжок, «круглий» розмір
+        C = [(p,) + blocks[p] for p in blocks]
+        S = set(blocks)
+        E = {p + c for p, _s, c in C}
+
+        def weight(x):
+            a, s, c = x
+            m = 1.0
+            if a in imm:
+                m *= 20
+            if a in cand:
+                m *= 1.5
+            if a in E or (a - 2 in E and r[a - 2] * r[a - 1] * 256 == s):
+                m *= 2
+            if (a + c) in S or (a + c + 2) in S:
+                m *= 2
+            m *= 4 if s % 256 == 0 else 3 if s % 32 == 0 else 1.5 if s % 2 == 0 else 1
+            return c * m
+        ends = [a + c for a, _s, c in C]
+        idx = sorted(range(len(C)), key=lambda i: ends[i])
+        E2 = [ends[i] for i in idx]
+        best = [0.0] * (len(idx) + 1)
+        take = [None] * (len(idx) + 1)
+        for k, i in enumerate(idx, 1):
+            j = _bisect.bisect_right(E2, C[i][0], 0, k - 1)
+            v = best[j] + weight(C[i])
+            if v > best[k - 1]:
+                best[k] = v
+                take[k] = (j, i)
+            else:
+                best[k] = best[k - 1]
+        sel = []
+        k = len(idx)
+        while k > 0:
+            if take[k]:
+                j, i = take[k]
+                sel.append(C[i])
+                k = j
+            else:
+                k -= 1
+        keep = {x[0] for x in sel}
+        if it < 2:
+            for p in list(blocks):
+                if p not in keep:
+                    del blocks[p]
+    res = []
+    S = {x[0] for x in sel}
+    E = {x[0] + x[2] for x in sel}
+    for p, s, c in sorted(sel):
+        chain = p in E or p - 2 in E or p + c in S or p + c + 2 in S
+        # без адреси в коді й без сусідів-блоків приймаються лише «круглі» розміри (тайли, карти)
+        if p not in imm and (s < 64 or not chain and s % 32):
+            continue
+        res.append([p, s, c, 'qnlz', {'imm': tuple(imm.get(p, ()))}])
+    return res
+
+
+class QNFmt(Fmt):
+    """Quintet: адреса блоку — у коді (LDX #адреса / LDA #банк) — тоді блок можна переносити,
+    Rozpack перепише код; інакше адреса записана в скриптах гри — лише на місце оригіналу."""
+    SNES_POINTERS = True
+    WARN_BIGGER = True
+
+    def _meta(self, e):
+        return e[4] if len(e) > 4 and isinstance(e[4], dict) else {}
+
+    def pointers(self, app, e):
+        return list(self._meta(e).get('imm', ()))
+
+    def dialog_pointers(self, dlg):
+        return self.pointers(dlg.app, dlg.entry)
+
+    def in_place(self, dlg):
+        return not self._meta(dlg.entry).get('imm')
+
+    def in_place_why(self, dlg):
+        return 'адреса блоку записана в скриптах гри, а не в коді'
+
+    def bank_size(self, dlg):
+        return 0x10000
+
+    def pack_for(self, rom, e, data):
+        return qn_encode(data)
+
+    def target_problem(self, dlg, tgt):
+        n = len(qn_encode(dlg.cur_data()))
+        tgt -= snes_copier_header(dlg.app.rom)
+        if tgt // 0x10000 != (tgt + n - 1) // 0x10000:
+            return ('Блок не може переходити межу банку SNES (64 КБ): розпаковувач гри не міняє банк.', True)
+        return None
+
+    def repoint(self, app, entry, target, ptrs):
+        k = 0
+        target -= snes_copier_header(app.rom)
+        for p in ptrs:
+            app.rom[p + 1] = target & 0xFF
+            app.rom[p + 2] = (target >> 8) & 0xFF
+            app.rom[p + 6] = (app.rom[p + 6] & 0xC0) | ((target >> 16) & 0x3F)
+            k += 1
+        return k
+
+    def reprobe(self, app, e):
+        x = qn_decode(app.rom, e[0])
+        if not x:
+            return None
+        return [e[0], len(x[0]), x[1] - e[0], 'qnlz', e[4]]
+
+    REPROBE_KEEP_OFF = False
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(x[0] == target for x in found):
+            return []
+        x = qn_decode(app.rom, target)
+        if not x:
+            return []
+        return [[target, len(x[0]), x[1] - target, 'qnlz', dict(self._meta(entry))]]
+
+
+def detect(rom, platform):
+    return platform == 'snes' and bytes(rom).find(_SIG) >= 0
+
+
+def scan_tables(rom, platform):
+    return qn_scan(rom) if platform == 'snes' else []
+
+
+def scan_full(rom, platform, opt):
+    return []
+
+
+def unpack(rom, e):
+    x = qn_decode(rom, e[0])
+    if not x:
+        return None
+    return x[0], x[1] - e[0]
+
+
+def pack(data, kind, meta):
+    return qn_encode(data)
+
+
+def probe_block(rom, off, kind, max_size, strict):
+    x = qn_decode(rom, off)
+    if not x:
+        return None
+    return x[0], x[1] - off
+
+
+BEHAVIORS = {'qnlz': QNFmt}
