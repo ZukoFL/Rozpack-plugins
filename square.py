@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
-"""Плагін Rozpack. Square: Square LZ (Chrono Trigger), Square LZSS (Final Fantasy III/VI, Final Fantasy V).
+"""Плагін Rozpack. Square: Square LZ (Chrono Trigger), Square LZSS (Final Fantasy III/VI, Final Fantasy V),
+LZ і тайловий кодек Front Mission.
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
@@ -8,7 +9,8 @@ API = 1
 NAME = 'Square'
 PLATFORMS = ('snes',)
 ORDER = 35
-FORMATS = {'ct': 'Square LZ', 'ff6': 'Square LZSS (FF6)', 'smrpg': 'Square (Super Mario RPG)', 'ff5': 'Square LZSS (FF5)'}
+FORMATS = {'ct': 'Square LZ', 'ff6': 'Square LZSS (FF6)', 'smrpg': 'Square (Super Mario RPG)', 'ff5': 'Square LZSS (FF5)',
+           'fmlz': 'Square LZ (Front Mission)', 'fmtl': 'Square тайли (Front Mission)'}
 
 
 # ---- Square LZ (Chrono Trigger)
@@ -1247,10 +1249,669 @@ class SquareSMRPGFmt(Fmt):
 
 
 # =====================================================================
+#  Front Mission (SNES, G-Craft / Square)
+#  Таблиця ресурсів $CF:2000 — 3-байтові адреси HiROM. Тип ресурсу обирає код, що його викликає:
+#  · LZ ($C0:8E0C): [u16 кількість команд]; байт-прапорці (молодший біт першим): 0 — байт як є;
+#    1 — байт c: парний — повтор попереднього байта (c >> 1) + 3 разів; непарний — копія
+#    ((c >> 1) & 7) + 2 слів з відстані ((c >> 4) << 8 | наступний байт) байтів назад.
+#  · Тайли ($C1:0600): [кількість тайлів 4bpp, 0 = 256] і бітовий потік (молодший біт байта першим).
+#    Кожен тайл — 3 біти режиму і пікселі одним із 6 способів (палітра з LRU, палітра з повторами,
+#    повтори з ескейп-кольором, пари колір+довжина, різниці ±1 з базою, різниці в локальній палітрі);
+#    прапорець — пікселі записано по стовпцях.
+# =====================================================================
+def fm_decode(r, p, maxout=0x10000):
+    n = len(r)
+    if p + 2 > n: return None
+    cnt = r[p] | r[p+1] << 8
+    q = p + 2; out = bytearray(); sh = 1; fl = 0
+    try:
+        for _ in range(cnt):
+            c0 = sh & 1; sh >>= 1
+            if c0:
+                fl = r[q]; q += 1; sh = 0x80
+            b = fl & 1; fl >>= 1
+            if not b:
+                out.append(r[q]); q += 1
+            else:
+                c = r[q]
+                if c & 1:
+                    L = ((c >> 1) & 7) + 2
+                    d = (c >> 4) << 8 | r[q+1]; q += 2
+                    s = len(out) - d
+                    if s < 0 or d < 2: return None
+                    for i in range(2 * L):
+                        out.append(out[s + i])
+                else:
+                    if not out: return None
+                    L = (c >> 1) + 3; q += 1
+                    out += bytes((out[-1],)) * L
+            if len(out) > maxout: return None
+    except IndexError:
+        return None
+    return bytes(out), q
+
+
+def fm_encode(data):
+    d = bytes(data); n = len(d)
+    if not 1 <= n <= 0xFFFF: raise ValueError
+    # кандидати копій: парна довжина 4..18, відстань 2..4095
+    head = {}; best = [None] * n
+    for i in range(n):
+        if i + 4 <= n:
+            key = d[i:i + 4]
+            lst = head.get(key)
+            if lst:
+                bl = 0; bd = 0; lim = min(18, n - i)
+                for s in reversed(lst):
+                    if i - s > 4095: break
+                    if i - s < 2: continue
+                    if bl and (bl >= lim or d[s + bl] != d[i + bl]): continue
+                    L = 4
+                    while L < lim and d[s + L] == d[i + L]: L += 1
+                    if L > bl:
+                        bl, bd = L, i - s
+                        if L == lim: break
+                if bl >= 4: best[i] = (bl & ~1, bd)
+                lst.append(i)
+                if len(lst) > 512: del lst[:256]
+            else:
+                head[key] = [i]
+    INF = 1 << 60
+    cost = [INF] * (n + 1); how = [0] * (n + 1); cost[n] = 0
+    for i in range(n - 1, -1, -1):
+        c = 9 + cost[i + 1]; h = 1
+        if i:
+            j = i; p = d[i - 1]
+            while j < n and d[j] == p and j - i < 130: j += 1
+            for L in range(3, j - i + 1):
+                v = 9 + cost[i + L]
+                if v < c: c, h = v, -L
+        if best[i]:
+            for L in range(4, best[i][0] + 1, 2):
+                v = 17 + cost[i + L]
+                if v < c: c, h = v, L
+        cost[i] = c; how[i] = h
+    toks = []; i = 0
+    while i < n:
+        h = how[i]
+        if h == 1: toks.append((0, d[i])); i += 1
+        elif h < 0: toks.append((1, ((-h - 3) << 1),)); i += -h
+        else:
+            dd = best[i][1]; toks.append((1, (((h >> 1) - 2) << 1) | 1 | ((dd >> 8) << 4), dd & 255)); i += h
+    if len(toks) > 0xFFFF: raise ValueError
+    out = bytearray((len(toks) & 255, len(toks) >> 8))
+    for g in range(0, len(toks), 8):
+        grp = toks[g:g + 8]
+        f = 0
+        for k, t in enumerate(grp):
+            if t[0]: f |= 1 << k
+        out.append(f)
+        for t in grp: out += bytes(t[1:])
+    return bytes(out)
+
+
+_FM_T0 = bytes.fromhex('ff0100010001010100010101010101010100'[:34])
+_FM_T1 = bytes.fromhex('ff0101020203030303040404040404040404'[:34])
+_FM_T2 = bytes.fromhex('ff01030 70f'.replace(' ', '')) + bytes(16)
+
+
+class _FmBR:
+    def __init__(s, r, p):
+        s.r = r; s.p = p; s.cur = r[p]; s.k = 0
+    def read(s, n):
+        v = 0
+        for _ in range(n):
+            v = (v << 1) | (s.cur & 1); s.cur >>= 1; s.k += 1
+            if s.k == 8:
+                s.k = 0; s.p += 1; s.cur = s.r[s.p]
+        return v
+    def end(s):
+        return s.p + (1 if s.k else 0)
+
+
+def _fm_tile(br, dp):
+    """64 пікселів (порядок як у буфері гри), transposed-прапорець."""
+    rd = br.read
+    px = []
+    mode = rd(3)
+    if mode == 0:
+        hi = rd(8); lo = rd(8); m = hi << 8 | lo
+        N = 0
+        for c in range(16):
+            if m >> c & 1:
+                dp[0x6e + N] = c; dp[0xc1 + N] = N; N += 1
+        if N == 0: raise ValueError
+        d8d = _FM_T0[N]; d8f = _FM_T1[N]; d8b = _FM_T2[d8f]
+        fl = rd(1)
+        ab = rd(2) + 1; ad = _FM_T2[ab]
+        d95 = (6 + d8f + 3 * ab - 1) // ab
+        for x in range(ad + 1): dp[0xb1 + x] = 0
+        af = 0
+        while len(px) < 64:
+            v = rd(ab)
+            if v == ad:
+                c = rd(d8f)
+                if c == d8b and d8d:
+                    n = rd(6) + d95
+                    v = rd(ab)
+                    af = (af + 1) & 255; dp[(0xb1 + v) & 255] = af
+                    col = dp[(0x6e + dp[(0xc1 + v) & 255]) & 255]
+                    px += [col] * n
+                    continue
+                a = 0xff; y = 0
+                for x in range(ad):
+                    if a > dp[0xb1 + x]:
+                        a = dp[0xb1 + x]; y = x
+                dp[0xc1 + y] = c; af = (af + 1) & 255; dp[0xb1 + y] = af
+                v = y
+            af = (af + 1) & 255; dp[(0xb1 + v) & 255] = af
+            px.append(dp[(0x6e + dp[(0xc1 + v) & 255]) & 255])
+    elif mode == 1:
+        hi = rd(8); lo = rd(8); m = hi << 8 | lo
+        N = 0
+        for c in range(16):
+            if m >> c & 1:
+                dp[0x6e + N] = c; N += 1
+        d8d = _FM_T0[N]
+        fl = rd(1)
+        k = rd(2) + 1
+        d93 = 6 - k
+        d95 = ((d93 + 3 * k - 1) & 255) // k
+        while len(px) < 64:
+            v = rd(k)
+            if v == 0 and d8d:
+                n = rd(d93) + d95
+                c = rd(k)
+                px += [dp[(0x6d + c) & 255]] * n
+            else:
+                px.append(dp[(0x6e + v - d8d) & 255])
+    elif mode == 2:
+        fl = rd(1); w = rd(2) + 2; esc = rd(4)
+        while len(px) < 64:
+            v = rd(4)
+            if v != esc:
+                px.append(v); continue
+            n = rd(w)
+            if n:
+                px += [esc] * n
+            else:
+                n = rd(w) + 5; c = rd(4); px += [c] * n
+    elif mode == 3:
+        fl = rd(1); w = rd(2) + 2
+        while len(px) < 64:
+            c = rd(4); n = rd(w) + 1; px += [c] * n
+    elif mode in (4, 5):
+        fl = rd(1); w = rd(2) + 2; base = rd(4)
+        if mode == 5:
+            k = rd(4) or 256
+            pal = [rd(4) for _ in range(k)]
+            if k > 16: raise ValueError
+        else:
+            pal = None
+        cur = 0
+        while len(px) < 64:
+            t = rd(2)
+            n = 1
+            if t != 3:
+                cur = (cur + t - 1) & 255
+            elif not rd(1):
+                cur = base
+            elif not rd(1):
+                cur = rd(4)
+            else:
+                n = rd(w) + 2
+            if pal is None:
+                px += [cur] * n
+            else:
+                if cur >= len(pal): raise ValueError
+                px += [pal[cur]] * n
+    else:
+        raise ValueError
+    if len(px) != 64: raise ValueError
+    if fl:
+        px = [px[(i & 7) * 8 + (i >> 3)] for i in range(64)]
+    return px, mode, fl
+
+
+def _fm_to4bpp(px):
+    out = bytearray(32)
+    for y in range(8):
+        for x in range(8):
+            c = px[y * 8 + x]
+            for b in range(4):
+                if c >> b & 1:
+                    out[2 * y + (b >> 1) * 16 + (b & 1)] |= 0x80 >> x
+    return out
+
+
+def fmt_decode(r, p, stats=None):
+    try:
+        n = r[p] or 256
+        br = _FmBR(r, p + 1)
+        dp = bytearray(256)
+        out = bytearray()
+        for _ in range(n):
+            px, m, fl = _fm_tile(br, dp)
+            if any(c > 15 for c in px): return None
+            if stats is not None: stats.append((m, fl))
+            out += _fm_to4bpp(px)
+        return bytes(out), br.end()
+    except (IndexError, ValueError):
+        return None
+
+
+class _FmBW:
+    def __init__(s):
+        s.out = bytearray(); s.k = 0
+    def put(s, v, n):
+        for i in range(n - 1, -1, -1):
+            if s.k == 0: s.out.append(0)
+            if v >> i & 1: s.out[-1] |= 1 << s.k
+            s.k = (s.k + 1) & 7
+
+
+def _fm_from4bpp(t):
+    px = []
+    for y in range(8):
+        for x in range(8):
+            c = 0
+            for b in range(4):
+                if t[2 * y + (b >> 1) * 16 + (b & 1)] & (0x80 >> x): c |= 1 << b
+            px.append(c)
+    return px
+
+
+def _fm_enc_m3(px):
+    best = None
+    for w in range(4):
+        W = w + 2; mx = 1 << W
+        toks = []; i = 0
+        while i < 64:
+            c = px[i]; j = i
+            while j < 64 and px[j] == c and j - i < mx: j += 1
+            toks.append((c, j - i)); i = j
+        bits = 3 + 1 + 2 + len(toks) * (4 + W)
+        if best is None or bits < best[0]: best = (bits, w, toks)
+    bits, w, toks = best
+    def emit(bw):
+        bw.put(w, 2)
+        for c, n in toks:
+            bw.put(c, 4); bw.put(n - 1, w + 2)
+    return bits, emit
+
+
+def _fm_enc_m2(px):
+    best = None
+    for e in range(16):
+        for w in range(4):
+            W = w + 2
+            INF = 1 << 30
+            cost = [INF] * 65; how = [None] * 65; cost[64] = 0
+            for i in range(63, -1, -1):
+                c = px[i]
+                if c != e:
+                    cost[i] = 4 + cost[i + 1]; how[i] = ('p', 1)
+                j = i
+                while j < 64 and px[j] == c: j += 1
+                run = j - i
+                if c == e:
+                    for n in range(1, min(run, (1 << W) - 1) + 1):
+                        v = 4 + W + cost[i + n]
+                        if v < cost[i]: cost[i] = v; how[i] = ('e', n)
+                for n in range(5, min(run, (1 << W) + 4) + 1):
+                    v = 4 + 2 * W + 4 + cost[i + n]
+                    if v < cost[i]: cost[i] = v; how[i] = ('r', n)
+            if cost[0] >= INF: continue
+            bits = 3 + 1 + 2 + 4 + cost[0]
+            if best is None or bits < best[0]: best = (bits, e, w, how)
+    if best is None: return None
+    bits, e, w, how = best
+    def emit(bw):
+        bw.put(w, 2); bw.put(e, 4); W = w + 2; i = 0
+        while i < 64:
+            k, n = how[i]
+            if k == 'p': bw.put(px[i], 4)
+            elif k == 'e': bw.put(e, 4); bw.put(n, W)
+            else: bw.put(e, 4); bw.put(0, W); bw.put(n - 5, W); bw.put(px[i], 4)
+            i += n
+    return bits, emit
+
+
+def _fm_enc_delta(seq, K, w, base):
+    """seq — значення 0..K-1 (кольори або індекси палітри); DP за (позиція, поточне)."""
+    W = w + 2; INF = 1 << 30
+    cost = [[INF] * 16 for _ in range(65)]
+    how = [[None] * 16 for _ in range(65)]
+    for c in range(16): cost[64][c] = 0
+    for i in range(63, -1, -1):
+        s = seq[i]
+        j = i
+        while j < 64 and seq[j] == s: j += 1
+        run = j - i
+        for cur in range(16):
+            b = INF; h = None
+            # нове значення s
+            d = (s - cur) & 255
+            if d in (255, 0, 1):
+                v = 2 + cost[i + 1][s]
+                if v < b: b, h = v, ('d', (d + 1) & 255)
+            if s == base:
+                v = 3 + cost[i + 1][s]
+                if v < b: b, h = v, ('b',)
+            v = 7 + cost[i + 1][s]
+            if v < b: b, h = v, ('s',)
+            if cur == s:
+                for n in range(2, min(run, (1 << W) + 1) + 1):
+                    v = 4 + W + cost[i + n][s]
+                    if v < b: b, h = v, ('r', n)
+            cost[i][cur] = b; how[i][cur] = h
+    return cost, how
+
+
+def _fm_enc_m45(px, mode):
+    cols = sorted(set(px))
+    variants = []
+    if mode == 4:
+        variants.append((None, px))
+    else:
+        if len(cols) > 15: return None
+        first = []
+        for c in px:
+            if c not in first: first.append(c)
+        for pal in (cols, first):
+            variants.append((pal, [pal.index(c) for c in px]))
+    best = None
+    for pal, seq in variants:
+        cands = sorted(set(seq), key=lambda c: -seq.count(c))[:3]
+        for base in cands:
+            for w in range(4):
+                cost, how = _fm_enc_delta(seq, 16, w, base)
+                bits = 3 + 1 + 2 + 4 + cost[0][0] + (4 + 4 * len(pal) if pal is not None else 0)
+                if best is None or bits < best[0]: best = (bits, pal, seq, base, w, how)
+    bits, pal, seq, base, w, how = best
+    def emit(bw):
+        bw.put(w, 2); bw.put(base, 4)
+        if pal is not None:
+            bw.put(len(pal), 4)
+            for c in pal: bw.put(c, 4)
+        cur = 0; i = 0; W = w + 2
+        while i < 64:
+            h = how[i][cur]
+            if h[0] == 'd': bw.put(h[1], 2); cur = seq[i]; i += 1
+            elif h[0] == 'b': bw.put(3, 2); bw.put(0, 1); cur = base; i += 1
+            elif h[0] == 's': bw.put(3, 2); bw.put(1, 1); bw.put(0, 1); bw.put(seq[i], 4); cur = seq[i]; i += 1
+            else: bw.put(3, 2); bw.put(1, 1); bw.put(1, 1); bw.put(h[1] - 2, W); i += h[1]
+    return bits, emit
+
+
+def _fm_enc_m1(px):
+    cols = sorted(set(px)); N = len(cols)
+    d8d = _FM_T0[N]
+    k = max(1, (N - 1 + d8d).bit_length())
+    if k > 4: return None
+    d93 = 6 - k; d95 = (d93 + 3 * k - 1) // k
+    rmax = d95 + (1 << d93) - 1
+    idx = {c: i for i, c in enumerate(cols)}
+    INF = 1 << 30
+    cost = [INF] * 65; how = [None] * 65; cost[64] = 0
+    for i in range(63, -1, -1):
+        cost[i] = k + cost[i + 1]; how[i] = 1
+        if d8d:
+            j = i
+            while j < 64 and px[j] == px[i]: j += 1
+            for n in range(d95, min(j - i, rmax) + 1):
+                v = 6 + k + cost[i + n]
+                if v < cost[i]: cost[i] = v; how[i] = n
+    bits = 3 + 16 + 1 + 2 + cost[0]
+    m = sum(1 << c for c in cols)
+    def emit(bw):
+        bw.put(k - 1, 2)
+        i = 0
+        while i < 64:
+            n = how[i]
+            if n == 1: bw.put(idx[px[i]] + d8d, k)
+            else: bw.put(0, k); bw.put(n - d95, d93); bw.put(idx[px[i]] + 1, k)
+            i += n
+    return bits, emit, m
+
+
+def _fm_enc_m0(px):
+    """Палітра з LRU-слотами (режим 0): жадібне кодування з точним відтворенням стану розпаковувача."""
+    cols = sorted(set(px)); N = len(cols)
+    idx = {c: i for i, c in enumerate(cols)}
+    d8d = _FM_T0[N]; d8f = _FM_T1[N]; d8b = _FM_T2[d8f]
+    best = None
+    for ab in range(1, 5):
+        ad = _FM_T2[ab]
+        d95 = (6 + d8f + 3 * ab - 1) // ab
+        slot = {x: x for x in range(min(N, ad))}    # слот -> індекс палітри (лише відомі)
+        b1 = [0] * (ad + 1); af = 0
+        toks = []; bits = 0; i = 0
+        while i < 64:
+            pi = idx[px[i]]
+            j = i
+            while j < 64 and px[j] == px[i]: j += 1
+            run = j - i
+            s_ = next((x for x in range(ad) if slot.get(x) == pi), None)
+            if s_ is None:
+                a = 0xff; y = 0
+                for x in range(ad):
+                    if a > b1[x]: a = b1[x]; y = x
+                slot[y] = pi; af += 1; b1[y] = af
+                af += 1; b1[y] = af
+                toks.append(('e', pi)); bits += ab + d8f; i += 1
+                continue
+            if d8d and run >= d95 and run * ab > 6 + d8f + 2 * ab:
+                n = min(run, d95 + 63)
+                af += 1; b1[s_] = af
+                toks.append(('r', n, s_)); bits += 2 * ab + d8f + 6; i += n
+                continue
+            af += 1; b1[s_] = af
+            toks.append(('s', s_)); bits += ab; i += 1
+        bits += 3 + 16 + 1 + 2
+        if best is None or bits < best[0]: best = (bits, ab, toks, d95)
+    bits, ab, toks, d95 = best
+    m = sum(1 << c for c in cols)
+    ad = _FM_T2[ab]
+    def emit(bw):
+        bw.put(ab - 1, 2)
+        for t in toks:
+            if t[0] == 's': bw.put(t[1], ab)
+            elif t[0] == 'e': bw.put(ad, ab); bw.put(t[1], d8f)
+            else: bw.put(ad, ab); bw.put(d8b, d8f); bw.put(t[1] - d95, 6); bw.put(t[2], ab)
+    return bits, emit, m
+
+
+def _fm_enc_tile(bw, px):
+    best = None
+    for fl in (0, 1):
+        s = px if not fl else [px[(i & 7) * 8 + (i >> 3)] for i in range(64)]
+        for mode, f in ((3, _fm_enc_m3), (2, _fm_enc_m2), (4, lambda p: _fm_enc_m45(p, 4)), (5, lambda p: _fm_enc_m45(p, 5)), (1, _fm_enc_m1), (0, _fm_enc_m0)):
+            x = f(s)
+            if x and (best is None or x[0] < best[0]): best = (x[0], mode, fl, x)
+    bits, mode, fl, x = best
+    bw.put(mode, 3)
+    if mode in (0, 1):
+        bw.put(x[2] >> 8, 8); bw.put(x[2] & 255, 8)
+    bw.put(fl, 1)
+    x[1](bw)
+
+
+def fmt_encode(data):
+    d = bytes(data)
+    if not d or len(d) % 32 or len(d) > 256 * 32:
+        raise ValueError('Розмір — кратний 32 байтам (тайли 4bpp), до 256 тайлів.')
+    n = len(d) // 32
+    bw = _FmBW()
+    for t in range(n):
+        _fm_enc_tile(bw, _fm_from4bpp(d[32 * t:32 * t + 32]))
+    return bytes((n & 255,)) + bytes(bw.out)
+
+
+_FM_SIG = _re.compile(rb'\x8b\xf4\x00\x00\x2b\x5a\xab\xab\x85\x26\x85\x24\xbf(..)([\xc0-\xff])\x85\x20\xbf..\2\x85\x22\xa7\x20\x1a\xaa', _re.S)
+
+
+def _fm_off(a, hdr):
+    return ((a >> 16) & 0x3F) << 16 | (a & 0xFFFF) if (a >> 16) >= 0xC0 else None
+
+
+def fm_table(rom):
+    """(файловий зсув таблиці, [адреси ресурсів у файлі]) або None."""
+    r = bytes(rom)
+    m = _FM_SIG.search(r)
+    if not m:
+        return None
+    hdr = snes_copier_header(r)
+    t = _fm_off(int.from_bytes(m.group(1) + m.group(2), 'little'), 0)
+    if t is None:
+        return None
+    t += hdr
+    offs = []
+    lim = len(r)
+    p = t
+    while p + 3 <= len(r) and p < lim and len(offs) < 0x2000:
+        a = int.from_bytes(r[p:p + 3], 'little')
+        o = _fm_off(a, 0)
+        if o is None or o + hdr >= len(r):
+            break
+        offs.append(o + hdr)
+        lim = min(lim, o + hdr)
+        p += 3
+    return (t, offs) if offs else None
+
+
+def _fm_kind(r, p, nx):
+    """'fmlz', 'fmtl' або None. nx — початок наступного ресурсу (або None)."""
+    a = fm_decode(r, p)
+    b = fmt_decode(r, p)
+    def fits(x):
+        if not x:
+            return False
+        if nx is not None:
+            return 0 <= nx - x[1] <= 1
+        return x[1] >= len(r) or r[x[1]] in (0, 0xFF)
+    if fits(a):
+        return 'fmlz', a
+    if fits(b):
+        return 'fmtl', b
+    if nx is None:
+        if a:
+            return 'fmlz', a
+        if b:
+            return 'fmtl', b
+    return None, None
+
+
+def fm_scan(rom):
+    r = bytes(rom)
+    tb = fm_table(r)
+    if not tb:
+        return []
+    t, offs = tb
+    refs = {}
+    for i, o in enumerate(offs):
+        refs.setdefault(o, []).append(t + 3 * i)
+    S = sorted(refs)
+    res = []
+    for j, p in enumerate(S):
+        nx = S[j + 1] if j + 1 < len(S) else None
+        k, x = _fm_kind(r, p, nx)
+        if not k:
+            continue
+        res.append([p, len(x[0]), x[1] - p, k, {'refs': refs[p]}])
+    return res
+
+
+class SquareFMFmt(Fmt):
+    """Front Mission: адреса ресурсу — у таблиці $CF:2000; блок можна перенести в будь-яке вільне місце ROM."""
+    SNES_POINTERS = True
+    WARN_BIGGER = True
+
+    def _meta(self, e):
+        return e[4] if len(e) > 4 and isinstance(e[4], dict) else {}
+
+    def pointers(self, app, e):
+        return list(self._meta(e).get('refs', []))
+
+    def dialog_pointers(self, dlg):
+        return self.pointers(dlg.app, dlg.entry)
+
+    def bank_size(self, dlg):
+        return 0
+
+    def pack_for(self, rom, e, data):
+        return fm_encode(data) if self.kind == 'fmlz' else fmt_encode(data)
+
+    def free_target(self, dlg):
+        rom = dlg.app.rom
+        need = len(self.pack_for(rom, dlg.entry, dlg.cur_data())) + 1
+        n = len(rom)
+        # вільне місце — ділянки FF (з кінця ROM)
+        best = None
+        p = 0
+        while p < n:
+            if rom[p] == 0xFF:
+                q = p
+                while q < n and rom[q] == 0xFF:
+                    q += 1
+                s = p + 16 if p else p
+                if q - s >= need:
+                    best = s
+                p = q
+            else:
+                p += 1
+        return best
+
+    def target_problem(self, dlg, tgt):
+        rom = dlg.app.rom
+        n = len(self.pack_for(rom, dlg.entry, dlg.cur_data()))
+        if tgt + n > len(rom):
+            return ('Блок не вміщається в ROM.', True)
+        return None
+
+    def repoint(self, app, entry, target, ptrs):
+        hdr = snes_copier_header(bytes(app.rom))
+        o = target - hdr
+        a = 0xC00000 | o
+        k = 0
+        for p in ptrs:
+            app.rom[p:p + 3] = a.to_bytes(3, 'little')
+            k += 1
+        return k
+
+    def _dec(self, rom, off):
+        return fm_decode(rom, off) if self.kind == 'fmlz' else fmt_decode(rom, off)
+
+    def reprobe(self, app, e):
+        x = self._dec(app.rom, e[0])
+        if not x:
+            return None
+        return [e[0], len(x[0]), x[1] - e[0], self.kind, e[4] if len(e) > 4 else None]
+
+    REPROBE_KEEP_OFF = False
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(x[0] == target for x in found):
+            return []
+        x = self._dec(app.rom, target)
+        if not x:
+            return []
+        return [[target, len(x[0]), x[1] - target, self.kind, dict(self._meta(entry))]]
+
+
+# =====================================================================
 #  Підключення до Rozpack
 # =====================================================================
+def scan_tables(rom, platform):
+    if platform != 'snes':
+        return []
+    return fm_scan(rom)
+
+
 def scan_full(rom, platform, opt):
     if platform != 'snes':
+        return []
+    if fm_table(rom) is not None:
         return []
     if ff6_decoder(rom) is not None:
         return ff6_scan(rom)
@@ -1264,6 +1925,12 @@ def scan_full(rom, platform, opt):
 
 
 def unpack(rom, e):
+    if entry_fmt(e) == 'fmlz':
+        x = fm_decode(rom, e[0])
+        return (x[0], x[1] - e[0]) if x else None
+    if entry_fmt(e) == 'fmtl':
+        x = fmt_decode(rom, e[0])
+        return (x[0], x[1] - e[0]) if x else None
     if entry_fmt(e) == 'smrpg':
         return smrpg_decode(rom, e[0])
     if entry_fmt(e) == 'ff6':
@@ -1274,6 +1941,10 @@ def unpack(rom, e):
 
 
 def pack(data, kind, meta):
+    if kind == 'fmlz':
+        return fm_encode(data)
+    if kind == 'fmtl':
+        return fmt_encode(data)
     if kind == 'smrpg':
         return smrpg_encode(data)
     if kind == 'ff6':
@@ -1283,4 +1954,5 @@ def pack(data, kind, meta):
     return ct_compress(data)
 
 
-BEHAVIORS = {'ct': SquareCTFmt, 'ff6': SquareFF6Fmt, 'smrpg': SquareSMRPGFmt, 'ff5': SquareFF5Fmt}
+BEHAVIORS = {'ct': SquareCTFmt, 'ff6': SquareFF6Fmt, 'smrpg': SquareSMRPGFmt, 'ff5': SquareFF5Fmt,
+             'fmlz': SquareFMFmt, 'fmtl': SquareFMFmt}

@@ -150,6 +150,7 @@
   nintendo.py      Super Mario Kart, LZ2 Zelda: A Link to the Past, Nintendo RLE (Wario Land, Tetris DX), тайлсети Wario Land,
                    рівні Super Mario Land 2, LZSS Donkey Kong (GB, 1994), LZSS Game & Watch Gallery (GB), Game & Watch Gallery 2 і 3 (GBC)
   square.py        Chrono Trigger; Square LZSS (Final Fantasy III US / VI, Final Fantasy V); архіви Super Mario RPG
+                   Front Mission (SNES): LZ і тайловий кодек (6 режимів) з таблиці ресурсів; блоки можна переносити
   midway.py        Ultimate Mortal Kombat 3, Virtual Bart (MD: тайли й карти; пакувальник уміє всі три режими)
   treasure.py      Treasure LZ і Treasure Tiles (MD);
                    Alien Soldier (MD): блоки зі списків завантаження, LZ шматками по 1 КБ; переносити
