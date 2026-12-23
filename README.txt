@@ -133,7 +133,7 @@
                    півслів і блоки на 2/4 кольори (тайли, карти, спрайти; 1070 блоків); блок можна переносити
                    (плагін переписує опис)
   konami.py        Konami LZ (SNES, у т.ч. Dracula X, The Adventures of Batman & Robin і Batman Returns, Super Castlevania IV, TMNT: Tournament Fighters, Tiny Toon Adventures: Buster Busts Loose), Konami LZ Sunset Riders (SNES, з повторами за абсолютною позицією), LZ з бітами-прапорцями Axelay (SNES), Konami LZSS і LZ (Mega Drive, у т.ч. Castlevania: Bloodlines,
-                   TMNT: Tournament Fighters і Tiny Toon Adventures: Acme All-Stars), Metal Gear Solid GBC,
+                   TMNT: Tournament Fighters, Tiny Toon Adventures: Acme All-Stars і Animaniacs), Metal Gear Solid GBC,
                    Castlevania Legends / TMNT III, TMNT: Back from the Sewers (GB, RLE: тайли і карти),
                    Tiny Toon Adventures: Babs' Big Break (GB, RLE і LZSS: тайли і карти),
                    Ganbare Goemon: Hoshizorashi Dynamites Arawaru!! (GBC, LZ: тайли і карти)

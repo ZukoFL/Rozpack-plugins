@@ -4506,7 +4506,11 @@ def scan_full(rom, platform, opt):
     if platform == 'snes':
         return kon_scan(rom)
     if platform == 'md':
-        return _kmd_padded(rom, kmd_scan(rom) + kmd2_scan(rom) + kmd3_scan(rom))
+        k2 = kmd2_scan(rom)
+        s2 = {e[0] for e in k2}
+        # блок без розміру (kmd0) на тому ж місці, що й блок Konami LZ з розміром, — хибний: лишаємо kmd2
+        k0 = [e for e in kmd_scan(rom) if not (e[3] == 'kmd0' and e[0] in s2)]
+        return _kmd_padded(rom, k0 + k2 + kmd3_scan(rom))
     return []
 
 
