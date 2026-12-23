@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """Плагін Rozpack. Camelot: Golden Sun і Golden Sun: The Lost Age (GBA) — формати 0, 1, 2 і архів спрайтів;
-Mario Tennis і Mario Golf (GBC) — LZSS.
+кадри спрайтів The Lost Age; Mario Tennis і Mario Golf (GBC) — LZSS.
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
@@ -10,7 +10,7 @@ NAME = 'Camelot (Golden Sun, Mario Tennis GBC, Mario Golf GBC)'
 PLATFORMS = ('gba', 'nds', 'gb')
 ORDER = 80
 FORMATS = {'gsun': 'Camelot LZ', 'gslh': 'Camelot, архів спрайтів', 'gscn': 'Camelot LZ у файлі-контейнері', 'cmlz': 'Camelot LZSS (Mario Tennis GBC)',
-           'cmgolf': 'Camelot LZSS (Mario Golf GBC)'}
+           'cmgolf': 'Camelot LZSS (Mario Golf GBC)', 'gssp': 'Golden Sun TLA, кадри спрайтів'}
 
 
 # ---------------------------------------------------------------------------
@@ -481,6 +481,233 @@ class CamelotArcFmt(Fmt):
         return 'зсув шматка записано 16-бітним числом в архіві'
 
 
+# ---------------------------------------------------------------------------
+#  Golden Sun: The Lost Age (GBA): кадри спрайтів. Таблиця описів спрайтів (адреса — у пулі літералів
+#  перед функцією розпаковки кадру), запис 20 байтів: [ширина][висота][…][стиснено?]…[кадри (u32)][анімації (u32)].
+#  Кадр — рядок пікселів полотна ширина × висота (8 біт на піксель): байт 1…$DF — піксель, > $DF — пропуск
+#  (байт − $DF) прозорих пікселів, 0 — кінець. У стиснених спрайтах перед кадром [u16 зсув]: 0 — далі сам рядок;
+#  інакше LZ: байти з +2, прапорці (від молодшого) і команди — із зсуву; команда [hi][lo]: відстань 12 біт
+#  назад від початку байтів кадру (повтори беруть із попередніх кадрів у ROM!), довжина hi >> 4 (0 — ще байт + 16) + 2.
+#  Rozpack показує кадр як тайли 8×8 по 8 біт (рядками полотна) і пакує без LZ (зсув 0) — кадр переноситься
+#  (вказівник у таблиці кадрів), на місці — лише якщо інші кадри не беруть із нього повтори.
+# ---------------------------------------------------------------------------
+_GSSP_LZ = bytes.fromhex('e0b5437804781b021c430d1c861c002c')
+
+
+def _gssp_rle(r, p, maxo):
+    out = bytearray()
+    q = p
+    while True:
+        b = r[q]
+        q += 1
+        if not b:
+            return out, q - p
+        if b > 0xDF:
+            out += bytes(b - 0xDF)
+        else:
+            out.append(b)
+        if len(out) > maxo:
+            return None
+
+
+def _gssp_lz(r, p, srcs=None):
+    off = r[p] | r[p + 1] << 8
+    base = lit = p + 2
+    c = p + off
+    out = bytearray()
+    fl = r[c] | 0x100
+    c += 1
+    while True:
+        if fl & 1:
+            out.append(r[lit])
+            lit += 1
+        else:
+            w = r[c] << 8 | r[c + 1]
+            c += 2
+            if not w:
+                return bytes(out), c - p
+            L = w >> 12
+            if not L:
+                L = r[c] + 16
+                c += 1
+            L += 2
+            s = base - (w & 0xFFF)
+            if s < 0:
+                return None
+            if srcs is not None:
+                srcs.append((s, s + L))
+            out += r[s:s + L]
+        fl >>= 1
+        if fl == 1:
+            fl = r[c] | 0x100
+            c += 1
+        if len(out) > 0x10000 or c > base + 0x10000:
+            return None
+
+
+def gssp_frame(r, p, w, h, hdr, srcs=None):
+    """(рядок пікселів полотна, довжина в ROM) або None."""
+    try:
+        if not hdr:
+            x = _gssp_rle(r, p, w * h)
+        else:
+            off = r[p] | r[p + 1] << 8
+            if not off:
+                x = _gssp_rle(r, p + 2, w * h)
+                x = (x[0], x[1] + 2) if x else None
+            else:
+                y = _gssp_lz(r, p, srcs)
+                if not y:
+                    return None
+                z = _gssp_rle(y[0], 0, w * h)
+                x = (z[0], y[1]) if z else None
+    except IndexError:
+        return None
+    if not x or not x[0] or len(x[0]) > w * h or x[1] > w * h * 5 // 4 + 16:
+        return None
+    return bytes(x[0]) + bytes(w * h - len(x[0])), x[1]
+
+
+def _gssp_to_tiles(c, w, h):
+    out = bytearray()
+    for ty in range(h // 8):
+        for tx in range(w // 8):
+            for y in range(8):
+                o = (ty * 8 + y) * w + tx * 8
+                out += c[o:o + 8]
+    return bytes(out)
+
+
+def _gssp_from_tiles(t, w, h):
+    c = bytearray(w * h)
+    k = 0
+    for ty in range(h // 8):
+        for tx in range(w // 8):
+            for y in range(8):
+                o = (ty * 8 + y) * w + tx * 8
+                c[o:o + 8] = t[k:k + 8]
+                k += 8
+    return bytes(c)
+
+
+def gssp_encode(data, meta):
+    w, h = meta['w'], meta['h']
+    data = bytes(data)
+    if len(data) != w * h:
+        raise ValueError('Розмір кадру має бути %d байтів (%d×%d пікселів, 8 біт).' % (w * h, w, h))
+    c = _gssp_from_tiles(data, w, h)
+    if max(c) > 0xDF:
+        raise ValueError('Кольори кадру спрайта — лише 0…223 ($DF): більші значення гра читає як пропуск.')
+    n = len(c)
+    while n and not c[n - 1]:
+        n -= 1
+    out = bytearray(b'\x00\x00' if meta.get('hdr') else b'')
+    i = 0
+    while i < n:
+        if not c[i]:
+            j = i
+            while j < n and not c[j] and j - i < 0x20:
+                j += 1
+            out.append(0xDF + j - i)
+            i = j
+        else:
+            out.append(c[i])
+            i += 1
+    out.append(0)
+    return bytes(out)
+
+
+def gssp_scan(rom, skip=()):
+    """skip — початки блоків Camelot LZ: спрайти, кадри яких стиснені ним, лишаємо форматам gsun."""
+    r = bytes(rom)
+    n = len(r)
+    i = r.find(_GSSP_LZ)
+    if i < 4:
+        return []
+    base = int.from_bytes(r[i - 4:i], 'little') - 0x08000000
+    if not 0 <= base < n - 20:
+        return []
+    recs = []
+    a = base
+    while a + 20 <= n:
+        w, h = r[a], r[a + 1]
+        fp, ap = struct.unpack_from('<II', r, a + 12)
+        if not (w and h and not w & 7 and not h & 7 and 0x08000000 < fp < 0x08000000 + n
+                and 0x08000000 < ap < 0x08000000 + n):
+            break
+        recs.append((w, h, fp - 0x08000000))
+        a += 20
+    if len(recs) < 8:
+        return []
+    fps = sorted(set(x[2] for x in recs))
+    found = {}
+    srcs = []
+    for w, h, fp in recs:
+        k = fps.index(fp)
+        end = fps[k + 1] if k + 1 < len(fps) else fp + 4 * 64
+        ps = []
+        for q in range(fp, min(end, n - 4), 4):
+            v = int.from_bytes(r[q:q + 4], 'little')
+            if 0x08000000 <= v < 0x08000000 + n:
+                ps.append(v - 0x08000000)
+        # стиснений спрайт чи ні — за тим, як читається більшість кадрів
+        a1 = sum(1 for p in ps if gssp_frame(r, p, w, h, True))
+        a0 = sum(1 for p in ps if gssp_frame(r, p, w, h, False))
+        hdr = a1 >= a0
+        if sum(1 for p in ps if p in skip) * 2 >= len(ps):
+            continue
+        for p in ps:
+            if p in skip:
+                continue
+            if p in found:
+                continue
+            x = gssp_frame(r, p, w, h, hdr, srcs)
+            if x:
+                found[p] = [p, w * h, x[1], 'gssp', {'w': w, 'h': h, 'hdr': hdr}]
+    # кадри, з байтів яких інші кадри беруть повтори: перезаписувати на місці не можна
+    if srcs:
+        srcs.sort()
+        starts = [s for s, _ in srcs]
+        import bisect
+        for p, e in found.items():
+            k = bisect.bisect_left(starts, p + e[2])
+            if k and any(se > p for _, se in srcs[max(0, k - 64):k]):
+                e[4]['dict'] = True
+    return [found[p] for p in sorted(found)]
+
+
+class GSSpriteFmt(Fmt):
+    """Кадр спрайта: вказівник у таблиці кадрів — Rozpack його перепише; пакуємо без LZ."""
+    WARN_BIGGER = False
+
+    def target_problem(self, dlg, tgt):
+        m = dlg.entry[4] if isinstance(dlg.entry[4], dict) else {}
+        if tgt == dlg.entry[0] and m.get('dict'):
+            return ('Інші кадри беруть повтори з байтів цього кадру: на місці замінити не можна — '
+                    'вставте кадр в інше місце (вказівник Rozpack перепише).', True)
+        need = 2 if m.get('hdr') else 0
+        if (tgt + need) & 3:
+            return ('Кадр має починатися з адреси, що дає остачу %d при діленні на 4 '
+                    '(гра читає пікселі цілими словами).' % ((4 - need) & 3), True)
+        return None
+
+    def go_check(self, dlg, tgt, blob):
+        p = self.target_problem(dlg, tgt)
+        return ('Невдала адреса', p[0]) if p else None
+
+    def reprobe(self, app, e):
+        x = gssp_frame(app.rom, e[0], e[4]['w'], e[4]['h'], e[4]['hdr'])
+        return [e[0], e[1], x[1], 'gssp', e[4]] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        m = dict(entry[4])
+        m.pop('dict', None)
+        x = gssp_frame(app.rom, target, m['w'], m['h'], m['hdr'])
+        return [[target, entry[1], x[1], 'gssp', m]] if x else []
+
+
 # =====================================================================
 #  Підключення до Rozpack
 # =====================================================================
@@ -887,10 +1114,15 @@ class MGFmt(Fmt):
 def scan_tables(rom, platform):
     if platform == 'gb':
         return cm_scan(rom) + mg_scan(rom)
-    return gsun_scan(rom)
+    g = gsun_scan(rom)
+    return g + (gssp_scan(rom, {e[0] for e in g}) if platform == 'gba' else [])
 
 
 def unpack(rom, e):
+    if e[3] == 'gssp':
+        m = e[4]
+        x = gssp_frame(rom, e[0], m['w'], m['h'], m['hdr'])
+        return (_gssp_to_tiles(x[0], m['w'], m['h']), x[1]) if x else None
     if e[3] == 'cmlz':
         return cm_decode(rom, e[0])
     if e[3] == 'cmgolf':
@@ -900,6 +1132,8 @@ def unpack(rom, e):
 
 
 def pack(data, kind, meta):
+    if kind == 'gssp':
+        return gssp_encode(data, meta)
     if kind == 'cmlz':
         return cm_encode(data)
     if kind == 'cmgolf':
@@ -910,4 +1144,4 @@ def pack(data, kind, meta):
     return gsun_compress(data, kind, meta)
 
 
-BEHAVIORS = {'gslh': CamelotArcFmt, 'gscn': CamelotArcFmt, 'cmlz': CamelotGBFmt, 'cmgolf': MGFmt}
+BEHAVIORS = {'gslh': CamelotArcFmt, 'gscn': CamelotArcFmt, 'cmlz': CamelotGBFmt, 'cmgolf': MGFmt, 'gssp': GSSpriteFmt}

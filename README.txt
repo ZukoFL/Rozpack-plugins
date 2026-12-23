@@ -186,8 +186,10 @@
   hal.py           HAL Laboratory (Kirby's Dream Land 1/2, Kirby's Pinball Land, Ghostbusters II, Adventures of Lolo — GB; Kirby Super Star SNES; EarthBound SNES)
                    Kirby's Dream Land 3 (SNES, SA-1): той самий формат HAL, адреси з таблиць і з коду
   camelot.py       Golden Sun 1 і 2 (GBA): файли, архіви спрайтів і стиснені шматки у файлах-контейнерах
-                   (карти, заставка; лише заміна на місці); Mario Tennis і Mario Golf (GBC, LZSS: тайли й карти;
-                   лише заміна на місці)
+                   (карти, заставка; лише заміна на місці); Golden Sun: The Lost Age — кадри спрайтів героїв і NPC
+                   (8 біт на піксель: дивитися в режимі GBA 8bpp, ширина = ширина спрайта / 8 тайлів; кольори 0…223;
+                   кадр переноситься — Rozpack перепише вказівник; на місці — лише якщо інші кадри не беруть із нього повтори);
+                   Mario Tennis і Mario Golf (GBC, LZSS: тайли й карти; лише заміна на місці)
   clockwork.py     Clockwork Tortoise LZ (The Adventures of Batman & Robin, MD)
   arcsys.py        Arc System Works, тайли (Battletoads, MD)
   ancient.py       Ancient LZ, байтовий і бітовий (Beyond Oasis, MD); байтовий — Streets of Rage 2 (MD)
