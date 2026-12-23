@@ -9,7 +9,7 @@ API = 1
 NAME = 'Rare'
 PLATFORMS = ('snes', 'gb')
 ORDER = 30
-FORMATS = {'rare': 'Rare 1 (SNES)', 'rare2': 'Rare 2 (SNES)', 'btdd': 'Rare 3 (SNES)', 'btgb': 'Rare (GB)', 'btlv': 'Rare: карти рівнів (GB)', 'dkcm': 'Rare RLE/LZ карт (GBC)', 'dkl2': 'Rare Хаффман (Donkey Kong Land 2)', 'rki': 'Rare KI (тетради)', 'pdlv': 'Rare: тайли рівнів Perfect Dark (GBC)'}
+FORMATS = {'rare': 'Rare 1 (SNES)', 'rare2': 'Rare 2 (SNES)', 'btdd': 'Rare 3 (SNES)', 'btgb': 'Rare (GB)', 'btlv': 'Rare: карти рівнів (GB)', 'dkcm': 'Rare RLE/LZ карт (GBC)', 'dkl2': 'Rare Хаффман (Donkey Kong Land 2)', 'rki': 'Rare KI (тетради)', 'pdlv': 'Rare: тайли рівнів Perfect Dark (GBC)', 'kigb': 'Rare: Killer Instinct (GB)'}
 
 
 # =====================================================================
@@ -2171,6 +2171,251 @@ class RareKIFmt(Fmt):
         return [[target, len(r[0]), r[1], 'rki', entry[4] if len(entry) > 4 else None]] if r else []
 
 
+# =====================================================================
+#  Rare (Killer Instinct, GB). Блок: [розмір BE = байтів+2][84 байти таблиць: 4 + 16 + 64], далі біти
+#  (молодший перший). На кожен байт два біти b1,b2: 1,1 — 8 біт як є; 1,0 — 4 біти, індекс у 16;
+#  0,1 — 6 біт, індекс у 64; 0,0 — 2 біти, індекс у 4. Ресурси з таблиць [банк][адреса BE] (банки 3/4/5,
+#  код LD HL,$4001 / ADD HL,DE ×3 / LD A,банк…) часто мають перед тайлами тайлмап з дельта-кодом
+#  ([ширина][висота][біти]) — він переноситься разом із блоком без змін. Рамка SGB — за кодом
+#  LD A,банк / LD HL,адреса (лише заміна на місці).
+# =====================================================================
+_KIGB_SIG = bytes.fromhex('60692a572a5f1b1bd50190c61e15')
+_KIGB_TAB = _re.compile(rb'\x21(..)\x19\x19\x19\x3e(.)\xea\x00\x20\x2a\x57\x2a\x47\x2a\x4f', _re.S)
+_KIGB_SGB = _re.compile(rb'\x3e(.)\xea\x00\x20\x21(..)\x11..\xcd(..)', _re.S)
+
+
+def kigb_decode(r, o):
+    try:
+        size = (r[o] << 8) | r[o + 1]
+        cnt = size - 2
+        if cnt <= 0 or cnt > 0x4000:
+            return None
+        T = r[o + 2:o + 86]
+        st = [0, 1, o + 86]
+
+        def bits(n):
+            v = 0
+            for k in range(n):
+                st[1] -= 1
+                if st[1] == 0:
+                    st[0] = r[st[2]]
+                    st[2] += 1
+                    st[1] = 8
+                v |= (st[0] & 1) << k
+                st[0] >>= 1
+            return v
+        out = bytearray()
+        for _ in range(cnt):
+            b1 = bits(1)
+            b2 = bits(1)
+            if b1:
+                out.append(bits(8) if b2 else T[4 + bits(4)])
+            else:
+                out.append(T[20 + bits(6)] if b2 else T[bits(2)])
+        return bytes(out), st[2] - o
+    except IndexError:
+        return None
+
+
+def kigb_tmap_len(r, o):
+    """Довжина тайлмапа з дельта-кодом або None."""
+    try:
+        w, h = r[o], r[o + 1]
+        if not (1 <= w <= 32 and 1 <= h <= 32):
+            return None
+        st = [0, 1, o + 2]
+
+        def bit():
+            st[1] -= 1
+            if st[1] == 0:
+                st[0] = r[st[2]]
+                st[2] += 1
+                st[1] = 8
+            b = st[0] & 1
+            st[0] >>= 1
+            return b
+        for _ in range(w * h):
+            if bit():
+                if bit():
+                    for _k in range(8):
+                        bit()
+            else:
+                bit()
+        return st[2] - o
+    except IndexError:
+        return None
+
+
+def kigb_encode(data):
+    from collections import Counter
+    c = Counter(data)
+    order = [b for b, _n in sorted(c.items(), key=lambda x: (-x[1], x[0]))][:84]
+    pos = {b: i for i, b in enumerate(order)}
+    acc = nb = 0
+    out = bytearray()
+
+    def put(v, n):
+        nonlocal acc, nb
+        acc |= v << nb
+        nb += n
+        while nb >= 8:
+            out.append(acc & 0xFF)
+            acc >>= 8
+            nb -= 8
+    for b in data:
+        i = pos.get(b)
+        if i is None:
+            put(3 | (b << 2), 10)
+        elif i < 4:
+            put(i << 2, 4)
+        elif i < 20:
+            put(1 | ((i - 4) << 2), 6)
+        else:
+            put(2 | ((i - 20) << 2), 8)
+    if nb:
+        out.append(acc & 0xFF)
+    n = len(data) + 2
+    if n > 0xFFFF:
+        raise ValueError('Забагато даних.')
+    return bytes((n >> 8, n & 0xFF)) + bytes((order + [0] * 84)[:84]) + bytes(out)
+
+
+def kigb_unpack(rom, e):
+    tl = (e[4] or {}).get('tm', 0) if len(e) > 4 and isinstance(e[4], dict) else 0
+    x = kigb_decode(rom, e[0] + tl)
+    return (x[0], tl + x[1]) if x else None
+
+
+def kigb_pack(data, meta):
+    pre = bytes.fromhex((meta or {}).get('pre', '')) if isinstance(meta, dict) else b''
+    return pre + kigb_encode(bytes(data))
+
+
+def kigb_scan(rom):
+    r = bytes(rom)
+    if len(r) < 0x8000 or r.find(_KIGB_SIG, 0, 0x4000) < 0:
+        return []
+    nb = len(r) // 0x4000
+    ents = []
+    for m in _KIGB_TAB.finditer(r, 0, 0x4000):
+        bk0 = r[m.start(2)]
+        t0 = int.from_bytes(m.group(1), 'little')
+        if not (0 < bk0 < nb and 0x4000 <= t0 < 0x8000):
+            continue
+        T = bk0 * 0x4000 + t0 - 0x4000
+        k = 0
+        while k < 64 and T + 3 * k + 3 <= len(r):
+            bk, hi, lo = r[T + 3 * k:T + 3 * k + 3]
+            a = hi << 8 | lo
+            if not (0 < bk < nb and 0x4000 <= a < 0x8000):
+                break
+            ents.append((T + 3 * k, bk * 0x4000 + a - 0x4000))
+            k += 1
+    starts = sorted({o for _p, o in ents})
+    found = {}
+    for p, o in ents:
+        nxt = min([q for q in starts if q > o] + [(o // 0x4000 + 1) * 0x4000])
+        tl = kigb_tmap_len(r, o)
+        x = kigb_decode(r, o + tl) if tl else None
+        if not (x and o + tl + x[1] <= nxt and len(x[0]) >= 16):
+            tl = 0
+            x = kigb_decode(r, o)
+            if not (x and o + x[1] <= nxt and len(x[0]) >= 16):
+                continue
+        if o in found:
+            found[o][4]['refs'] += (p,)
+            continue
+        found[o] = [o, len(x[0]), tl + x[1], 'kigb', {'tm': tl, 'pre': r[o:o + tl].hex(), 'refs': (p,)}]
+    # рамка SGB: LD A,банк / LD (2000),A / LD HL,адреса / LD DE,… / CALL f, далі ще LD HL… / CALL f
+    for m in _KIGB_SGB.finditer(r, 0, 0x4000):
+        bk = r[m.start(1)]
+        f = m.group(3)
+        if not 0 < bk < nb:
+            continue
+        seg = r[m.start(2) - 1:m.start(2) + 40]
+        for m2 in _re.finditer(rb'\x21(..)(?:\x11..)?\xcd' + _re.escape(f), seg, _re.S):
+            a = int.from_bytes(m2.group(1), 'little')
+            if not 0x4000 <= a < 0x8000:
+                continue
+            o = bk * 0x4000 + a - 0x4000
+            x = kigb_decode(r, o)
+            if o in found or not x or len(x[0]) < 0x100 or (o + x[1] - 1) // 0x4000 != o // 0x4000:
+                continue
+            found[o] = [o, len(x[0]), x[1], 'kigb', {'tm': 0, 'pre': '', 'refs': ()}]
+        for m2 in _re.finditer(rb'\x11..\x21(..)\xcd' + _re.escape(f), seg, _re.S):
+            a = int.from_bytes(m2.group(1), 'little')
+            o = bk * 0x4000 + a - 0x4000
+            if not 0x4000 <= a < 0x8000 or o in found:
+                continue
+            x = kigb_decode(r, o)
+            if x and len(x[0]) >= 0x100 and (o + x[1] - 1) // 0x4000 == o // 0x4000:
+                found[o] = [o, len(x[0]), x[1], 'kigb', {'tm': 0, 'pre': '', 'refs': ()}]
+    return [found[o] for o in sorted(found)]
+
+
+class RareKIGBFmt(Fmt):
+    """Killer Instinct (GB): ресурс (тайлмап + блок тайлів) можна перенести в будь-який банк до 512 КБ —
+    Rozpack перепише банк і адресу в таблиці."""
+    WARN_BIGGER = True
+
+    def _meta(self, e):
+        return e[4] if len(e) > 4 and isinstance(e[4], dict) else {}
+
+    def pointers(self, app, e):
+        return list(self._meta(e).get('refs', ()))
+
+    def dialog_pointers(self, dlg):
+        return self.pointers(dlg.app, dlg.entry)
+
+    def bank_size(self, dlg):
+        return 0x4000
+
+    def rom_limit(self, dlg):
+        return 0x80000, '512 КБ (MBC1: гра перемикає лише 32 банки)'
+
+    def target_problem(self, dlg, tgt):
+        n = len(dlg.blob())
+        if tgt // 0x4000 == 0 or (tgt + n - 1) // 0x4000 != tgt // 0x4000:
+            return ('Блок має лежати в одному банку, 1 і далі: розпаковувач читає його без перемикання банків.', True)
+        if tgt != dlg.entry[0] and not self.pointers(dlg.app, dlg.entry):
+            return ('Адресу цього блоку задає код разом з іншими блоками того ж банку — лише заміна на місці.', True)
+        return None
+
+    def post_write(self, app, entry, target, state):
+        rom = app.rom
+        n = len(rom)
+        code = rom[0x148]
+        if code < 9 and n > (0x8000 << code):
+            size, c = 0x8000, 0
+            while size < n:
+                size <<= 1
+                c += 1
+            rom.extend(b'\xFF' * (size - n))
+            rom[0x148] = c
+            x = 0
+            for b in rom[0x134:0x14D]:
+                x = (x - b - 1) & 0xFF
+            rom[0x14D] = x
+
+    def repoint(self, app, entry, target, ptrs):
+        a = (target & 0x3FFF) | 0x4000
+        for p in ptrs:
+            app.rom[p:p + 3] = bytes((target >> 14, a >> 8, a & 0xFF))
+        return len(ptrs)
+
+    def reprobe(self, app, e):
+        x = kigb_unpack(app.rom, e)
+        return [e[0], len(x[0]), x[1], 'kigb', e[4]] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        m = dict(self._meta(entry))
+        m['refs'] = tuple(ptrs) if ptrs else (m.get('refs', ()) if target == entry[0] else ())
+        x = kigb_unpack(app.rom, [target, 0, 0, 'kigb', m])
+        return [[target, len(x[0]), x[1], 'kigb', m]] if x else []
+
+
 def scan_full(rom, platform, opt):
     if platform == 'snes':
         ki = rki_scan(rom)
@@ -2182,7 +2427,7 @@ def scan_full(rom, platform, opt):
 
 def scan_tables(rom, platform):
     if platform == 'gb':
-        return dkcm_scan(rom) + btgb_scan(rom) + btlv_scan(rom) + dkl2_scan(rom) + pdk_scan(rom)
+        return dkcm_scan(rom) + btgb_scan(rom) + btlv_scan(rom) + dkl2_scan(rom) + pdk_scan(rom) + kigb_scan(rom)
     return []
 
 
@@ -2205,6 +2450,8 @@ def unpack(rom, e):
         return (r[0], r[1] - e[0]) if r else None
     if f == 'rki':
         return rki_decompress(rom, e[0])
+    if f == 'kigb':
+        return kigb_unpack(rom, e)
     if f == 'pdlv':
         x = pdk_parse(rom, e[0])
         return (x[0], x[1]) if x else None
@@ -2236,6 +2483,8 @@ def pack(data, kind, meta):
         return btlv_encode(d, tuple(meta.get('trim', (0, 0))) if isinstance(meta, dict) else (0, 0))
     if kind == 'rki':
         return rki_compress(data)
+    if kind == 'kigb':
+        return kigb_pack(data, meta)
     if kind == 'pdlv':
         if not isinstance(meta, dict) or 'n1' not in meta:
             raise ValueError('Немає даних ресурсу — відкрийте ROM заново.')
@@ -2243,4 +2492,4 @@ def pack(data, kind, meta):
     raise ValueError(kind)
 
 
-BEHAVIORS = {'rare': RareDKCFmt, 'rare2': RareDKC2Fmt, 'btdd': RareBTFmt, 'btgb': RareBTGBFmt, 'btlv': RareBTLVFmt, 'dkcm': RareDKCGBFmt, 'dkl2': RareDKL2Fmt, 'rki': RareKIFmt, 'pdlv': RarePDFmt}
+BEHAVIORS = {'rare': RareDKCFmt, 'rare2': RareDKC2Fmt, 'btdd': RareBTFmt, 'btgb': RareBTGBFmt, 'btlv': RareBTLVFmt, 'dkcm': RareDKCGBFmt, 'dkl2': RareDKL2Fmt, 'rki': RareKIFmt, 'pdlv': RarePDFmt, 'kigb': RareKIGBFmt}

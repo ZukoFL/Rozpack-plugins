@@ -151,6 +151,8 @@
                    Battletoads in Ragnarok's World, Donkey Kong Land 1–2 (GB): тайли і карти рівнів;
                    Perfect Dark (GBC): тайли 25 рівнів (словник рядків) — ресурс рівня вставляється цілком,
                    словники будуються заново; ROM уже 4 МБ і без вільного місця, тож на практиці — заміна на місці
+                   Killer Instinct (GB): 40 блоків (портрети, арени, заставки, рамка SGB); ресурси з таблиць можна
+                   переносити (до 512 КБ), але ROM заповнений, тож на практиці — заміна на місці
   nintendo.py      Super Mario Kart, LZ2 Zelda: A Link to the Past, Nintendo RLE (Wario Land, Tetris DX), тайлсети Wario Land,
                    рівні Super Mario Land 2, LZSS Donkey Kong (GB, 1994), LZSS Game & Watch Gallery (GB), Game & Watch Gallery 2 і 3 (GBC)
   square.py        Chrono Trigger; Square LZSS (Final Fantasy III US / VI, Final Fantasy V); архіви Super Mario RPG
