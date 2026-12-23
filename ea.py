@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """Плагін Rozpack. Electronic Arts: EA LZSS (Road Rash 3, Mega Drive) і той самий алгоритм у Shantae (GBC);
 LZSS 2 КБ і маска нулів (Desert Strike, Jungle Strike, Urban Strike, Mega Drive); EA LZSS у Desert Strike (SNES); у Urban Strike ще й тайли «зміни щодо
-попереднього» та карти тайлів (PackBits слів і словник з бітовими індексами).
+попереднього» та карти тайлів (PackBits слів і словник з бітовими індексами); EA Гаффман (Haunting Starring Polterguy)
+і логотип EA (LZSS із розміром LE).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
@@ -13,7 +14,8 @@ ORDER = 45
 FORMATS = {'ealz': 'EA LZSS', 'shlz': 'WayForward LZSS (GBC)', 'eads': 'EA LZSS 2 КБ',
            'eazm': 'EA маска нулів', 'eadt': 'EA тайли (зміни)', 'eapb': 'EA карта (PackBits)',
            'eabm': 'EA карта (словник)', 'easn': 'EA LZSS (SNES)',
-           'mjlz': 'EA LZ (Michael Jordan: Chaos in the Windy City)', 'mjhf': 'EA Гаффман, тайлсети (Michael Jordan)'}
+           'mjlz': 'EA LZ (Michael Jordan: Chaos in the Windy City)', 'mjhf': 'EA Гаффман, тайлсети (Michael Jordan)',
+           'eahf': 'EA Гаффман (Haunting)', 'ealg': 'Логотип EA (LZSS)'}
 
 
 # =====================================================================
@@ -1457,6 +1459,429 @@ class MJHFFmt(Fmt):
         return [e[0], len(x[0]), e[2], 'mjhf', e[4]] if x else None
 
 # =====================================================================
+#  Mega Drive: EA Гаффман (Haunting Starring Polterguy). Бібліотека EA розрізняє потоки за першим байтом
+#  заголовка (другий — $FB): $26 — Гаффман, $27 — Гаффман із підсумовуванням байтів (дельта).
+#  Бітовий потік MSB-first: тип (16 біт), розмір (24), байт (8), число = розмір, «ключ» (8 біт) — символ-втеча.
+#  Число: '1' + 2 біти → 0..3; інакше k нулів, '1', k+2 біти → значення + 2^(k+2) − 4.
+#  Далі кількість кодів кожної довжини (1, 2, …, поки дерево не заповниться), потім символи:
+#  число k — пропустити k вільних значень після попереднього символу (від $FF по колу).
+#  Канонічні коди. Ключ: число n > 0 — повторити попередній байт n разів; 0 і біт 1 — кінець, 0 і біт 0 — байт як є.
+#  Захист гри: сума довгих слів ROM порівнюється з константою — після вставки її оновлюємо.
+#  Логотип EA (тут, у General Chaos, Desert/Jungle Strike): EA LZSS із розміром LE (u32) за адресою з lea (pc).
+# =====================================================================
+_EAHF_SIG = bytes.fromhex('2e0b303c40404840303c4040343c0007')
+
+class _EAHBits:
+    __slots__ = ('r', 'p', 'acc', 'n')
+
+    def __init__(self, r, p):
+        self.r, self.p, self.acc, self.n = r, p, 0, 0
+
+    def get(self, k):
+        while self.n < k:
+            self.acc = (self.acc << 8) | self.r[self.p]
+            self.p += 1
+            self.n += 8
+        self.n -= k
+        v = self.acc >> self.n
+        self.acc &= (1 << self.n) - 1
+        return v
+
+    def num(self):
+        if self.n == 0:
+            self.acc = self.r[self.p]
+            self.p += 1
+            self.n = 8
+        if (self.acc >> (self.n - 1)) & 1:
+            return self.get(3) & 3
+        k, base = 2, 4
+        while not self.get(1):
+            k += 1
+            base <<= 1
+        return self.get(k) + base - 4
+
+
+def eahf_decode(rom, off, max_out=0x40000):
+    """(дані, стиснений_розмір) або None. Розмір у заголовку має збігтися з розпакованим."""
+    if off + 8 > len(rom) or rom[off + 1] != 0xFB or rom[off] not in (0x26, 0x27):
+        return None
+    try:
+        b = _EAHBits(rom, off)
+        t = b.get(16)
+        size = b.get(24)
+        if not 0 < size <= max_out:
+            return None
+        b.get(8)
+        if b.num() != size:
+            return None
+        clue = b.get(8)
+        counts = []
+        used = tot = 0
+        L = 1
+        while True:
+            used <<= 1
+            c = b.num()
+            counts.append(c)
+            tot += c
+            used += c
+            if used == 1 << L:
+                break
+            if used > 1 << L or L >= 16:
+                return None
+            L += 1
+        if tot > 256:
+            return None
+        taken = bytearray(256)
+        syms = []
+        cur = 0xFF
+        for _ in range(tot):
+            k = b.num()
+            for __ in range(k + 1):
+                cur = (cur + 1) & 0xFF
+                g = 0
+                while taken[cur]:
+                    cur = (cur + 1) & 0xFF
+                    g += 1
+                    if g > 256:
+                        return None
+            taken[cur] = 1
+            syms.append(cur)
+        # канонічні коди: (довжина, код) → символ
+        table = {}
+        code = si = 0
+        for l, c in enumerate(counts, 1):
+            for _ in range(c):
+                table[(l << 16) | code] = syms[si]
+                si += 1
+                code += 1
+            code <<= 1
+        maxl = len(counts)
+        out = bytearray()
+        while True:
+            code = l = 0
+            while True:
+                code = (code << 1) | b.get(1)
+                l += 1
+                s = table.get((l << 16) | code)
+                if s is not None:
+                    break
+                if l >= maxl:
+                    return None
+            if s == clue:
+                n = b.num()
+                if n == 0:
+                    if b.get(1):
+                        break
+                    out.append(b.get(8))
+                else:
+                    if not out:
+                        return None
+                    out += bytes((out[-1],)) * n
+            else:
+                out.append(s)
+            if len(out) > size:
+                return None
+    except IndexError:
+        return None
+    if len(out) != size:
+        return None
+    if t >> 8 == 0x27:
+        a = 0
+        for i in range(len(out)):
+            a = (a + out[i]) & 0xFF
+            out[i] = a
+    return bytes(out), b.p - off
+
+
+class _EAHWriter:
+    def __init__(self):
+        self.out = bytearray()
+        self.acc = self.n = 0
+
+    def put(self, v, k):
+        self.acc = (self.acc << k) | (v & ((1 << k) - 1))
+        self.n += k
+        while self.n >= 8:
+            self.n -= 8
+            self.out.append((self.acc >> self.n) & 0xFF)
+        self.acc &= (1 << self.n) - 1
+
+    def num(self, v):
+        if v < 4:
+            self.put(4 | v, 3)
+            return
+        k = 1
+        while v + 4 >= 1 << (k + 3):
+            k += 1
+        self.put(1, k + 1)                       # k нулів і одиниця
+        self.put(v + 4 - (1 << (k + 2)), k + 2)
+
+    def done(self):
+        if self.n:
+            self.put(0, 8 - self.n)
+        return bytes(self.out)
+
+
+def _eahf_numbits(v):
+    if v < 4:
+        return 3
+    k = 1
+    while v + 4 >= 1 << (k + 3):
+        k += 1
+    return 2 * k + 3
+
+
+def _eahf_lengths(freq, maxlen=16):
+    import heapq
+    items = [i for i in range(256) if freq[i]]
+    if len(items) == 1:
+        return {items[0]: 1}
+    L = {i: 0 for i in items}
+    h = [(freq[i], k, [i]) for k, i in enumerate(items)]
+    heapq.heapify(h)
+    k = len(h)
+    while len(h) > 1:
+        f1, _, a = heapq.heappop(h)
+        f2, _, b = heapq.heappop(h)
+        for i in a + b:
+            L[i] += 1
+        heapq.heappush(h, (f1 + f2, k, a + b))
+        k += 1
+    if max(L.values()) > maxlen:
+        for i in L:
+            L[i] = min(L[i], maxlen)
+        while sum(2.0 ** -l for l in L.values()) > 1:
+            j = max((i for i in L if L[i] < maxlen), key=lambda i: (L[i], -freq[i]))
+            L[j] += 1
+        # добити дерево до повного (декодер гри чекає заповненого простору кодів)
+        while sum(2.0 ** -l for l in L.values()) < 1:
+            j = max(L, key=lambda i: (L[i], freq[i]))
+            L[j] -= 1
+            if sum(2.0 ** -l for l in L.values()) > 1:
+                L[j] += 1
+                break
+    return L
+
+
+def _eahf_encode1(d, typ, X, clue):
+    n = len(d)
+    cost = [8] * 256
+    cc = 8
+    for _ in range(3):
+        toks = []
+        i = 0
+        while i < n:
+            if i and d[i] == d[i - 1]:
+                j = i
+                while j < n and d[j] == d[i - 1]:
+                    j += 1
+                R = j - i
+                if cc + _eahf_numbits(R) < R * cost[d[i]]:
+                    toks.append((1, R))
+                    i = j
+                    continue
+            toks.append((0, d[i]))
+            i += 1
+        fq = [0] * 256
+        for t, v in toks:
+            fq[clue if t or v == clue else v] += 1
+        fq[clue] += 1
+        if sum(1 for f in fq if f) < 2:
+            fq[(clue + 1) & 0xFF] += 1
+        L = _eahf_lengths(fq)
+        cost = [L.get(k, 16) for k in range(256)]
+        cc = L[clue]
+    order = sorted(L, key=lambda s: (L[s], s))
+    maxl = max(L.values())
+    counts = [0] * (maxl + 1)
+    for s in order:
+        counts[L[s]] += 1
+    codes = {}
+    code = 0
+    for l in range(1, maxl + 1):
+        for s in order:
+            if L[s] == l:
+                codes[s] = (code, l)
+                code += 1
+        code <<= 1
+    w = _EAHWriter()
+    w.put((typ << 8) | 0xFB, 16)
+    w.put(n, 24)
+    w.put(X, 8)
+    w.num(n)
+    w.put(clue, 8)
+    for l in range(1, maxl + 1):
+        w.num(counts[l])
+    taken = bytearray(256)
+    cur = 0xFF
+    for s in order:
+        k = 0
+        c = cur
+        while True:
+            c = (c + 1) & 0xFF
+            if taken[c]:
+                continue
+            if c == s:
+                break
+            k += 1
+        w.num(k)
+        taken[s] = 1
+        cur = s
+    for t, v in toks:
+        if t:
+            w.put(*codes[clue])
+            w.num(v)
+        elif v == clue:
+            w.put(*codes[clue])
+            w.num(0)
+            w.put(0, 1)
+            w.put(v, 8)
+        else:
+            w.put(*codes[v])
+    w.put(*codes[clue])
+    w.num(0)
+    w.put(1, 1)
+    return w.done()
+
+
+def eahf_encode(data, typ=0x26, X=0):
+    """Пробуємо кілька символів-ключів (поруч із частими байтами — дешевше записати таблицю), беремо найкоротший."""
+    data = bytes(data)
+    if not data:
+        raise ValueError('Порожні дані.')
+    if len(data) > 0xFFFFFF:
+        raise ValueError('Завеликі дані.')
+    d = bytearray(data)
+    if typ == 0x27:
+        prev = 0
+        for i in range(len(d)):
+            v = d[i]
+            d[i] = (v - prev) & 0xFF
+            prev = v
+    cnt = [0] * 256
+    for v in d:
+        cnt[v] += 1
+    used = [c for c in range(256) if cnt[c]]
+    cands = []
+    for c in sorted(used, key=lambda c: -cnt[c]):
+        for k in (1, 2, -1):
+            v = (c + k) & 0xFF
+            if not cnt[v] and v not in cands:
+                cands.append(v)
+    cands = cands[:10] + sorted(used, key=lambda c: cnt[c])[:3]
+    best = None
+    for c in cands:
+        e = _eahf_encode1(bytes(d), typ, X, c)
+        if best is None or len(e) < len(best):
+            best = e
+    return best
+
+
+def eahf_scan(rom):
+    if rom.find(_EAHF_SIG) < 0:
+        return []
+    res = []
+    end = 0
+    for m in _re.finditer(rb'[\x26\x27]\xfb', bytes(rom)):
+        o = m.start()
+        if o < end:
+            continue
+        x = eahf_decode(rom, o)
+        if x:
+            res.append([o, len(x[0]), x[1], 'eahf', {'t': rom[o], 'x': rom[o + 5]}])
+            end = o + x[1]
+    return res
+
+
+_EALG_RE = _re.compile(rb'\x47\xfa(..)\x74\x00\x14\x2b\x00\x01\xe1\x42\x14\x13\x58\x4b[\x61\x4e]', _re.S)
+
+def ealg_decode(rom, off):
+    if off + 8 > len(rom):
+        return None
+    hdr = bytes(rom[off:off + 4])[::-1]
+    return ealz_decode(hdr + bytes(rom[off + 4:off + 0x10000]), 0, 0x10000, strict=True)
+
+
+def ealg_scan(rom):
+    res = []
+    for m in _EALG_RE.finditer(bytes(rom)):
+        o = m.start() + 2 + struct.unpack('>h', m.group(1))[0]
+        x = ealg_decode(rom, o) if o >= 0 else None
+        if x:
+            res.append([o, len(x[0]), x[1], 'ealg', {'fixed': True}])
+    return res
+
+
+class EAHFFmt(MDGameBigFmt):
+    """EA Гаффман: блок без знайденого вказівника замінюється лише на місці (решту місця заповнює $FF)."""
+
+    def _ptrs(self, app, e):
+        return find_pointers_md(app.rom, e[0])
+
+    def target_problem(self, dlg, tgt):
+        if tgt != dlg.entry[0] and not self._ptrs(dlg.app, dlg.entry):
+            return ('Вказівника на блок не знайдено (гра шукає його за списком ресурсів): '
+                    'замінити можна лише на тому ж місці.', True)
+        return None
+
+    def go_check(self, dlg, tgt, blob):
+        e = dlg.entry
+        if tgt != e[0] and not self._ptrs(dlg.app, e):
+            return ('Лише на місці', 'Вказівника на блок не знайдено: замінити можна лише на тому ж місці.')
+        if tgt == e[0] and len(blob) > e[2] and not self._ptrs(dlg.app, e):
+            return ('Не поміщається', 'Стиснені дані на %d байт довші за оригінальний блок.' % (len(blob) - e[2]))
+        return None
+
+    def pack_for(self, rom, e, data):
+        m = e[4] if len(e) > 4 and isinstance(e[4], dict) else {}
+        return eahf_encode(data, m.get('t', rom[e[0]]), m.get('x', 0))
+
+    def after_refs(self, app, entry, target, ptrs, data_len, state):
+        return ', оновлено перевірку цілісності гри' if eads_fix_guard(app.rom) else ''
+
+    def reprobe(self, app, e):
+        x = eahf_decode(app.rom, e[0])
+        return [e[0], len(x[0]), x[1], 'eahf', {'t': app.rom[e[0]], 'x': app.rom[e[0] + 5]}] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        x = eahf_decode(app.rom, target)
+        return [[target, len(x[0]), x[1], 'eahf', {'t': app.rom[target], 'x': app.rom[target + 5]}]] if x else []
+
+
+class EALogoFmt(MDGameBigFmt):
+    """Логотип EA: адреса — у коді (lea відносно PC), тож лише на місці і не довше за оригінал."""
+
+    def pack_for(self, rom, e, data):
+        b = len(data).to_bytes(4, 'little') + ealz_pack(data)
+        if len(b) > e[2]:
+            raise ValueError('Стиснений логотип на %d байт довший за оригінал (%d).' % (len(b) - e[2], e[2]))
+        return b
+
+    def go_check(self, dlg, tgt, blob):
+        if tgt != dlg.entry[0]:
+            return ('Лише на місці', 'Адреса логотипа записана в коді гри: замінити можна лише на тому ж місці.')
+        if len(blob) > dlg.entry[2]:
+            return ('Не поміщається', 'Стиснені дані на %d байт довші за оригінальний блок.' % (len(blob) - dlg.entry[2]))
+        return None
+
+    def target_problem(self, dlg, tgt):
+        if tgt != dlg.entry[0]:
+            return ('Адреса логотипа записана в коді гри: замінити можна лише на тому ж місці.', True)
+        return None
+
+    def after_refs(self, app, entry, target, ptrs, data_len, state):
+        return ', оновлено перевірку цілісності гри' if eads_fix_guard(app.rom) else ''
+
+    def reprobe(self, app, e):
+        x = ealg_decode(app.rom, e[0])
+        return [e[0], len(x[0]), x[1], 'ealg', e[4]] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        return []
+
+# =====================================================================
 #  Підключення до Rozpack
 # =====================================================================
 def scan_full(rom, platform, opt):
@@ -1465,7 +1890,7 @@ def scan_full(rom, platform, opt):
 
 def scan_tables(rom, platform):
     if platform == 'md':
-        return eads_scan(rom) + ea_us_scan(rom)
+        return eads_scan(rom) + ea_us_scan(rom) + eahf_scan(rom) + ealg_scan(rom)
     if platform == 'snes':
         return easn_scan(rom) + mj_scan(rom)
     return shlz_scan(rom) if platform == 'gb' else []
@@ -1473,6 +1898,10 @@ def scan_tables(rom, platform):
 
 def unpack(rom, e):
     k = e[3]
+    if k == 'eahf':
+        return eahf_decode(rom, e[0])
+    if k == 'ealg':
+        return ealg_decode(rom, e[0])
     if k == 'mjlz':
         x = mj_decode(rom, e[0])
         return (x[0], x[1] - e[0]) if x else None
@@ -1501,6 +1930,11 @@ def unpack(rom, e):
 
 
 def pack(data, kind, meta):
+    if kind == 'eahf':
+        m = meta if isinstance(meta, dict) else {}
+        return eahf_encode(data, m.get('t', 0x26), m.get('x', 0))
+    if kind == 'ealg':
+        return len(data).to_bytes(4, 'little') + ealz_pack(data)
     if kind == 'mjlz':
         return mj_encode(data)
     if kind == 'mjhf':
@@ -1531,6 +1965,8 @@ def probe_block(rom, off, kind, max_size, strict):
         r = eads_decode(rom, off, max(max_size, 0x10000))
     elif kind == 'eadt':
         r = eadt_decode(rom, off)
+    elif kind == 'eahf':
+        r = eahf_decode(rom, off, max(max_size, 0x40000))
     elif kind == 'mjlz':
         r = mj_decode(rom, off)
         return (len(r[0]), r[1] - off) if r else None
@@ -1540,4 +1976,5 @@ def probe_block(rom, off, kind, max_size, strict):
 
 
 BEHAVIORS = {'ealz': EALZFmt, 'shlz': ShantaeFmt, 'eads': EADSFmt, 'eazm': EADSFmt, 'eadt': EADSFmt,
-             'eapb': EAMapFmt, 'eabm': EAMapFmt, 'easn': EASnesFmt, 'mjlz': MJFmt, 'mjhf': MJHFFmt}
+             'eapb': EAMapFmt, 'eabm': EAMapFmt, 'easn': EASnesFmt, 'mjlz': MJFmt, 'mjhf': MJHFFmt,
+             'eahf': EAHFFmt, 'ealg': EALogoFmt}

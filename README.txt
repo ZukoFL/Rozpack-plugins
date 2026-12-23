@@ -171,6 +171,9 @@
                    Desert Strike: Return to the Gulf (SNES, EA LZSS: тайли й карти — лише заміна на місці)
                    Michael Jordan: Chaos in the Windy City (SNES): LZ (прапорці, відстань 12 біт; блоки з архівів рівнів —
                    лише на місці й рівно в старий розмір) і тайлсети рівнів (Гаффман з контекстом сусіднього пікселя)
+                   Haunting Starring Polterguy (MD): EA Гаффман — уся графіка гри (переносити можна лише блоки,
+                   на які знайдено вказівник, решту — лише на місці й не довше старого); логотип EA (LZSS) у Haunting,
+                   General Chaos, Desert Strike і Jungle Strike — лише на місці. Захист гри (сума ROM) оновлюється сам
   sega.py          Comix Zone (MD); Sonic the Hedgehog 2 (MD): Kosinski з таблиці 16-бітних зсувів
                    (розкладки рівнів) і з коду гри;
                    Streets of Rage (MD): Kosinski і Enigma з таблиць рівнів;
