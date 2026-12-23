@@ -2024,6 +2024,29 @@ def som_scan(rom):
             o = ((bk & 0x3F) << 16) | r[e + 2] | r[e + 3] << 8
             if ('t', e + 2, e) not in refs.get(o, ()):
                 refs.setdefault(o, []).append(('t', e + 2, e))
+    # адреси, зашиті в стиснений код гри (розпаковується у WRAM): лише заміна на місці
+    inner = set()
+    jsls = [r[c:c + 4] for c in calls if r[c] == 0x22]
+    for o in list(refs):
+        x = som_dec(r, o)
+        if not x or len(x[0]) < 0x1000:
+            continue
+        code = x[0]
+        for js in set(jsls):
+            for m2 in _re.finditer(_re.escape(js), code):
+                c = m2.start()
+                w = code[max(0, c - 24):c]
+                xi = w.rfind(b'\xa2')
+                while xi >= 0 and xi + 3 > len(w):
+                    xi = w.rfind(b'\xa2', 0, xi)
+                bi = max(w.rfind(b'\xeb\xa9'), w.rfind(b'\xeb\x09'))
+                if xi < 0 or bi < 0 or w[bi + 2] < 0xC0:
+                    continue
+                t = ((w[bi + 2] & 0x3F) << 16) | w[xi + 1] | w[xi + 2] << 8
+                if t not in refs:
+                    inner.add(t)
+    for t in inner:
+        refs[t] = []
     res = []
     for o in sorted(refs):
         x = som_dec(r, o)
@@ -2031,7 +2054,7 @@ def som_scan(rom):
             continue
         if (o & 0xFFFF) + x[1] > 0x10000:
             continue
-        res.append([o, len(x[0]), x[1], 'somlz', {'refs': tuple(refs[o])}])
+        res.append([o, len(x[0]), x[1], 'somlz', {'refs': tuple(refs[o]), 'inner': o in inner}])
     return res
 
 
@@ -2054,6 +2077,8 @@ class SquareSoMFmt(Fmt):
 
     def target_problem(self, dlg, tgt):
         if tgt != dlg.entry[0] and not self._refs(dlg.entry):
+            if dlg.entry[4].get('inner'):
+                return ('Адреса блоку записана всередині стисненого коду гри: замінити можна лише на тому ж місці.', True)
             return ('Вказівника на блок не знайдено: замінити можна лише на тому ж місці.', True)
         return None
 
