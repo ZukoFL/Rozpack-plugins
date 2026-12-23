@@ -274,7 +274,8 @@
   pocketstudios.py Pocket Studios: Alone in the Dark: The New Nightmare (GBC): бітовий LZ (заставки, вікна)
                    і словниковий формат (фони кімнат, портрети); лише заміна на місці
   delphine.py      Delphine RLE (Flashback, SNES): набори тайлів у контейнерах (заставки, інтерфейс);
-                   лише заміна на місці
+                   лише заміна на місці; Flashback (Mega Drive): ByteKiller — рівні, кімнати, спрайти
+                   (лише на місці, не довше старого), шматки фону (можна переносити)
   hotgen.py        HotGen: LZ Star Wars Episode I: Obi-Wan's Adventures (GBC): рівні (карта + тайли),
                    кімнати, графіка з коду; лише заміна на місці
   jaleco.py        Jaleco: LZSS Brawl Brothers (SNES): графіка й дані з коду та суміжні блоки; лише заміна на місці
