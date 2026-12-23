@@ -5,10 +5,10 @@ from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, до
 import heapq
 
 API = 1
-NAME = "Magic Pockets: Baldur's Gate: Dark Alliance (GBA)"
+NAME = "Magic Pockets: Baldur's Gate: Dark Alliance, Action Man: Robot Atak (GBA)"
 PLATFORMS = ('gba',)
 ORDER = 80
-FORMATS = {'ez00': 'Magic Pockets EZ00: LZ із кодами Хаффмана'}
+FORMATS = {'ez00': 'Magic Pockets EZ00: LZ із кодами Хаффмана', 'mppk': 'Magic Pockets: спрайти PACK (RLE, Action Man)'}
 
 # =====================================================================
 #  Ресурси гри лежать у файловій таблиці на початку ROM: записи [зсув від таблиці][розмір],
@@ -398,12 +398,191 @@ class EZFmt(Fmt):
         return ', оновлено запис файлової таблиці' if target != entry[0] else ''
 
 
+# =====================================================================
+#  Action Man: Robot Atak: спрайти у файлі «PACK»: [«PACK»][зсуви шматків від початку файлу, 32 біти],
+#  шматок — 64 тайли (2048 байтів, останній може бути коротшим), стиснені RLE (ARM у IWRAM):
+#    1nnnnnnn — n байтів як є; 01nnnnnn — n нулів; 00nnnnnn b — байт b × n.
+#  Гра розпаковує лише потрібні тайли (пропускає початок шматка) і дочитує потік у наступний шматок,
+#  тож шматки йдуть впритул: лише заміна на місці, залишок заповнюється $80 (команда без виводу).
+# =====================================================================
+_PK_SIG = bytes.fromhex('7e002de90240b0e11300000a0120d0e4825cb0e1')
+
+
+def pk_dec(r, p, n=2048):
+    """(дані, довжина стисненого); n=None — до першої команди з нулем (останній шматок)."""
+    out = bytearray()
+    q = p
+    try:
+        while n is None or len(out) < n:
+            b = r[q]
+            if b & 0x80:
+                k = b & 0x7F
+                if not k:
+                    break
+                if q + 1 + k > len(r):
+                    return None
+                out += r[q + 1:q + 1 + k]
+                q += 1 + k
+            elif b & 0x40:
+                k = b & 0x3F
+                if not k:
+                    break
+                out += bytes(k)
+                q += 1
+            else:
+                k = b & 0x3F
+                if not k:
+                    break
+                out += bytes((r[q + 1],)) * k
+                q += 2
+            if len(out) > 0x10000:
+                return None
+    except IndexError:
+        return None
+    if n is not None and len(out) != n:
+        return None
+    if n is None and (not out or len(out) % 32):
+        return None
+    return bytes(out), q - p
+
+
+def pk_enc(data, last=False):
+    data = bytes(data)
+    out = bytearray()
+    lit = bytearray()
+
+    def flush():
+        while lit:
+            k = min(len(lit), 127)
+            out.append(0x80 | k)
+            out.extend(lit[:k])
+            del lit[:k]
+    i, n = 0, len(data)
+    while i < n:
+        j = i
+        while j < n and j - i < 63 and data[j] == data[i]:
+            j += 1
+        run = j - i
+        z = data[i] == 0
+        if (z and run >= 2) or run >= 3 or (run == 2 and not lit):
+            flush()
+            if z:
+                out.append(0x40 | run)
+            else:
+                out += bytes((run, data[i]))
+            i = j
+        else:
+            lit.append(data[i])
+            i += 1
+    flush()
+    if last:
+        out.append(0)          # кінець останнього шматка (для повторного сканування)
+    return bytes(out)
+
+
+def pk_scan(rom):
+    r = bytes(rom)
+    if r.find(_PK_SIG) < 0:
+        return []
+    res = []
+    p = r.find(b'PACK')
+    while p >= 0:
+        if not p & 3 and p + 8 <= len(r):
+            # перший шматок завжди лежить одразу за таблицею (його не переносимо) — він задає її довжину
+            lim = struct.unpack_from('<I', r, p + 4)[0]
+            offs = []
+            if 8 <= lim < len(r) - p and not lim & 3 and lim <= 4 + 4 * 0x4000:
+                for i in range((lim - 4) // 4):
+                    v = struct.unpack_from('<I', r, p + 4 + 4 * i)[0]
+                    if not lim <= v < len(r) - p:
+                        offs = []
+                        break
+                    offs.append(v)
+            if offs:
+                starts = sorted(set(offs))
+                cur = []
+                ok = True
+                for i, v in enumerate(offs):
+                    a = p + v
+                    k = bisect.bisect_right(starts, v)
+                    nxt = p + starts[k] if k < len(starts) else None
+                    last = i == len(offs) - 1
+                    x = pk_dec(r, a, None if last else 2048)
+                    if not x or (nxt is not None and a + x[1] > nxt):
+                        ok = False
+                        break
+                    room = (nxt - a) if nxt is not None else x[1] + (1 if last else 0)
+                    cur.append([a, len(x[0]), max(room, x[1]), 'mppk',
+                                {'slot': p + 4 + 4 * i, 'base': p, 'n': len(x[0]), 'last': last, 'first': i == 0}])
+                if ok and len(cur) >= 2:
+                    res += cur
+        p = r.find(b'PACK', p + 4)
+    return res
+
+
+class PKFmt(Fmt):
+    """Шматок спрайтів Action Man. Гра дочитує потік далі в наступний шматок (спрайт може починатися
+    в кінці одного шматка й тягтися в наступний), тож шматки мусять іти впритул: лише заміна на місці,
+    а коротший потік доповнюється командами без виводу ($80)."""
+    WARN_BIGGER = True
+
+    def pointers(self, app, e):
+        return []
+
+    def dialog_pointers(self, dlg):
+        return []
+
+    def in_place(self, dlg):
+        return True
+
+    def in_place_why(self, dlg):
+        return 'шматки PACK мусять іти впритул один за одним'
+
+    def in_place_err(self, dlg):
+        return 'шматки PACK мусять іти впритул один за одним (гра читає потік далі в наступний шматок).'
+
+    def _blob(self, e, d):
+        m = e[4] or {}
+        if m.get('n') is not None and len(d) != m['n']:
+            raise ValueError('Розмір шматка має лишитися %d байтів (гра шукає тайли за номером).' % m['n'])
+        b = pk_enc(d, bool(m.get('last')))
+        if len(b) < e[2]:
+            b += b'\x80' * (e[2] - len(b))
+        return b
+
+    def blob(self, dlg, d, comp):
+        key = ('mppk', dlg.entry[0], bytes(d))
+        if key not in dlg.cache:
+            try:
+                dlg.cache[key] = (self._blob(dlg.entry, bytes(d)), None)
+            except ValueError as ex:
+                dlg.cache[key] = (b'', str(ex))
+        blob, dlg.err = dlg.cache[key]
+        return blob
+
+    def pack_for(self, rom, e, data):
+        return self._blob(e, bytes(data))
+
+    def go_check(self, dlg, tgt, blob):
+        if tgt != dlg.entry[0]:
+            return ('Не можна вставити', 'Шматок PACK можна замінити лише на місці: ' + self.in_place_err(dlg))
+        if len(blob) > dlg.entry[2]:
+            return ('Не поміщається', 'Стиснений шматок на %d байт довший за місце, а перенести його не можна.'
+                    % (len(blob) - dlg.entry[2]))
+        return None
+
+    def reprobe(self, app, e):
+        m = e[4] or {}
+        x = pk_dec(app.rom, e[0], None if m.get('last') else m.get('n', 2048))
+        return [e[0], len(x[0]), max(e[2], x[1]), 'mppk', m] if x else None
+
+
 def detect(rom, platform):
-    return platform == 'gba' and bytes(rom).find(_EZ_SIG) >= 0
+    return platform == 'gba' and (bytes(rom).find(_EZ_SIG) >= 0 or bytes(rom).find(_PK_SIG) >= 0)
 
 
 def scan_tables(rom, platform):
-    return ez_scan(rom) if platform == 'gba' else []
+    return ez_scan(rom) + pk_scan(rom) if platform == 'gba' else []
 
 
 def scan_full(rom, platform, opt):
@@ -411,6 +590,10 @@ def scan_full(rom, platform, opt):
 
 
 def unpack(rom, e):
+    if e[3] == 'mppk':
+        m = e[4] or {}
+        x = pk_dec(rom, e[0], None if m.get('last') else m.get('n', 2048))
+        return (x[0], x[1]) if x else None
     x = ez_dec(rom, e[0])
     if not x:
         return None
@@ -420,14 +603,20 @@ def unpack(rom, e):
 def pack(data, kind, meta):
     data = bytes(data)
     n = (meta or {}).get('n')
+    if kind == 'mppk':
+        if n is not None and len(data) != n:
+            raise ValueError('Розмір шматка має лишитися %d байтів (гра шукає тайли за номером).' % n)
+        return pk_enc(data, bool((meta or {}).get('last')))
     if n is not None and len(data) != n:
         raise ValueError('Розмір має бути рівно %d байтів: гра виділяє під файл стільки пам\'яті.' % n)
     return ez_compress(data)
 
 
 def probe_block(rom, off, kind, max_size, strict):
+    if kind == 'mppk':
+        return None
     x = ez_dec(rom, off)
     return (len(x[0]), x[1]) if x else None
 
 
-BEHAVIORS = {'ez00': EZFmt}
+BEHAVIORS = {'ez00': EZFmt, 'mppk': PKFmt}
