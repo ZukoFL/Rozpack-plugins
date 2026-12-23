@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
-"""Плагін Rozpack. Rare: Donkey Kong Country 1–3 і Battletoads & Double Dragon (SNES), Battletoads і карти DKC (GB/GBC).
+"""Плагін Rozpack. Rare: Donkey Kong Country 1–3 і Battletoads & Double Dragon (SNES), Battletoads і карти DKC (GB/GBC),
+тайли рівнів Perfect Dark (GBC).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
@@ -8,7 +9,7 @@ API = 1
 NAME = 'Rare'
 PLATFORMS = ('snes', 'gb')
 ORDER = 30
-FORMATS = {'rare': 'Rare 1 (SNES)', 'rare2': 'Rare 2 (SNES)', 'btdd': 'Rare 3 (SNES)', 'btgb': 'Rare (GB)', 'btlv': 'Rare: карти рівнів (GB)', 'dkcm': 'Rare RLE/LZ карт (GBC)', 'dkl2': 'Rare Хаффман (Donkey Kong Land 2)', 'rki': 'Rare KI (тетради)'}
+FORMATS = {'rare': 'Rare 1 (SNES)', 'rare2': 'Rare 2 (SNES)', 'btdd': 'Rare 3 (SNES)', 'btgb': 'Rare (GB)', 'btlv': 'Rare: карти рівнів (GB)', 'dkcm': 'Rare RLE/LZ карт (GBC)', 'dkl2': 'Rare Хаффман (Donkey Kong Land 2)', 'rki': 'Rare KI (тетради)', 'pdlv': 'Rare: тайли рівнів Perfect Dark (GBC)'}
 
 
 # =====================================================================
@@ -1558,6 +1559,251 @@ class RareDKCGBFmt(Fmt):
 
 
 # =====================================================================
+#  Rare: Perfect Dark (GBC) — тайли рівнів словником рядків. Потік байтів, кожен дає рядок тайла (2 байти):
+#    0 — 00 00;  1 — FF FF;  2 — два рядки 00 00;  3 — два рядки FF FF;  FE — 2 байти як є;  FF — кінець;
+#    4…FD — рядок №(n−4) зі словника (пари байтів).  Гра пише у WRAM $D000 і HDMA-копіює у VRAM.
+#  Ресурс рівня (адреси в межах банку): [слово словник1][слово потік2][слово словник2][потік1][байт]
+#  [словник1][байт][потік2][байт][словник2]. Потік1 — тайли банку VRAM 0, потік2 — банку VRAM 1.
+#  Таблиця рівнів (16 байтів на рівень, банк + адреса ресурсу) — у банку з коду завантаження рівня.
+# =====================================================================
+_PDK_TAB = _re.compile(rb'\x3e(.)\xea\x01\xc0\xea\x00\x20\x21(..)\x09\x01..\x1e\x00\x2a\x02\x1c\x03\x7b\xfe\x10', _re.S)
+_PDK_DEC = bytes.fromhex('1a13feff2849a728ac fe0128bc fe0228ae fe0328bf fefe288f'.replace(' ', ''))
+
+
+def pdk_stream(r, q, dic, maxo=0x2000):
+    out = bytearray()
+    mx = 0
+    try:
+        while True:
+            b = r[q]
+            q += 1
+            if b == 0xFF:
+                break
+            if b == 0:
+                out += b'\0\0'
+            elif b == 1:
+                out += b'\xff\xff'
+            elif b == 2:
+                out += bytes(4)
+            elif b == 3:
+                out += b'\xff' * 4
+            elif b == 0xFE:
+                out += r[q:q + 2]
+                q += 2
+            else:
+                k = dic + 2 * (b - 4)
+                out += r[k:k + 2]
+                mx = max(mx, b - 3)
+            if len(out) > maxo:
+                return None
+    except IndexError:
+        return None
+    return bytes(out), q, mx
+
+
+def pdk_parse(r, R):
+    """Розбір ресурсу: (дані, довжина ресурсу, meta) або None."""
+    bk = R // 0x4000
+    if bk == 0 or R % 0x4000 > 0x3FF0:
+        return None
+    w = lambda k: r[R + k] | r[R + k + 1] << 8
+    ab = lambda a: bk * 0x4000 + a - 0x4000 if 0x4000 <= a < 0x8000 else None
+    d1, s2, d2 = ab(w(0)), ab(w(2)), ab(w(4))
+    if None in (d1, s2, d2):
+        return None
+    x1 = pdk_stream(r, R + 6, d1)
+    if not x1 or d1 != x1[1] + 1 or not d1 < s2 or (s2 - 1 - d1) % 2 or s2 - 1 - d1 < 2 * x1[2]:
+        return None
+    x2 = pdk_stream(r, s2, d2)
+    if not x2 or d2 != x2[1] + 1 or not x1[0] or not x2[0]:
+        return None
+    end = d2 + 2 * x2[2]
+    if end // 0x4000 != bk and end != (bk + 1) * 0x4000:
+        return None
+    meta = {'n1': len(x1[0]), 'g1': r[x1[1]], 'g2': r[s2 - 1], 'g3': r[x2[1]]}
+    return x1[0] + x2[0], end - R, meta
+
+
+def _pdk_dict(rows):
+    from collections import Counter
+    c = Counter(x for x in rows if x not in (b'\0\0', b'\xff\xff'))
+    return [k for k, v in c.most_common(250) if v >= 2]
+
+
+def _pdk_enc(d):
+    rows = [d[i:i + 2] for i in range(0, len(d), 2)]
+    dic = _pdk_dict(rows)
+    ix = {k: i for i, k in enumerate(dic)}
+    out = bytearray()
+    i = 0
+    while i < len(rows):
+        x = rows[i]
+        if x in (b'\0\0', b'\xff\xff'):
+            z = 0 if x == b'\0\0' else 1
+            if i + 1 < len(rows) and rows[i + 1] == x:
+                out.append(z + 2)
+                i += 2
+                continue
+            out.append(z)
+        elif x in ix:
+            out.append(ix[x] + 4)
+        else:
+            out.append(0xFE)
+            out += x
+        i += 1
+    out.append(0xFF)
+    return bytes(out), b''.join(dic)
+
+
+def pdk_build(data, meta, base):
+    """Новий ресурс для адреси base (зсув у ROM)."""
+    d = bytes(data)
+    n1 = meta['n1']
+    if len(d) % 2 or not 0 < n1 < len(d) or n1 % 2:
+        raise ValueError('Дані мають бути тієї самої довжини, що й оригінал (тайли обох банків VRAM).')
+    s1, k1 = _pdk_enc(d[:n1])
+    s2, k2 = _pdk_enc(d[n1:])
+    a = (base & 0x3FFF) | 0x4000
+    p_s1 = a + 6
+    p_d1 = p_s1 + len(s1) + 1
+    p_s2 = p_d1 + len(k1) + 1
+    p_d2 = p_s2 + len(s2) + 1
+    if p_d2 + len(k2) > 0x8000:
+        raise ValueError('Ресурс не вміщається в банк.')
+    return (struct.pack('<HHH', p_d1, p_s2, p_d2) + s1 + bytes((meta.get('g1', 0),)) + k1
+            + bytes((meta.get('g2', 0),)) + s2 + bytes((meta.get('g3', 0),)) + k2)
+
+
+def pdk_scan(rom):
+    r = bytes(rom)
+    if r.find(_PDK_DEC, 0, 0x4000) < 0:
+        return []
+    nb = len(r) // 0x4000
+    res = {}
+    for m in _PDK_TAB.finditer(r, 0, 0x4000):
+        tb = m[1][0]
+        a = int.from_bytes(m[2], 'little')
+        if not 0 < tb < nb or not 0x4000 <= a < 0x8000:
+            continue
+        t = tb * 0x4000 + a - 0x4000
+        while t + 16 <= len(r):
+            bk = r[t]
+            pa = r[t + 1] | r[t + 2] << 8
+            if not 0 < bk < nb or not 0x4000 <= pa < 0x8000:
+                break
+            R = bk * 0x4000 + pa - 0x4000
+            x = res.get(R) or pdk_parse(r, R)
+            if not x:
+                break
+            if R not in res:
+                res[R] = [R, len(x[0]), x[1], 'pdlv', dict(x[2], refs=())]
+            res[R][4]['refs'] += (t,)
+            t += 16
+    out = []
+    last = 0
+    for R in sorted(res):
+        if R >= last:
+            out.append(res[R])
+            last = R + res[R][2]
+    return out
+
+
+class RarePDFmt(Fmt):
+    """Ресурс рівня вставляється цілком (обидва потоки зі словниками будуються заново); його можна
+    перенести в будь-який банк — Rozpack перепише банк і адресу в таблиці рівнів."""
+    WARN_BIGGER = True
+
+    def pointers(self, app, e):
+        return list((e[4] or {}).get('refs', ()))
+
+    def dialog_pointers(self, dlg):
+        return self.pointers(dlg.app, dlg.entry)
+
+    def blob(self, dlg, d, comp):
+        key = ('pdk', bytes(d))
+        if key not in dlg.cache:
+            try:
+                dlg.cache[key] = (pdk_build(d, dlg.entry[4], dlg.entry[0]), None)
+            except ValueError as ex:
+                dlg.cache[key] = (b'', str(ex))
+        blob, dlg.err = dlg.cache[key]
+        return blob
+
+    def pack_for(self, rom, e, data):
+        return pdk_build(data, e[4], e[0])
+
+    def bank_size(self, dlg):
+        return 0x4000
+
+    def rom_limit(self, dlg):
+        return 0x400000, '4 МБ (банк у таблиці рівнів — один байт)'
+
+    def post_write(self, app, entry, target, state):
+        rom = app.rom
+        # адреси в заголовку ресурсу зібрано для старого місця — зсуваємо на нове
+        dl = (target & 0x3FFF) - (entry[0] & 0x3FFF)
+        if dl:
+            for k in (0, 2, 4):
+                v = rom[target + k] | rom[target + k + 1] << 8
+                v += dl
+                rom[target + k:target + k + 2] = bytes((v & 0xFF, v >> 8))
+        n = len(rom)
+        code = rom[0x148]
+        if code < 9 and n > (0x8000 << code):
+            size, c = 0x8000, 0
+            while size < n:
+                size <<= 1
+                c += 1
+            rom.extend(b'\xFF' * (size - n))
+            rom[0x148] = c
+            x = 0
+            for b in rom[0x134:0x14D]:
+                x = (x - b - 1) & 0xFF
+            rom[0x14D] = x
+
+    def target_problem(self, dlg, tgt):
+        p = self._problem(dlg, tgt, len(dlg.blob()))
+        return (p, True) if p else None
+
+    def _problem(self, dlg, tgt, n):
+        e = dlg.entry
+        if tgt // 0x4000 == 0 or (tgt + n - 1) // 0x4000 != tgt // 0x4000:
+            return 'Ресурс має лежати в одному банку, 1 і далі: адреси всередині нього — у межах банку.'
+        if tgt // 0x4000 > 0xFF:
+            return 'Номер банку в таблиці рівнів — один байт: ресурс має лежати в перших 4 МБ ROM.'
+        if tgt != e[0] and tgt < e[0] + e[2] and e[0] < tgt + n:
+            return 'Нове місце перекриває старий ресурс: оберіть адресу поза ним.'
+        return None
+
+    def go_check(self, dlg, tgt, blob):
+        p = self._problem(dlg, tgt, len(blob))
+        if p:
+            return ('Не можна вставити', p)
+        if tgt == dlg.entry[0] and len(blob) > dlg.entry[2]:
+            return ('Не поміщається', 'Ресурс на %d байт довший за оригінал. Вставте його у вільне місце.'
+                    % (len(blob) - dlg.entry[2]))
+        return None
+
+    def repoint(self, app, entry, target, ptrs):
+        a = (target & 0x3FFF) | 0x4000
+        for p in ptrs:
+            app.rom[p:p + 3] = bytes((target >> 14, a & 0xFF, a >> 8))
+        return len(ptrs)
+
+    def reprobe(self, app, e):
+        x = pdk_parse(app.rom, e[0])
+        return [e[0], len(x[0]), x[1], 'pdlv', dict(x[2], refs=(e[4] or {}).get('refs', ()))] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        x = pdk_parse(app.rom, target)
+        if not x:
+            return []
+        return [[target, len(x[0]), x[1], 'pdlv', dict(x[2], refs=tuple(ptrs or (entry[4] or {}).get('refs', ())))]]
+
+
+# =====================================================================
 #  Підключення до Rozpack
 # =====================================================================
 # =====================================================================
@@ -1936,7 +2182,7 @@ def scan_full(rom, platform, opt):
 
 def scan_tables(rom, platform):
     if platform == 'gb':
-        return dkcm_scan(rom) + btgb_scan(rom) + btlv_scan(rom) + dkl2_scan(rom)
+        return dkcm_scan(rom) + btgb_scan(rom) + btlv_scan(rom) + dkl2_scan(rom) + pdk_scan(rom)
     return []
 
 
@@ -1959,6 +2205,9 @@ def unpack(rom, e):
         return (r[0], r[1] - e[0]) if r else None
     if f == 'rki':
         return rki_decompress(rom, e[0])
+    if f == 'pdlv':
+        x = pdk_parse(rom, e[0])
+        return (x[0], x[1]) if x else None
     return None
 
 
@@ -1987,7 +2236,11 @@ def pack(data, kind, meta):
         return btlv_encode(d, tuple(meta.get('trim', (0, 0))) if isinstance(meta, dict) else (0, 0))
     if kind == 'rki':
         return rki_compress(data)
+    if kind == 'pdlv':
+        if not isinstance(meta, dict) or 'n1' not in meta:
+            raise ValueError('Немає даних ресурсу — відкрийте ROM заново.')
+        return pdk_build(data, meta, meta.get('_at', 0x4000))
     raise ValueError(kind)
 
 
-BEHAVIORS = {'rare': RareDKCFmt, 'rare2': RareDKC2Fmt, 'btdd': RareBTFmt, 'btgb': RareBTGBFmt, 'btlv': RareBTLVFmt, 'dkcm': RareDKCGBFmt, 'dkl2': RareDKL2Fmt, 'rki': RareKIFmt}
+BEHAVIORS = {'rare': RareDKCFmt, 'rare2': RareDKC2Fmt, 'btdd': RareBTFmt, 'btgb': RareBTGBFmt, 'btlv': RareBTLVFmt, 'dkcm': RareDKCGBFmt, 'dkl2': RareDKL2Fmt, 'rki': RareKIFmt, 'pdlv': RarePDFmt}
