@@ -6,7 +6,7 @@
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Hudson Soft (Pokémon Trading Card Game 1–2, Felix the Cat, Bomberman GB 3, Super Bomberman, Super Bomberman 3, Super Bomberman 5, Super Adventure Island II, Bonk\'s Adventure)'
+NAME = 'Hudson Soft (Pokémon Trading Card Game 1–2, Felix the Cat, Bomberman GB 3, Super Bomberman, Super Bomberman 3, Super Bomberman 5, Super Adventure Island II, Bonk\'s Adventure, Bonk\'s Revenge)'
 PLATFORMS = ('gb', 'snes')
 ORDER = 82
 FORMATS = {'tcgmap': 'Hudson LZ: карта тайлів',
@@ -14,6 +14,7 @@ FORMATS = {'tcgmap': 'Hudson LZ: карта тайлів',
            'tcgsgb': 'Hudson LZ: рамка й палітри SGB',
            'fxtl': 'Hudson: тайли з масками рядків (Felix the Cat, Bomberman GB 3)',
            'bkrl': 'Hudson: RLE площин тайлів (Bonk\'s Adventure)',
+           'bkmk': 'Hudson: тайли з масками рядків (Bonk\'s Revenge)',
            'sbrl': 'Hudson: повтори з кільця 256 байт (Super Bomberman 5)',
            'hslz': 'Hudson LZSS (Super Adventure Island II, Bonk\'s Adventure)',
            'sbtu': 'Hudson: тайли групами з масками (Super Bomberman)',
@@ -1790,18 +1791,163 @@ class BkFmt(Fmt):
         return [[target, len(x[0]), x[1], 'bkrl', m]]
 
 
+# =====================================================================
+#  Bonk's Revenge (GB): тайли з масками рядків. На тайл — 2 байти масок (площина 0 і 1); біт k маски
+#  (молодший першим) = 1 — новий байт рядка, 0 — повтор попереднього (до першого — сама маска).
+#  Списки завантаження: записи [банк][адреса][ціль у VRAM][к-сть тайлів], $FF — кінець списку.
+# =====================================================================
+_BM_DEC = bytes.fromhex('1ae0d0131ae0d1130e08f0d047e5cb0830021a13772323')
+
+
+def bm_decode(r, o, n):
+    q = o
+    out = bytearray()
+    try:
+        for _ in range(n):
+            m0, m1 = r[q], r[q + 1]
+            q += 2
+            t = bytearray(16)
+            for p, m in ((0, m0), (1, m1)):
+                a = m
+                for k in range(8):
+                    if m >> k & 1:
+                        a = r[q]
+                        q += 1
+                    t[2 * k + p] = a
+            out += t
+    except IndexError:
+        return None
+    return bytes(out), q - o
+
+
+def bm_encode(data):
+    d = bytes(data)
+    if not d or len(d) % 16:
+        raise ValueError('Розмір тайлів має бути кратний 16 байтам.')
+    out = bytearray()
+    for k in range(0, len(d), 16):
+        t = d[k:k + 16]
+        best = None
+        rows = []
+        masks = []
+        for p in (0, 1):
+            v = t[p::2]
+            # маска впливає і на перший «попередній» байт: шукаємо маску з найменшою кількістю нових байтів
+            cand = None
+            for m in range(256):
+                a = m
+                ok = True
+                cnt = 0
+                for kk in range(8):
+                    if m >> kk & 1:
+                        a = v[kk]
+                        cnt += 1
+                    elif v[kk] != a:
+                        ok = False
+                        break
+                if ok and (cand is None or cnt < cand[1]):
+                    cand = (m, cnt)
+            m = cand[0]
+            masks.append(m)
+            rows.append(bytes(v[kk] for kk in range(8) if m >> kk & 1))
+        out += bytes(masks) + rows[0] + rows[1]
+    return bytes(out)
+
+
+def bm_scan(rom):
+    r = bytes(rom)
+    if r.find(_BM_DEC, 0, 0x4000) < 0:
+        return []
+    nb = len(r) // 0x4000
+
+    def rec(p):
+        if p < 0 or p + 6 > len(r):
+            return None
+        bk, sl, sh, dl, dh, c = r[p:p + 6]
+        a, dd = sl | sh << 8, dl | dh << 8
+        return (bk, a, c) if 0 < bk < nb and 0x4000 <= a < 0x8000 and 0x8000 <= dd < 0xA000 and c else None
+    S = {}
+    for p in range(1, len(r) - 7):
+        if r[p - 1] != 0xFF and rec(p - 6):
+            continue
+        q, k = p, 0
+        while rec(q) and k < 32:
+            q += 6
+            k += 1
+        if not k or r[q] != 0xFF:
+            continue
+        rs = [(p + 6 * i, rec(p + 6 * i)) for i in range(k)]
+        xs = [bm_decode(r, bk * 0x4000 + a - 0x4000, c) for _, (bk, a, c) in rs]
+        if not all(xs):
+            continue
+        for (pp, (bk, a, c)), x in zip(rs, xs):
+            o = bk * 0x4000 + a - 0x4000
+            if (o + x[1] - 1) // 0x4000 != bk:
+                continue
+            e = S.setdefault(o, {'n': c, 'refs': []})
+            if c != e['n']:
+                e['bad'] = True
+            e['refs'].append(pp)
+    res = []
+    for o in sorted(S):
+        v = S[o]
+        if v.get('bad'):
+            continue
+        x = bm_decode(r, o, v['n'])
+        res.append([o, len(x[0]), x[1], 'bkmk', {'n': len(x[0]), 'refs': tuple(sorted(set(v['refs'])))}])
+    out = []
+    last = 0
+    for e in res:
+        if e[0] >= last:
+            out.append(e)
+            last = e[0] + e[2]
+    return out
+
+
+class BmFmt(BkFmt):
+    """Тайли можна перенести в будь-який банк — Rozpack перепише банк і адресу в списках завантаження.
+    Кількість тайлів задає список: дані мають бути тієї самої довжини."""
+
+    def repoint(self, app, entry, target, ptrs):
+        a = (target & 0x3FFF) | 0x4000
+        for p in ptrs:
+            app.rom[p] = target >> 14
+            app.rom[p + 1] = a & 0xFF
+            app.rom[p + 2] = a >> 8
+        return len(ptrs)
+
+    def reprobe(self, app, e):
+        x = bm_decode(app.rom, e[0], e[1] // 16)
+        return [e[0], len(x[0]), x[1], 'bkmk', e[4]] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        x = bm_decode(app.rom, target, entry[1] // 16)
+        if not x:
+            return []
+        m = dict(entry[4] or {})
+        if ptrs:
+            m['refs'] = tuple(ptrs)
+        return [[target, len(x[0]), x[1], 'bkmk', m]]
+
+
 def detect(rom, platform):
     r = bytes(rom)
     if platform == 'snes':
         return _SB_GET.search(r, 0, 0x10000) is not None or _HS_DEC.search(r) is not None or _SBT_DEC.search(r) is not None
     return platform == 'gb' and (_map_table(r) is not None or r.find(_SGB_SIG) >= 0 or r.find(_FX_SIG) >= 0
-                                 or _BK_TAB.search(r, 0, 0x4000) is not None)
+                                 or _BK_TAB.search(r, 0, 0x4000) is not None or r.find(_BM_DEC, 0, 0x4000) >= 0)
 
 
 def scan_tables(rom, platform):
     if platform == 'snes':
         return (sb_scan(rom) or sb3_scan(rom)) + hs_scan(rom) + sbt_scan(rom)
-    return tcg_scan(rom) + fx_scan(rom) + bk_scan(rom) if platform == 'gb' else []
+    if platform != 'gb':
+        return []
+    fx = fx_scan(rom)
+    # той самий формат масок рядків, що й 'fxtl' (Felix, Bomberman GB 3): списки Bonk's Revenge — лише якщо 'fxtl' не знайшлося
+    return tcg_scan(rom) + fx + bk_scan(rom) + ([] if fx else bm_scan(rom))
 
 
 def scan_full(rom, platform, opt):
@@ -1816,6 +1962,8 @@ def _size_of(rom, e):
 def unpack(rom, e):
     if e[3] == 'bkrl':
         return bk_decode(rom, e[0], e[1] // 256)
+    if e[3] == 'bkmk':
+        return bm_decode(rom, e[0], e[1] // 16)
     if e[3] == 'sbtu':
         return sbt_unit_decode(rom, e[0])
     if e[3] == 'sbtm':
@@ -1850,6 +1998,8 @@ def pack(data, kind, meta):
         raise ValueError('Порожні дані.')
     if kind == 'bkrl':
         return bk_encode(d)
+    if kind == 'bkmk':
+        return bm_encode(d)
     if kind == 'sbrl':
         return sb_encode(d)
     return fx_encode(d) if kind == 'fxtl' else tcg_encode(d)
@@ -1877,4 +2027,4 @@ def probe_block(rom, off, kind, max_size, strict):
     return (n, r[1] - off) if r else None
 
 
-BEHAVIORS = {'tcgmap': TcgFmt, 'tcgprm': TcgFmt, 'tcgsgb': TcgFmt, 'fxtl': FxFmt, 'sbrl': SbFmt, 'hslz': HsFmt, 'sbtu': SbtFmt, 'sbtm': SbtFmt, 'sbch': SbchFmt, 'bkrl': BkFmt}
+BEHAVIORS = {'tcgmap': TcgFmt, 'tcgprm': TcgFmt, 'tcgsgb': TcgFmt, 'fxtl': FxFmt, 'sbrl': SbFmt, 'hslz': HsFmt, 'sbtu': SbtFmt, 'sbtm': SbtFmt, 'sbch': SbchFmt, 'bkrl': BkFmt, 'bkmk': BmFmt}
