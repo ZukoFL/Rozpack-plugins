@@ -371,6 +371,15 @@ def sc_tables(r):
     return tm, tp, ts, n
 
 
+def sc_base(r):
+    """Зсув, який код додає до адреси з таблиці (ADDI.L #база,D1 після SWAP; Double Dragon 3 — не нуль)."""
+    m = _SC_TAB.search(r)
+    e = m.end() if m else -1
+    if m and r[e:e + 2] == b'\x06\x81':
+        return int.from_bytes(r[e + 2:e + 6], 'big')
+    return 0
+
+
 def sc_decode(r, kind, o, s):
     if kind == 'sct':
         return dec4(r, o, s)
@@ -385,13 +394,14 @@ def sc_scan(rom):
     if not t:
         return []
     tm, tp, ts, n = t
+    base = sc_base(r)
     groups = {}
     for i in range(n):
         meth = r[tm + 2 * i] << 8 | r[tm + 2 * i + 1]
         kind = _SC_KIND.get(meth)
         if not kind:
             continue
-        p = (r[tp + 4 * i + 2] << 24 | r[tp + 4 * i + 3] << 16 | r[tp + 4 * i] << 8 | r[tp + 4 * i + 1])
+        p = (r[tp + 4 * i + 2] << 24 | r[tp + 4 * i + 3] << 16 | r[tp + 4 * i] << 8 | r[tp + 4 * i + 1]) + base
         s = r[ts + 2 * i] << 8 | r[ts + 2 * i + 1]
         if not s or p + s > len(r):
             continue
@@ -404,7 +414,10 @@ def sc_scan(rom):
         except (IndexError, ValueError):
             x = None
         if x:
-            res.append([p, len(x), s, kind, {'ids': tuple(ids), 'tabs': (tm, tp, ts)}])
+            m = {'ids': tuple(ids), 'tabs': (tm, tp, ts)}
+            if base:
+                m['base'] = base
+            res.append([p, len(x), s, kind, m])
     return res
 
 
@@ -432,8 +445,9 @@ class SCFmt(MDGameFmt):
 
     def update_table_entry(self, app, entry, target, data_len, mode2):
         tm, tp, ts = entry[4]['tabs']
+        v = target - entry[4].get('base', 0)
         for i in entry[4]['ids']:
-            struct.pack_into('>HH', app.rom, tp + 4 * i, target & 0xFFFF, target >> 16)
+            struct.pack_into('>HH', app.rom, tp + 4 * i, v & 0xFFFF, v >> 16)
         return ', оновлено записи %s у таблиці ресурсів' % ', '.join('#%d' % i for i in entry[4]['ids'])
 
     def reprobe(self, app, e):
