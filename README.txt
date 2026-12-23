@@ -58,9 +58,10 @@
                    Boktai (GBA); лише заміна на місці
   tmnt_gba.py      Teenage Mutant Ninja Turtles (GBA, Konami 2003): LZ77-карти екранів із заголовком [ширина][висота]
                    (розмір не кратний 32, напр. 1204, 1284, 2052)
-  baldurs_gate.py  Baldur's Gate: Dark Alliance (GBA, Magic Pockets): стиснення EZ00 (LZ із кодами Хаффмана) у файлах
+  magic_pockets.py Magic Pockets (GBA; раніше baldurs_gate.py — старий файл видаліть).
+                   Baldur's Gate: Dark Alliance: стиснення EZ00 (LZ із кодами Хаффмана) у файлах
                    файлової таблиці: екрани, зображення; блок можна переносити (зсув і розмір у таблиці переписуються)
-                   Action Man: Robot Atak (GBA, той самий рушій): EZ00 (135 блоків) і спрайти у файлі PACK — шматки по
+                   Action Man: Robot Atak: EZ00 (135 блоків) і спрайти у файлі PACK — шматки по
                    64 тайли з RLE (1100 шматків; у Baldur's Gate — 2455); шматки йдуть впритул, тож лише заміна на місці
   driver3.py       Driv3r (GBA, Reflections): стиснення «VC» (LZ з гамма-кодами): карти міст, екрани, спрайти;
                    блок можна переносити

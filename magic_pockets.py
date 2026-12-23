@@ -1,11 +1,11 @@
-"""Плагін Rozpack. Magic Pockets: Baldur's Gate: Dark Alliance (GBA) — стиснення EZ00.
+"""Плагін Rozpack. Magic Pockets (GBA): Baldur's Gate: Dark Alliance, Action Man: Robot Atak — EZ00 і спрайти PACK.
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 import heapq
 
 API = 1
-NAME = "Magic Pockets: Baldur's Gate: Dark Alliance, Action Man: Robot Atak (GBA)"
+NAME = "Magic Pockets (GBA): Baldur's Gate: Dark Alliance, Action Man: Robot Atak"
 PLATFORMS = ('gba',)
 ORDER = 80
 FORMATS = {'ez00': 'Magic Pockets EZ00: LZ із кодами Хаффмана', 'mppk': 'Magic Pockets: спрайти PACK (RLE, Action Man)'}
