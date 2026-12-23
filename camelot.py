@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """Плагін Rozpack. Camelot: Golden Sun і Golden Sun: The Lost Age (GBA) — формати 0, 1, 2 і архів спрайтів;
-кадри спрайтів The Lost Age; Mario Tennis і Mario Golf (GBC) — LZSS.
+кадри спрайтів обох частин; Mario Tennis і Mario Golf (GBC) — LZSS.
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
@@ -10,7 +10,7 @@ NAME = 'Camelot (Golden Sun, Mario Tennis GBC, Mario Golf GBC)'
 PLATFORMS = ('gba', 'nds', 'gb')
 ORDER = 80
 FORMATS = {'gsun': 'Camelot LZ', 'gslh': 'Camelot, архів спрайтів', 'gscn': 'Camelot LZ у файлі-контейнері', 'cmlz': 'Camelot LZSS (Mario Tennis GBC)',
-           'cmgolf': 'Camelot LZSS (Mario Golf GBC)', 'gssp': 'Golden Sun TLA, кадри спрайтів'}
+           'cmgolf': 'Camelot LZSS (Mario Golf GBC)', 'gssp': 'Golden Sun, кадри спрайтів'}
 
 
 # ---------------------------------------------------------------------------
@@ -482,8 +482,8 @@ class CamelotArcFmt(Fmt):
 
 
 # ---------------------------------------------------------------------------
-#  Golden Sun: The Lost Age (GBA): кадри спрайтів. Таблиця описів спрайтів (адреса — у пулі літералів
-#  перед функцією розпаковки кадру), запис 20 байтів: [ширина][висота][…][стиснено?]…[кадри (u32)][анімації (u32)].
+#  Golden Sun і The Lost Age (GBA): кадри спрайтів. Таблиця описів спрайтів (у TLA адреса — у пулі літералів
+#  перед функцією розпаковки кадру; у першій частині — найдовший ряд таких записів), запис 20 байтів: [ширина][висота][…][стиснено?]…[кадри (u32)][анімації (u32)].
 #  Кадр — рядок пікселів полотна ширина × висота (8 біт на піксель): байт 1…$DF — піксель, > $DF — пропуск
 #  (байт − $DF) прозорих пікселів, 0 — кінець. У стиснених спрайтах перед кадром [u16 зсув]: 0 — далі сам рядок;
 #  інакше LZ: байти з +2, прапорці (від молодшого) і команди — із зсуву; команда [hi][lo]: відстань 12 біт
@@ -624,18 +624,40 @@ def gssp_scan(rom, skip=()):
     i = r.find(_GSSP_LZ)
     if i < 4:
         return []
+    def valid(a):
+        w, h = r[a], r[a + 1]
+        fp, ap = struct.unpack_from('<II', r, a + 12)
+        return (w and h and not w & 7 and not h & 7 and w <= 128 and h <= 128
+                and 0x08000000 < fp < 0x08000000 + n and 0x08000000 < ap < 0x08000000 + n)
+    Z = bytes(20)
     base = int.from_bytes(r[i - 4:i], 'little') - 0x08000000
-    if not 0 <= base < n - 20:
-        return []
+    if not (0 <= base < n - 60 and valid(base)):
+        # Golden Sun 1: адреса таблиці — не в пулі літералів; шукаємо найдовший ряд записів (з порожніми)
+        best = None
+        a = 0
+        while a < n - 60:
+            if valid(a) and valid(a + 20) and valid(a + 40):
+                b = a
+                while b < n - 20 and (valid(b) or r[b:b + 20] == Z):
+                    b += 20
+                k = sum(1 for x in range(a, b, 20) if r[x])
+                if k >= 50 and (best is None or k > best[1]):
+                    best = (a, k)
+                a = b
+            else:
+                a += 4
+        if not best:
+            return []
+        base = best[0]
     recs = []
     a = base
     while a + 20 <= n:
-        w, h = r[a], r[a + 1]
-        fp, ap = struct.unpack_from('<II', r, a + 12)
-        if not (w and h and not w & 7 and not h & 7 and 0x08000000 < fp < 0x08000000 + n
-                and 0x08000000 < ap < 0x08000000 + n):
+        if r[a:a + 20] == Z:
+            a += 20
+            continue
+        if not valid(a):
             break
-        recs.append((w, h, fp - 0x08000000))
+        recs.append((r[a], r[a + 1], struct.unpack_from('<I', r, a + 12)[0] - 0x08000000))
         a += 20
     if len(recs) < 8:
         return []
@@ -673,7 +695,16 @@ def gssp_scan(rom, skip=()):
             k = bisect.bisect_left(starts, p + e[2])
             if k and any(se > p for _, se in srcs[max(0, k - 64):k]):
                 e[4]['dict'] = True
-    return [found[p] for p in sorted(found)]
+    # кадри, що налазять один на одного: «сирий» (без заголовка) — хибне прочитання, лишаємо кадр із заголовком
+    res = []
+    for p in sorted(found):
+        e = found[p]
+        if res and res[-1][0] + res[-1][2] > p:
+            if res[-1][4]['hdr'] or not e[4]['hdr']:
+                continue
+            res.pop()
+        res.append(e)
+    return res
 
 
 class GSSpriteFmt(Fmt):
