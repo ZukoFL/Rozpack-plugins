@@ -294,6 +294,11 @@ class VIFmt(Fmt):
         return len(dlg.app.rom)
 
     def rom_limit(self, dlg):
+        t = dlg.app.rom[0x147]
+        if t in (1, 2, 3):
+            return 0x80000, '512 КБ (MBC1: гра перемикає лише 32 банки)'
+        if 0x0F <= t <= 0x13:
+            return 0x200000, '2 МБ (MBC3)'
         return 0x400000, '4 МБ (MBC5)'
 
     def post_write(self, app, entry, target, state):
