@@ -240,7 +240,7 @@
   prince_of_persia.py  Prince of Persia (GB і GBC): тайли й спрайти (повтор рядків), розкладки рівнів (RLE)
                    Prince of Persia (SNES): кадри спрайтів (маски рядків) і тайли рівнів (команди тайлів)
   vicarious.py     Vicarious Visions: LZ/RLE з байтом-маркером (Spider-Man, SpongeBob: Legend of the Lost Spatula, GBC)
-  factor5.py       Factor 5: LZ з копіями від початку виводу (Contra: The Alien Wars, GB);
+  factor5.py       Factor 5: LZ з копіями від початку виводу (Contra: The Alien Wars, Animaniacs, GB);
                    Super Turrican 2 (SNES): LZ «PH» і LZ з розміром (лише на місці, рівно тієї ж довжини)
   beam.py          Beam Software: бітовий LZ Shadowrun (SNES): тайли, шрифт, карти; кадри спрайтів по 128 байтів (лише на місці);
                    True Lies (MD): банки кадрів спрайтів (RLE, кадри по 128 байтів), банк можна переносити

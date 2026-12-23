@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
-"""Плагін Rozpack. Factor 5: LZ з копіями від початку виводу (Contra: The Alien Wars, GB).
+"""Плагін Rozpack. Factor 5: LZ з копіями від початку виводу (Contra: The Alien Wars, Animaniacs, GB).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Factor 5 (Contra: The Alien Wars, Super Turrican 2)'
+NAME = 'Factor 5 (Contra: The Alien Wars, Animaniacs, Super Turrican 2)'
 PLATFORMS = ('gb', 'snes')
 ORDER = 85
 FORMATS = {'f5lz': 'Factor 5 LZ', 'f5ph': 'Factor 5 LZ «PH» (Super Turrican 2)', 'f5sz': 'Factor 5 LZ (Super Turrican 2)'}
@@ -21,7 +21,7 @@ FORMATS = {'f5lz': 'Factor 5 LZ', 'f5ph': 'Factor 5 LZ «PH» (Super Turrican 2)
 #  і завжди рівно тієї самої довжини (стискач доповнює потік, дрібнячи команди).
 # =====================================================================
 _DEC_SIG = bytes.fromhex('47cb7f201a2a1213cb7c20070b79b020f4')
-_TAB = _re.compile(rb'\x87\x80\x6f\x26\x00\x01(..)\x09\x3e(.)\xe0(.)\xea\x00[\x20\x21]', _re.S)
+_TAB = _re.compile(rb'(?:\x87\x80\x6f\x26\x00|\xcb\x21\xcb\x10\x81\x6f\x78\xce\x00\x67)\x01(..)\x09\x3e(.)\xe0(.)\xea\x00[\x20\x21]', _re.S)
 
 
 def f5_decode(r, p, maxo=0x4000):
@@ -58,7 +58,7 @@ def f5_decode(r, p, maxo=0x4000):
         return None
 
 
-def _tokens(d, tries=256):
+def _tokens(d, tries=4096):
     n = len(d)
     # найдовший збіг для кожної позиції (будь-яка позиція раніше; довжина ≤ 128)
     chains = {}
