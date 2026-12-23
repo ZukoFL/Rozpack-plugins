@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Плагін Rozpack. Software Creations: ресурси Spider-Man and Venom: Maximum Carnage (Mega Drive) —
+"""Плагін Rozpack. Software Creations: ресурси Spider-Man and Venom: Maximum Carnage (Mega Drive і SNES) —
 таблиця ресурсів із методами стиснення: RLE (набір маркерів, один маркер, повтор слів), кодек блоків
 тайлів по 16 байтів і кодек карт; LZ тайлів кімнат The Simpsons: Night of the Living Treehouse of
 Horror (GBC).
@@ -9,10 +9,12 @@ from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, до
 
 API = 1
 NAME = 'Software Creations (Maximum Carnage, Simpsons Treehouse of Horror)'
-PLATFORMS = ('md', 'gb')
+PLATFORMS = ('md', 'gb', 'snes')
 ORDER = 80
 FORMATS = {'scb': 'SC RLE (набір маркерів)', 'scr': 'SC RLE (маркер)', 'scw': 'SC RLE слів',
-           'sct': 'SC тайли (блоки по 16 байтів)', 'scm': 'SC карта', 'scgb': 'SC LZ (GBC)'}
+           'sct': 'SC тайли (блоки по 16 байтів)', 'scm': 'SC карта', 'scgb': 'SC LZ (GBC)',
+           'scbs': 'SC RLE (набір маркерів, SNES)', 'scrs': 'SC RLE (маркер, SNES)', 'scws': 'SC RLE слів (SNES)',
+           'scts': 'SC тайли (блоки по 16 байтів, SNES)', 'scms': 'SC карта (SNES)'}
 
 
 # =====================================================================
@@ -451,6 +453,156 @@ class SCFmt(MDGameFmt):
 
 
 # =====================================================================
+#  SNES-версія Maximum Carnage: ті самі методи й та сама таблиця (метод, адреса, розмір), але все LE;
+#  адреса — зсув від банку з коду (LoROM, потік переходить у наступний банк). Карта (10) пише слова
+#  молодшим байтом уперед і копіює БАЙТИ зі зсуву від початку виводу.
+# =====================================================================
+_SCS_TAB = _re.compile(rb'\xbf(..)([\x80-\xff])\x8d\x8a\x1f\xbf(..)\2\x85\x0c\x8a\x0a\xaa\xbf(..)\2'
+                       rb'\x18\x69\x00\x80\x09\x00\x80\x85\x00\x08\xbf..\2\x0a\x28\x69(.)\x00\x85\x02', _re.S)
+_SCS_KIND = {0: 'scbs', 2: 'scrs', 4: 'scts', 8: 'scws', 10: 'scms'}
+
+
+def _lorom(bank, addr):
+    return ((bank & 0x7F) << 15) | (addr & 0x7FFF)
+
+
+def scs_tables(r):
+    m = _SCS_TAB.search(r)
+    if not m:
+        return None
+    bk = m.group(2)[0]
+    tm = _lorom(bk, int.from_bytes(m.group(1), 'little'))
+    ts = _lorom(bk, int.from_bytes(m.group(3), 'little'))
+    tp = _lorom(bk, int.from_bytes(m.group(4), 'little'))
+    base = _lorom(m.group(5)[0], 0x8000)
+    n = (tp - tm) // 2
+    if n <= 0 or ts - tp != 4 * n or ts + 2 * n > len(r):
+        return None
+    return tm, tp, ts, n, base
+
+
+def dec10s(r, o, s):
+    q = o
+    end = o + s
+    out = bytearray()
+    while q < end:
+        w = r[q] | r[q + 1] << 8
+        q += 2
+        d = w & 0xFFEE
+        if d == w:
+            out += bytes((w & 255, w >> 8))
+            continue
+        if not w & 0x10:
+            n = r[q] + 1
+            q += 1
+            out += bytes((d & 255, d >> 8)) * n
+            continue
+        if w & 1:
+            off = r[q] | r[q + 1] << 8
+            q += 2
+            n = (d >> 8) + 1
+            if off >= len(out):
+                return None
+            for k in range(2 * n):
+                out.append(out[off + k])
+            continue
+        c = r[q]
+        q += 1
+        for k in range((c & 0x7F) + 1):
+            out += bytes((d & 255, d >> 8))
+            d = (d - 2) & 0xFFEE if c & 0x80 else (d + 0x12) & 0xFFEE
+    return bytes(out) if q == end else None
+
+
+def _swap16(d):
+    b = bytearray(d)
+    b[0::2], b[1::2] = d[1::2], d[0::2]
+    return bytes(b)
+
+
+def scs_decode(r, kind, o, s):
+    if kind == 'scts':
+        return dec4(r, o, s)
+    if kind == 'scms':
+        return dec10s(r, o, s)
+    return dec(r, {'scbs': 0, 'scrs': 2, 'scws': 8}[kind], o, s)
+
+
+def scs_scan(rom):
+    r = bytes(rom)
+    t = scs_tables(r)
+    if not t:
+        return []
+    tm, tp, ts, n, base = t
+    groups = {}
+    for i in range(n):
+        kind = _SCS_KIND.get(r[tm + 2 * i] | r[tm + 2 * i + 1] << 8)
+        if not kind:
+            continue
+        p = base + int.from_bytes(r[tp + 4 * i:tp + 4 * i + 4], 'little')
+        s = r[ts + 2 * i] | r[ts + 2 * i + 1] << 8
+        if not s or p + s > len(r):
+            continue
+        groups.setdefault((p, kind, s), []).append(i)
+    res = []
+    for (p, kind, s), ids in sorted(groups.items()):
+        try:
+            x = scs_decode(r, kind, p, s)
+        except (IndexError, ValueError):
+            x = None
+        if x:
+            res.append([p, len(x), s, kind, {'ids': tuple(ids), 'tabs': (tm, tp, ts), 'base': base}])
+    return res
+
+
+def scs_unpack(rom, e):
+    try:
+        x = scs_decode(rom, e[3], e[0], e[2])
+    except (IndexError, ValueError):
+        return None
+    return (x, e[2]) if x else None
+
+
+class SCSnesFmt(Fmt):
+    """SNES: адреса й розмір ресурсу — у таблиці ресурсів гри: блок можна переносити."""
+    WARN_BIGGER = True
+
+    def go_check(self, dlg, tgt, blob):
+        if len(blob) > 0xFFFF:
+            return ('Завеликий ресурс', 'Розмір у таблиці гри — слово: стиснені дані мають бути не довші за 65 535 байт.')
+        if tgt is not None and tgt < dlg.entry[4]['base']:
+            return ('Не та адреса', 'Гра рахує адреси ресурсів від зсуву 0x%X: блок не можна ставити раніше.'
+                    % dlg.entry[4]['base'])
+        return None
+
+    def update_tables(self, app, entry, blob, data_len):
+        tm, tp, ts = entry[4]['tabs']
+        for i in entry[4]['ids']:
+            struct.pack_into('<H', app.rom, ts + 2 * i, len(blob))
+
+    def update_table_entry(self, app, entry, target, data_len, mode2):
+        tm, tp, ts = entry[4]['tabs']
+        for i in entry[4]['ids']:
+            struct.pack_into('<I', app.rom, tp + 4 * i, target - entry[4]['base'])
+        return ', оновлено записи %s у таблиці ресурсів' % ', '.join('#%d' % i for i in entry[4]['ids'])
+
+    def reprobe(self, app, e):
+        tm, tp, ts = e[4]['tabs']
+        i = e[4]['ids'][0]
+        s = app.rom[ts + 2 * i] | app.rom[ts + 2 * i + 1] << 8
+        x = scs_unpack(app.rom, [e[0], e[1], s, e[3], e[4]])
+        return [e[0], len(x[0]), s, e[3], e[4]] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        s = end - target
+        x = scs_unpack(app.rom, [target, entry[1], s, entry[3], entry[4]])
+        return [[target, len(x[0]), s, entry[3], entry[4]]] if x else []
+
+
+
+# =====================================================================
 #  GBC (Simpsons: Night of the Living Treehouse of Horror): тайли кімнат.
 #  [кількість байтів (u16 LE)], біт 15 — режим без повторів: прапорці молодшим бітом уперед,
 #  1 — нульовий байт, 0 — байт як є. Звичайний режим: прапорці молодшим бітом уперед, 0 — байт як є
@@ -677,12 +829,16 @@ class SCGBFmt(Fmt):
 def detect(rom, platform):
     if platform == 'gb':
         return _SG_SIG.search(bytes(rom), 0, 0x4000) is not None
+    if platform == 'snes':
+        return scs_tables(bytes(rom)) is not None
     return platform == 'md' and sc_tables(bytes(rom)) is not None
 
 
 def scan_tables(rom, platform):
     if platform == 'gb':
         return sg_scan(rom)
+    if platform == 'snes':
+        return scs_scan(rom)
     return sc_scan(rom) if platform == 'md' else []
 
 
@@ -693,6 +849,8 @@ def scan_full(rom, platform, opt):
 def unpack(rom, e):
     if e[3] == 'scgb':
         return sg_decode(rom, e[0])
+    if e[3] in _SCS_KIND.values():
+        return scs_unpack(rom, e)
     return sc_unpack(rom, e)
 
 
@@ -706,6 +864,14 @@ def pack(data, kind, meta):
         return enc4b(data)
     if kind == 'scm':
         return enc10(data)
+    if kind == 'scms':
+        if len(data) & 1:
+            raise ValueError('Розмір карти має бути парним.')
+        return enc10(_swap16(data))
+    if kind == 'scts':
+        return enc4b(data)
+    if kind in ('scbs', 'scrs', 'scws'):
+        return {'scbs': enc0, 'scrs': enc2, 'scws': enc8}[kind](data)
     return {'scb': enc0, 'scr': enc2, 'scw': enc8}[kind](data)
 
 
@@ -715,3 +881,5 @@ def probe_block(rom, off, kind, max_size, strict):
 
 BEHAVIORS = {k: SCFmt for k in FORMATS}
 BEHAVIORS['scgb'] = SCGBFmt
+for _k in _SCS_KIND.values():
+    BEHAVIORS[_k] = SCSnesFmt
