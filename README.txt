@@ -236,7 +236,9 @@
                    Super Bomberman 3 (SNES): той самий формат — графіка із записів (можна переносити) і карти екранів
                    (ланцюжки шматків; переносити можна лише в межах їхнього банку 64 КБ);
                    LZSS з кільцем 4 КБ Super Adventure Island II (SNES);
-                   Super Bomberman (SNES): тайли групами по 8 байтів з масками повторів
+                   Super Bomberman (SNES): тайли групами по 8 байтів з масками повторів;
+                   Bonk's Adventure (GB): RLE площин тайлів (32 набори; можна переносити — Rozpack перепише
+                   банк і адресу в таблиці наборів)
   prince_of_persia.py  Prince of Persia (GB і GBC): тайли й спрайти (повтор рядків), розкладки рівнів (RLE)
                    Prince of Persia (SNES): кадри спрайтів (маски рядків) і тайли рівнів (команди тайлів)
   vicarious.py     Vicarious Visions: LZ/RLE з байтом-маркером (Spider-Man, SpongeBob: Legend of the Lost Spatula, GBC)

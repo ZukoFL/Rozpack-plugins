@@ -1,19 +1,21 @@
 # -*- coding: utf-8 -*-
-"""Плагін Rozpack. Hudson Soft: LZ з кільцем 256 байт (Pokémon Trading Card Game, GBC).
+"""Плагін Rozpack. Hudson Soft: LZ з кільцем 256 байт (Pokémon Trading Card Game, GBC) та інші формати Hudson
+(Felix the Cat, Bomberman, Super Adventure Island II, Bonk's Adventure).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Hudson Soft (Pokémon Trading Card Game 1–2, Felix the Cat, Bomberman GB 3, Super Bomberman, Super Bomberman 3, Super Bomberman 5, Super Adventure Island II)'
+NAME = 'Hudson Soft (Pokémon Trading Card Game 1–2, Felix the Cat, Bomberman GB 3, Super Bomberman, Super Bomberman 3, Super Bomberman 5, Super Adventure Island II, Bonk\'s Adventure)'
 PLATFORMS = ('gb', 'snes')
 ORDER = 82
 FORMATS = {'tcgmap': 'Hudson LZ: карта тайлів',
            'tcgprm': 'Hudson LZ: прохідність карти',
            'tcgsgb': 'Hudson LZ: рамка й палітри SGB',
            'fxtl': 'Hudson: тайли з масками рядків (Felix the Cat, Bomberman GB 3)',
+           'bkrl': 'Hudson: RLE площин тайлів (Bonk\'s Adventure)',
            'sbrl': 'Hudson: повтори з кільця 256 байт (Super Bomberman 5)',
-           'hslz': 'Hudson LZSS (Super Adventure Island II)',
+           'hslz': 'Hudson LZSS (Super Adventure Island II, Bonk\'s Adventure)',
            'sbtu': 'Hudson: тайли групами з масками (Super Bomberman)',
            'sbtm': 'Hudson: тайли групами з масками, з маркером (Super Bomberman)',
            'sbch': 'Hudson: карти екранів (Super Bomberman 3)'}
@@ -1575,17 +1577,231 @@ class SbtFmt(Fmt):
         return [[target, len(x[0]), x[1], entry[3], entry[4]]] if x else []
 
 
+# =====================================================================
+#  Bonk's Adventure (GB): тайли блоками по 256 байтів; у кожному блоці дві площини по 128 байтів
+#  (гра пише через байт). Площина — команди c: 0 — кінець площини; c & $3F — кількість n,
+#  c & $C0: 00 — n байтів як є, 40 — n нулів, 80 — n байтів $FF, C0 — наступний байт n разів.
+#  Таблиця наборів: по 6 байтів [банк][к-сть блоків][ціль у VRAM][адреса]; Rozpack переписує банк і адресу.
+# =====================================================================
+_BK_TAB = _re.compile(rb'\x21(..)\x19\x19\x19\x2a\xdf\x46\x23\x5e\x23\x56\x23\x2a\x66\x6f\xcd', _re.S)
+
+
+def _bk_plane(r, q):
+    out = bytearray()
+    while True:
+        c = r[q]
+        q += 1
+        if c == 0:
+            return out, q
+        n, t = c & 0x3F, c & 0xC0
+        if not n:
+            return None
+        if t == 0:
+            out += r[q:q + n]
+            q += n
+        elif t == 0x40:
+            out += bytes(n)
+        elif t == 0x80:
+            out += b'\xff' * n
+        else:
+            out += bytes((r[q],)) * n
+            q += 1
+        if len(out) > 128:
+            return None
+
+
+def bk_decode(r, o, nb):
+    q = o
+    out = bytearray()
+    try:
+        for _ in range(nb):
+            blk = bytearray(256)
+            for p in (0, 1):
+                x = _bk_plane(r, q)
+                if not x or len(x[0]) != 128:
+                    return None
+                blk[p::2] = bytes(x[0])
+                q = x[1]
+            out += blk
+    except IndexError:
+        return None
+    return bytes(out), q - o
+
+
+def _bk_plane_enc(v):
+    n = len(v)
+    INF = 1 << 30
+    cost = [INF] * (n + 1)
+    how = [None] * (n + 1)
+    cost[n] = 0
+    for i in range(n - 1, -1, -1):
+        best, h = INF, None
+        L = 1
+        while L <= 63 and i + L <= n:
+            c = 1 + L + cost[i + L]
+            if c < best:
+                best, h = c, ('l', L)
+            L += 1
+        L = 1
+        while L <= 63 and i + L <= n and v[i + L - 1] == v[i]:
+            c = (1 if v[i] in (0, 0xFF) else 2) + cost[i + L]
+            if c < best:
+                best, h = c, ('r', L)
+            L += 1
+        cost[i], how[i] = best, h
+    out = bytearray()
+    i = 0
+    while i < n:
+        k, L = how[i]
+        if k == 'l':
+            out.append(L)
+            out += v[i:i + L]
+        elif v[i] == 0:
+            out.append(0x40 | L)
+        elif v[i] == 0xFF:
+            out.append(0x80 | L)
+        else:
+            out += bytes((0xC0 | L, v[i]))
+        i += L
+    out.append(0)
+    return out
+
+
+def bk_encode(data):
+    d = bytes(data)
+    if not d or len(d) % 256:
+        raise ValueError('Розмір тайлів має бути кратний 256 байтам (по 16 тайлів).')
+    out = bytearray()
+    for k in range(0, len(d), 256):
+        blk = d[k:k + 256]
+        out += _bk_plane_enc(blk[0::2]) + _bk_plane_enc(blk[1::2])
+    return bytes(out)
+
+
+def bk_scan(rom):
+    r = bytes(rom)
+    nb = len(r) // 0x4000
+    res = {}
+    for m in _BK_TAB.finditer(r, 0, 0x4000):
+        t = int.from_bytes(m[1], 'little')
+        if t >= 0x4000:
+            continue
+        while t + 6 <= 0x4000:
+            bk, cnt, dl, dh, sl, sh = r[t:t + 6]
+            a = sl | sh << 8
+            if not (0 < bk < nb and 0x4000 <= a < 0x8000 and 0 < cnt <= 0x20 and 0x80 <= dh < 0xA0):
+                break
+            o = bk * 0x4000 + a - 0x4000
+            x = bk_decode(r, o, cnt)
+            if not x or (o + x[1] - 1) // 0x4000 != bk:
+                break
+            e = res.setdefault(o, [o, len(x[0]), x[1], 'bkrl', {'n': len(x[0]), 'refs': ()}])
+            e[4]['refs'] += (t,)
+            t += 6
+    out = []
+    last = 0
+    for o in sorted(res):
+        if o >= last:
+            out.append(res[o])
+            last = o + res[o][2]
+    return out
+
+
+class BkFmt(Fmt):
+    """Набір тайлів можна перенести в будь-який банк — Rozpack перепише банк і адресу в таблиці наборів.
+    Кількість тайлів задає таблиця: дані мають бути тієї самої довжини."""
+    WARN_BIGGER = True
+
+    def pointers(self, app, e):
+        return list((e[4] or {}).get('refs', ()))
+
+    def dialog_pointers(self, dlg):
+        return self.pointers(dlg.app, dlg.entry)
+
+    def bank_size(self, dlg):
+        return 0x4000
+
+    def rom_limit(self, dlg):
+        return 0x200000, '2 МБ (MBC1)'
+
+    def post_write(self, app, entry, target, state):
+        rom = app.rom
+        n = len(rom)
+        code = rom[0x148]
+        if code < 9 and n > (0x8000 << code):
+            size, c = 0x8000, 0
+            while size < n:
+                size <<= 1
+                c += 1
+            rom.extend(b'\xFF' * (size - n))
+            rom[0x148] = c
+            x = 0
+            for b in rom[0x134:0x14D]:
+                x = (x - b - 1) & 0xFF
+            rom[0x14D] = x
+
+    def _problem(self, dlg, tgt, n):
+        e = dlg.entry
+        if tgt == e[0]:
+            return None
+        bk = tgt // 0x4000
+        if bk == 0 or (tgt + n - 1) // 0x4000 != bk:
+            return 'Набір має лежати в одному банку, 1 і далі.'
+        if bk in (0x20, 0x40, 0x60):
+            return 'MBC1 не вмикає банки $20, $40 і $60.'
+        if tgt < e[0] + e[2] and e[0] < tgt + n:
+            return 'Нове місце перекриває старий набір: оберіть адресу поза ним.'
+        return None
+
+    def target_problem(self, dlg, tgt):
+        p = self._problem(dlg, tgt, len(dlg.blob()))
+        return (p, True) if p else None
+
+    def go_check(self, dlg, tgt, blob):
+        p = self._problem(dlg, tgt, len(blob))
+        if p:
+            return ('Не можна вставити', p)
+        if tgt == dlg.entry[0] and len(blob) > dlg.entry[2]:
+            return ('Не поміщається', 'Стиснені дані на %d байт довші за оригінал. Вставте набір у вільне місце.'
+                    % (len(blob) - dlg.entry[2]))
+        return None
+
+    def repoint(self, app, entry, target, ptrs):
+        a = (target & 0x3FFF) | 0x4000
+        for p in ptrs:
+            app.rom[p] = target >> 14
+            app.rom[p + 4] = a & 0xFF
+            app.rom[p + 5] = a >> 8
+        return len(ptrs)
+
+    def reprobe(self, app, e):
+        x = bk_decode(app.rom, e[0], e[1] // 256)
+        return [e[0], len(x[0]), x[1], 'bkrl', e[4]] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        x = bk_decode(app.rom, target, entry[1] // 256)
+        if not x:
+            return []
+        m = dict(entry[4] or {})
+        if ptrs:
+            m['refs'] = tuple(ptrs)
+        return [[target, len(x[0]), x[1], 'bkrl', m]]
+
+
 def detect(rom, platform):
     r = bytes(rom)
     if platform == 'snes':
         return _SB_GET.search(r, 0, 0x10000) is not None or _HS_DEC.search(r) is not None or _SBT_DEC.search(r) is not None
-    return platform == 'gb' and (_map_table(r) is not None or r.find(_SGB_SIG) >= 0 or r.find(_FX_SIG) >= 0)
+    return platform == 'gb' and (_map_table(r) is not None or r.find(_SGB_SIG) >= 0 or r.find(_FX_SIG) >= 0
+                                 or _BK_TAB.search(r, 0, 0x4000) is not None)
 
 
 def scan_tables(rom, platform):
     if platform == 'snes':
         return (sb_scan(rom) or sb3_scan(rom)) + hs_scan(rom) + sbt_scan(rom)
-    return tcg_scan(rom) + fx_scan(rom) if platform == 'gb' else []
+    return tcg_scan(rom) + fx_scan(rom) + bk_scan(rom) if platform == 'gb' else []
 
 
 def scan_full(rom, platform, opt):
@@ -1598,6 +1814,8 @@ def _size_of(rom, e):
 
 
 def unpack(rom, e):
+    if e[3] == 'bkrl':
+        return bk_decode(rom, e[0], e[1] // 256)
     if e[3] == 'sbtu':
         return sbt_unit_decode(rom, e[0])
     if e[3] == 'sbtm':
@@ -1630,6 +1848,8 @@ def pack(data, kind, meta):
         d = d[:n] + bytes(max(0, n - len(d)))   # розмір задає гра: доповнюємо нулями або обрізаємо
     if not d:
         raise ValueError('Порожні дані.')
+    if kind == 'bkrl':
+        return bk_encode(d)
     if kind == 'sbrl':
         return sb_encode(d)
     return fx_encode(d) if kind == 'fxtl' else tcg_encode(d)
@@ -1657,4 +1877,4 @@ def probe_block(rom, off, kind, max_size, strict):
     return (n, r[1] - off) if r else None
 
 
-BEHAVIORS = {'tcgmap': TcgFmt, 'tcgprm': TcgFmt, 'tcgsgb': TcgFmt, 'fxtl': FxFmt, 'sbrl': SbFmt, 'hslz': HsFmt, 'sbtu': SbtFmt, 'sbtm': SbtFmt, 'sbch': SbchFmt}
+BEHAVIORS = {'tcgmap': TcgFmt, 'tcgprm': TcgFmt, 'tcgsgb': TcgFmt, 'fxtl': FxFmt, 'sbrl': SbFmt, 'hslz': HsFmt, 'sbtu': SbtFmt, 'sbtm': SbtFmt, 'sbch': SbchFmt, 'bkrl': BkFmt}
