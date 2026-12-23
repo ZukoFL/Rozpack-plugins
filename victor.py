@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
-"""Плагін Rozpack. Victor Interactive Software: LZSS на Game Boy Color (Harvest Moon 3 GBC).
+"""Плагін Rozpack. Victor Interactive Software: LZSS на Game Boy / Game Boy Color (Harvest Moon GB, Harvest Moon 3 GBC).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Victor Interactive (LZSS на GBC: Harvest Moon 3 GBC)'
+NAME = 'Victor Interactive (LZSS на GB/GBC: Harvest Moon GB, Harvest Moon 3 GBC)'
 PLATFORMS = ('gb',)
 ORDER = 80
 FORMATS = {'vilz': 'Victor LZSS (GBC)'}
@@ -80,7 +80,7 @@ def vi_encode(data, dest=None):
         if lst and len(key) == 3:
             kmax = 2
             lim = min(18, n - i)
-            for j in reversed(lst[-1024:]):
+            for j in reversed(lst[-4096:]):
                 if i - j > 4095:
                     break
                 k = 3
@@ -165,9 +165,12 @@ def vi_scan(rom):
     m = _VI_SIG.search(r, 0, 0x4000)
     if not m:
         return []
-    ent = r.rfind(b'\xfa\x00\x40\xf5\x79\xea\x00\x20', max(0, m.start() - 0x60), m.start())
-    if ent < 0:
+    em = None
+    for em in _re.finditer(rb'\xfa\x00\x40\xf5\x79\xea\x00[\x20\x21]', r[max(0, m.start() - 0x60):m.start()]):
+        pass
+    if em is None:
         return []
+    ent = max(0, m.start() - 0x60) + em.start()
     call = bytes((ent & 0xFF, ent >> 8))
     C = {}
 
@@ -371,11 +374,13 @@ class VIFmt(Fmt):
 
 
 def detect(rom, platform):
-    return platform == 'gb' and _VI_SIG.search(bytes(rom), 0, 0x4000) is not None
+    # той самий розпаковувач — у Game & Watch Gallery; їх уже відкриває nintendo.py ('gwlz')
+    r = bytes(rom)
+    return platform == 'gb' and not r[0x134:0x137] == b'G&W' and _VI_SIG.search(r, 0, 0x4000) is not None
 
 
 def scan_tables(rom, platform):
-    return vi_scan(rom) if platform == 'gb' else []
+    return vi_scan(rom) if detect(rom, platform) else []
 
 
 def scan_full(rom, platform, opt):
