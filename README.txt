@@ -112,8 +112,6 @@
   summon_night_ss.py Summon Night: Swordcraft Story 1 і 2 (GBA): LZ77 і Huffman 8 у вкладених файлових архівах
                    (3292 і 2709 блоків); блок можна переносити — запис архіву переписується
   wario_land4.py   Wario Land 4 (GBA): власне RLE шарів кімнат і фонів (693 блоки); блок можна переносити
-  guardian_heroes_gba.py Advance Guardian Heroes (GBA): власне LZ Treasure шматками по 2 КБ (спрайти, фони;
-                   143 блоки); спрайти можна переносити (вказівник і довжина переписуються), фони — лише на місці
   aladdin_gba.py   Disney's Aladdin (GBA): групи по 8 байтів (маска + заповнювач) — тайли й карти (395 блоків);
                    блок можна переносити
   rare_gba.py      Donkey Kong Country 1–2 (GBA): LZ77, Huffman і RLE BIOS у ресурсах архівів (можна
@@ -167,9 +165,12 @@
                    рамки вікон, фон вибору героїв, значки меню («нулі + XOR», лише на місці й рівно в старий розмір),
                    LZ як у Secret of Mana (графіка світу й дані з таблиці банку D0 — лише на місці)
   midway.py        Ultimate Mortal Kombat 3, Virtual Bart (MD: тайли й карти; пакувальник уміє всі три режими)
-  treasure.py      Treasure LZ і Treasure Tiles (MD);
+  treasure.py      Treasure: Treasure LZ і Treasure Tiles (MD);
                    Alien Soldier (MD): блоки зі списків завантаження, LZ шматками по 1 КБ; переносити
                    можна лише в межах перших 2 МБ (гра перевіряє контрольну суму тільки там)
+                   GBA (раніше guardian_heroes_gba.py — старий файл видаліть): LZ Treasure шматками по 2 КБ —
+                   Advance Guardian Heroes (143 блоки), Astro Boy: Omega Factor (707 блоків: спрайти, фони, заставки);
+                   блоки можна переносити (вказівник і довжина переписуються), фони з таблицею шматків — лише на місці
   interplay.py     Rock n' Roll Racing, Boogerman (MD); Rock n' Roll Racing, Boogerman (SNES)
   westwood.py      Westwood LCW: Dune (MD), The Lion King (SNES)
   ea.py            EA LZSS (Road Rash 3) і той самий алгоритм у Shantae (GBC); Desert Strike, Jungle Strike і Urban Strike (MD):
