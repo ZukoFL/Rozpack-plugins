@@ -1,15 +1,15 @@
 # -*- coding: utf-8 -*-
-"""Плагін Rozpack. Infogrames: заміна пар байтів (BPE) Asterix (SNES).
+"""Плагін Rozpack. Infogrames: заміна пар байтів (BPE) Asterix (SNES); RLE з кінця Asterix (GB).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 from collections import Counter as _Counter
 
 API = 1
-NAME = 'Infogrames (Asterix, SNES)'
-PLATFORMS = ('snes',)
+NAME = 'Infogrames (Asterix, SNES і GB)'
+PLATFORMS = ('snes', 'gb')
 ORDER = 72
-FORMATS = {'igbp': 'Infogrames BPE (Asterix)'}
+FORMATS = {'igbp': 'Infogrames BPE (Asterix)', 'igrl': 'Infogrames RLE з кінця (Asterix, GB)'}
 
 
 # =====================================================================
@@ -331,27 +331,209 @@ class InfogramesFmt(Fmt):
         return []
 
 
+# =====================================================================
+#  Asterix (GB): [u16 A — довжина потоку][u16 B — розмір даних][6 значень][14 кодів-маркерів] + потік (A байтів).
+#  Гра читає потік з кінця й пише дані теж з кінця. Байт потоку (читаючи назад):
+#    код 2i   → значення i × (16-біт лічильник: далі c, b);   код 2i+1 → значення i × c;
+#    код 12   → v, c, b: байт v × bc;   код 13 → v, c: байт v × c (0 — 256);   інше — сам байт.
+#  Блоки лежать підряд у банках; адреси більшості передаються з таблиць рівнів — лише заміна на місці.
+# =====================================================================
+_IR_SIG = _re.compile(rb'\x3a\xe5\x21..\x0e\x06\xbe\x23\x28.\xbe\x23\x28.\x0d\x20\xf5', _re.S)
+
+
+def ir_decode(r, o):
+    try:
+        A = r[o] | r[o + 1] << 8
+        B = r[o + 2] | r[o + 3] << 8
+        if not A or not B or B > 0x8000:
+            return None
+        V = r[o + 4:o + 10]
+        E = r[o + 10:o + 24]
+        out = bytearray(B)
+        w = B - 1
+        lo = o + 24
+        h = lo + A - 1
+        if h >= len(r):
+            return None
+        while w >= 0:
+            if h < lo:
+                return None
+            a = r[h]
+            h -= 1
+            n = None
+            for i in range(6):
+                if a == E[2 * i]:
+                    n = (r[h - 1] << 8 | r[h]) or 0x10000
+                    h -= 2
+                    v = V[i]
+                    break
+                if a == E[2 * i + 1]:
+                    n = r[h] or 256
+                    h -= 1
+                    v = V[i]
+                    break
+            if n is None:
+                if a == E[12]:
+                    v = r[h]
+                    n = (r[h - 2] << 8 | r[h - 1]) or 0x10000
+                    h -= 3
+                elif a == E[13]:
+                    v = r[h]
+                    n = r[h - 1] or 256
+                    h -= 2
+                else:
+                    out[w] = a
+                    w -= 1
+                    continue
+            if n > w + 1:
+                return None
+            out[w - n + 1:w + 1] = bytes((v,)) * n
+            w -= n
+        if h != lo - 1:
+            return None
+        return bytes(out), 24 + A
+    except IndexError:
+        return None
+
+
+def ir_encode(data):
+    d = bytes(data)
+    n = len(d)
+    if not 1 <= n <= 0x8000:
+        raise ValueError('Розмір даних — від 1 до 32768 байтів.')
+    runs = []
+    i = 0
+    while i < n:
+        j = i
+        while j < n and d[j] == d[i]:
+            j += 1
+        runs.append((d[i], j - i))
+        i = j
+    from collections import Counter
+    gain = Counter()
+    for v, L in runs:
+        if L >= 3:
+            gain[v] += L
+    V = [v for v, _ in gain.most_common(6)]
+    while len(V) < 6:
+        V.append(next(x for x in range(256) if x not in V))
+    freq = Counter(d)
+    E = sorted(range(256), key=lambda x: (freq[x], x in V, x))[:14]
+    Es = set(E)
+    vi = {v: k for k, v in enumerate(V)}
+    toks = []                       # у порядку даних
+
+    def run_tok(v, L):
+        if v in vi:
+            k = vi[v]
+            if L <= 256:
+                return bytes((L & 0xFF, E[2 * k + 1]))
+            return bytes((L >> 8 & 0xFF, L & 0xFF, E[2 * k]))
+        if L <= 256:
+            return bytes((L & 0xFF, v, E[13]))
+        return bytes((L >> 8 & 0xFF, L & 0xFF, v, E[12]))
+    for v, L in runs:
+        while L > 0:
+            k = min(L, 0xFFFF)
+            lit = k * (3 if v in Es else 1)
+            rt = run_tok(v, k)
+            if len(rt) < lit:
+                toks.append(rt)
+            elif v in Es:
+                toks.extend(bytes((1, v, E[13])) for _ in range(k))
+            else:
+                toks.append(bytes((v,)) * k)
+            L -= k
+    st = b''.join(toks)
+    if len(st) > 0xFFFF:
+        raise ValueError('Потік задовгий.')
+    return struct.pack('<HH', len(st), n) + bytes(V) + bytes(E) + st
+
+
+def ir_scan(rom):
+    r = bytes(rom)
+    if not _IR_SIG.search(r, 0, 0x4000):
+        return []
+    found = []
+    n = len(r)
+    for o in range(n - 24):
+        A = r[o] | r[o + 1] << 8
+        B = r[o + 2] | r[o + 3] << 8
+        if not (8 <= A <= 0x4000 and 64 <= B <= 0x8000 and B + 24 >= A):
+            continue
+        if o >= 0x4000 and o // 0x4000 != (o + 23 + A) // 0x4000:
+            continue
+        E = r[o + 10:o + 24]
+        if len(set(E)) != 14:
+            continue
+        x = ir_decode(r, o)
+        if x and x[1] <= len(x[0]):
+            found.append((o, len(x[0]), x[1]))
+    out = []
+    last = 0
+    for o, m, c in sorted(found):
+        if o >= last:
+            out.append([o, m, c, 'igrl', {}])
+            last = o + c
+    return out
+
+
+class InfogramesGBFmt(Fmt):
+    """Адреси блоків — у таблицях рівнів і в коді: лише заміна на місці (розмір у заголовку блоку)."""
+    WARN_BIGGER = True
+
+    def in_place(self, dlg):
+        return True
+
+    def in_place_err(self, dlg):
+        return 'адреси блоків передаються з таблиць рівнів гри.'
+
+    def go_check(self, dlg, tgt, blob):
+        e = dlg.entry
+        if tgt != e[0]:
+            return ('Не можна перенести', 'Адреси блоків передаються з таблиць рівнів: блок можна замінити лише на тому ж місці.')
+        if len(blob) > e[2]:
+            return ('Не поміщається', 'Стиснені дані на %d байт довші за оригінальний блок, а перенести його не можна.'
+                    % (len(blob) - e[2]))
+        return None
+
+    def reprobe(self, app, e):
+        x = ir_decode(app.rom, e[0])
+        return [e[0], len(x[0]), x[1], 'igrl', {}] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        return []
+
+
 def detect(rom, platform):
+    if platform == 'gb':
+        return _IR_SIG.search(bytes(rom), 0, 0x4000) is not None
     return platform == 'snes' and _IG_SIG.search(bytes(rom)) is not None
 
 
 def scan_tables(rom, platform):
+    if platform == 'gb':
+        return ir_scan(rom)
     return ig_scan(rom) if platform == 'snes' else []
 
 
 def unpack(rom, e):
+    if e[3] == 'igrl':
+        return ir_decode(rom, e[0])
     return ig_decode(rom, e[0])
 
 
 def pack(data, kind, meta):
+    if kind == 'igrl':
+        return ir_encode(data)
     # перші 2 байти блоку розпаковувач пропускає — зберігаємо оригінальні
     h = bytes.fromhex(meta['h']) if isinstance(meta, dict) and meta.get('h') else b'\0\0'
     return ig_encode(data, h)
 
 
 def probe_block(rom, off, kind, max_size, strict):
-    x = ig_decode(rom, off)
+    x = ir_decode(rom, off) if kind == 'igrl' else ig_decode(rom, off)
     return (len(x[0]), x[1]) if x else None
 
 
-BEHAVIORS = {'igbp': InfogramesFmt}
+BEHAVIORS = {'igbp': InfogramesFmt, 'igrl': InfogramesGBFmt}
