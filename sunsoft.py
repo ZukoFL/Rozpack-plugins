@@ -1,16 +1,16 @@
 # -*- coding: utf-8 -*-
 """Плагін Rozpack. Sunsoft: LZ із читанням потоку від кінця (The Pirates of Dark Water, Mega Drive);
-RLE з байтом прапорців (Batman, Trip World, Game Boy); RLE з прапорцями серій (Blaster Master: Enemy Below, GBC).
+RLE з байтом прапорців (Batman, Trip World, Game Boy); тайли з масками (Batman, Mega Drive); RLE з прапорцями серій (Blaster Master: Enemy Below, GBC).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Sunsoft (The Pirates of Dark Water, Batman GB, Trip World, Blaster Master: Enemy Below)'
+NAME = 'Sunsoft (The Pirates of Dark Water, Batman GB і MD, Trip World, Blaster Master: Enemy Below)'
 PLATFORMS = ('md', 'gb')
 ORDER = 80
 FORMATS = {'snlz': 'Sunsoft LZ (від кінця)', 'snfr': 'Sunsoft RLE прапорців (GB)',
-           'snrl': 'Sunsoft RLE серій (Blaster Master: Enemy Below)'}
+           'snrl': 'Sunsoft RLE серій (Blaster Master: Enemy Below)', 'snbt': 'Sunsoft: тайли з масками (Batman, MD)'}
 
 
 # =====================================================================
@@ -628,17 +628,189 @@ class SNRLFmt(SNFRFmt):
         return [e[0], len(x[0]), x[1], 'snrl', None] if x else None
 
 
+# =====================================================================
+#  Batman (Mega Drive, 1990): тайли по одному, пишуться прямо у VDP. Тайл: [n (0–5)] + n записів
+#  [байт][маска 32 біти BE] — байт стоїть на позиціях, де біт маски 1 (біт 31 — перший байт тайла;
+#  перший запис має перевагу), решта 32 байтів — літери підряд. n ≥ $80 — кінець блоку.
+#  Адреси — у таблицях 32-бітних вказівників (на них дивиться код: MOVEA.L (abs).L,A0), деякі
+#  записи вказують на списки вказівників. Один вказівник може вести всередину іншого блоку
+#  (з межі тайла) — такий запис оновлюється разом з основним блоком.
+# =====================================================================
+_SNBT_SIG = bytes.fromhex('7c001c10bc1066fabc1066f652884a066b0000ea70059046e7484efb')
+
+
+def snbt_decode(r, p, strict=True, tiles=False, maxt=4096):
+    out = bytearray()
+    st = p
+    offs = []
+    try:
+        while True:
+            offs.append(p - st)
+            n = r[p]
+            p += 1
+            if n & 0x80:
+                offs.pop()
+                return (bytes(out), p - st, offs) if tiles else (bytes(out), p - st)
+            if n > 5:
+                return None
+            ents = []
+            used = 0
+            for _ in range(n):
+                v = r[p]
+                m = int.from_bytes(r[p + 1:p + 5], 'big')
+                if p + 5 > len(r):
+                    return None
+                p += 5
+                if strict and (m & used or bin(m).count('1') < 4 or any(v == e[0] for e in ents)):
+                    return None
+                used |= m
+                ents.append((v, m))
+            lit = []
+            for b in range(32):
+                bit = 31 - b
+                for v, m in ents:
+                    if m >> bit & 1:
+                        out.append(v)
+                        break
+                else:
+                    out.append(r[p])
+                    lit.append(r[p])
+                    p += 1
+            if strict and n < 5 and lit and max(lit.count(x) for x in set(lit)) >= 7:
+                return None
+            if len(out) > maxt * 32:
+                return None
+    except IndexError:
+        return None
+
+
+def snbt_encode(data, tiles=False):
+    d = bytes(data)
+    if not d or len(d) % 32:
+        raise ValueError('Розмір даних має бути кратним 32 байтам (цілі тайли).')
+    out = bytearray()
+    offs = []
+    for t in range(0, len(d), 32):
+        offs.append(len(out))
+        tl = d[t:t + 32]
+        cnt = {}
+        for x in tl:
+            cnt[x] = cnt.get(x, 0) + 1
+        ents = sorted((v for v in cnt if cnt[v] >= 6), key=lambda v: -cnt[v])[:5]
+        out.append(len(ents))
+        for v in ents:
+            m = 0
+            for b, x in enumerate(tl):
+                if x == v:
+                    m |= 1 << (31 - b)
+            out.append(v)
+            out += m.to_bytes(4, 'big')
+        es = set(ents)
+        out += bytes(x for x in tl if x not in es)
+    out.append(0xFF)
+    return (bytes(out), offs) if tiles else bytes(out)
+
+
+def snbt_scan(rom):
+    r = bytes(rom)
+    n = len(r)
+    if r.find(_SNBT_SIG, 0, min(n, 0x40000)) < 0:
+        return []
+
+    def u32(q):
+        return int.from_bytes(r[q:q + 4], 'big')
+    slots = set()
+    for m in _re.finditer(rb'\x20\x79(....)', r[:min(n, 0x40000)], _re.S):
+        q = int.from_bytes(m.group(1), 'big')
+        if 0x200 <= q < n - 4 and not q & 1:
+            slots.add(q)
+    # таблиці: суцільні ряди вказівників навколо слотів
+    tabs = set()
+    for q in slots:
+        for step in (4, -4):
+            k = q
+            while 0 <= k < n - 4 and 0x200 <= u32(k) < n and abs(k - q) < 0x1000:
+                tabs.add(k)
+                k += step
+    found = {}
+
+    def tryadd(p, ref):
+        x = snbt_decode(r, p, tiles=True)
+        if x and len(x[0]) >= 64:
+            found.setdefault(p, [x, []])[1].append(ref)
+            return True
+        return False
+    for q in sorted(tabs):
+        p = u32(q)
+        if tryadd(p, q):
+            continue
+        for k in range(64):
+            pp = u32(p + 4 * k) if p + 4 * k + 4 <= n else 0
+            if not 0x200 <= pp < n or not tryadd(pp, p + 4 * k):
+                break
+    res = []
+    last_end = 0
+    st = sorted(found)
+    subs = {}
+    for p in st:
+        x, refs = found[p]
+        # блок, що починається всередині попереднього на межі його тайла
+        host = next((h for h in res if h[0] < p < h[0] + h[2]), None)
+        if host is not None:
+            hx = found[host[0]][0]
+            if p - host[0] in hx[2] and host[0] + host[2] == p + x[1]:
+                ti = hx[2].index(p - host[0])
+                host[4]['subs'] = host[4]['subs'] + tuple((q, ti) for q in refs)
+            continue
+        if p < last_end:
+            continue
+        res.append([p, len(x[0]), x[1], 'snbt', {'refs': tuple(refs), 'subs': ()}])
+        last_end = p + x[1]
+    return res
+
+
+class SNBTFmt(SNFmt):
+    """Batman (MD): адреси в таблицях — блок можна переносити; вкладені адреси оновлюються теж."""
+
+    def reprobe(self, app, e):
+        x = snbt_decode(app.rom, e[0], strict=False)
+        return [e[0], len(x[0]), x[1], 'snbt', e[4]] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        x = snbt_decode(app.rom, target, strict=False)
+        return [[target, len(x[0]), x[1], 'snbt', entry[4]]] if x else []
+
+    def update_table_entry(self, app, entry, target, data_len, mode2):
+        subs = entry[4].get('subs') or ()
+        if not subs:
+            return None                       # звичайне перенаправлення вказівників
+        x = snbt_decode(app.rom, target, strict=False, tiles=True)
+        if not x:
+            return None
+        k = 0
+        if target != entry[0]:
+            for q in entry[4]['refs']:
+                struct.pack_into('>I', app.rom, q, target)
+                k += 1
+        for q, ti in subs:
+            if ti < len(x[2]):
+                struct.pack_into('>I', app.rom, q, target + x[2][ti])
+        return ', оновлено вказівників: %d (з них вкладених — %d)' % (k + len(subs), len(subs))
+
+
 def detect(rom, platform):
     if platform == 'gb':
         r = bytes(rom)
         return r.find(_SNGB_SIG, 0, 0x4000) >= 0 or _SNRL_SIG.search(r, 0, min(len(r), 0x4000)) is not None
-    return platform == 'md' and bytes(rom).find(_SN_SIG) >= 0
+    return platform == 'md' and (bytes(rom).find(_SN_SIG) >= 0 or bytes(rom).find(_SNBT_SIG, 0, 0x40000) >= 0)
 
 
 def scan_tables(rom, platform):
     if platform == 'gb':
         return snfr_scan(rom) + snrl_scan(rom)
-    return sn_scan(rom) if platform == 'md' else []
+    return sn_scan(rom) + snbt_scan(rom) if platform == 'md' else []
 
 
 def scan_full(rom, platform, opt):
@@ -646,6 +818,8 @@ def scan_full(rom, platform, opt):
 
 
 def unpack(rom, e):
+    if e[3] == 'snbt':
+        return snbt_decode(rom, e[0], strict=False)
     if e[3] == 'snfr':
         return snfr_decode(rom, e[0])
     if e[3] == 'snrl':
@@ -654,6 +828,8 @@ def unpack(rom, e):
 
 
 def pack(data, kind, meta):
+    if kind == 'snbt':
+        return snbt_encode(data)
     if kind == 'snrl':
         return snrl_encode(data)
     if kind == 'snfr':
@@ -668,4 +844,4 @@ def probe_block(rom, off, kind, max_size, strict):
     return None
 
 
-BEHAVIORS = {'snlz': SNFmt, 'snfr': SNFRFmt, 'snrl': SNRLFmt}
+BEHAVIORS = {'snlz': SNFmt, 'snfr': SNFRFmt, 'snrl': SNRLFmt, 'snbt': SNBTFmt}

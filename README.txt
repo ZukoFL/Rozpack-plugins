@@ -249,7 +249,8 @@
   appaloosa.py     Appaloosa Interactive: LZSS тайлів і карти екранів (PackBits) The Lost World: Jurassic Park (Mega Drive);
                    Ecco the Dolphin (MD): той самий LZSS з нульовим кільцем і лічильником байтів (набори тайлів рівнів)
   sunsoft.py       Sunsoft: LZ із читанням потоку від кінця (The Pirates of Dark Water, Mega Drive);
-                   RLE з байтом прапорців (Batman, Trip World, GB);
+                   RLE з байтом прапорців (Batman, Trip World, GB); тайли з масками (Batman, Mega Drive:
+                   графіка рівнів і персонажів, можна переносити);
                    RLE серій із прапорцями (Blaster Master: Enemy Below, GBC: тайли й карти — лише на місці)
   funcom.py        Funcom: стиснення BHC3 (Pocahontas, Mega Drive): ресурси IFF з тайлами й картами
   atod.py          Atod: кадри спрайтів Bugs Bunny in Double Trouble (MD) — потік слів для розпаковувача з
