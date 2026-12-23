@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """Плагін Rozpack. Square: Square LZ (Chrono Trigger), Square LZSS (Final Fantasy III/VI, Final Fantasy V),
-LZ і тайловий кодек Front Mission, LZ Secret of Mana; Final Fantasy Legend III (Game Boy).
+LZ і тайловий кодек Front Mission, LZ Secret of Mana, графіка Trials of Mana; Final Fantasy Legend III (Game Boy).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
@@ -11,7 +11,8 @@ PLATFORMS = ('snes', 'gb')
 ORDER = 35
 FORMATS = {'ct': 'Square LZ', 'ff6': 'Square LZSS (FF6)', 'smrpg': 'Square (Super Mario RPG)', 'ff5': 'Square LZSS (FF5)',
            'fmlz': 'Square LZ (Front Mission)', 'fmtl': 'Square тайли (Front Mission)',
-           'somlz': 'Square LZ (Secret of Mana)', 'f3z': 'Square: заповнювач + маска (Final Fantasy Legend III)'}
+           'somlz': 'Square LZ (Secret of Mana)', 'f3z': 'Square: заповнювач + маска (Final Fantasy Legend III)',
+           'tomgs': 'Square: набори графіки (Trials of Mana)', 'tsp': 'Square: нулі + XOR (Trials of Mana)'}
 
 
 # ---- Square LZ (Chrono Trigger)
@@ -1909,10 +1910,10 @@ class SquareFMFmt(Fmt):
 #  і код перед викликом розпаковувача (LDX #адреса + банк у A).
 # =====================================================================
 _SOM_MASK={0:0x1f,1:0x0f,2:0x07,3:0x03,4:0x01,5:0x00}
-def som_dec(r,o,maxsz=0x10000):
+def som_dec(r,o,maxsz=0x10000,minsz=16):
     if o+4>len(r) or r[o+1]!=0 or r[o]>5: return None
     m=_SOM_MASK[r[o]]; size=r[o+2]<<8|r[o+3]
-    if not 16<=size<=maxsz: return None
+    if not minsz<=size<=maxsz: return None
     p=o+4; out=bytearray()
     try:
         while len(out)<size:
@@ -2079,6 +2080,8 @@ class SquareSoMFmt(Fmt):
         if tgt != dlg.entry[0] and not self._refs(dlg.entry):
             if dlg.entry[4].get('inner'):
                 return ('Адреса блоку записана всередині стисненого коду гри: замінити можна лише на тому ж місці.', True)
+            if dlg.entry[4].get('fixed'):
+                return ('Гра зберігає лише 16-бітну адресу блоку в його банку: замінити можна лише на тому ж місці.', True)
             return ('Вказівника на блок не знайдено: замінити можна лише на тому ж місці.', True)
         return None
 
@@ -2094,7 +2097,7 @@ class SquareSoMFmt(Fmt):
         return n
 
     def reprobe(self, app, e):
-        x = som_dec(app.rom, e[0])
+        x = som_dec(app.rom, e[0], minsz=1)
         return [e[0], len(x[0]), x[1], 'somlz', e[4]] if x else None
 
     REPROBE_KEEP_OFF = False
@@ -2236,6 +2239,369 @@ class SquareF3Fmt(Fmt):
 
 
 # =====================================================================
+#  Trials of Mana (Seiken Densetsu 3): два формати.
+#  tomgs — набори графіки з таблиці 3-байтових адрес. Блок: слово-заголовок (біт 15 = стиснено,
+#  біти 13-14 — режим, біти 0-9 — кількість тайлів), далі групи [байт прапорців][байти]: біт 1 (старший
+#  перший) — новий байт, 0 — повтор байта, що був на 2 позиції раніше. Режими 2/3 — 3bpp: гра сама
+#  вставляє нулі в рядки 8-15 тайла (режим 2 — обидва байти, режим 3 — лише другий).
+#  tsp — [байт прапорців][ненульові байти] (біт 0 — нуль), потім XOR кожного рядка з попереднім
+#  (окремо площини 0-1 і 2-3). Кінця в потоці немає, тож лише заміна на місці з тим самим розміром.
+# =====================================================================
+_TOM_SIG = _re.compile(rb'\xbf(..)([\xc0-\xff])\x85\x73\xe2\x20\xbf..\2\x85\x75', _re.S)
+_TSP_TAB = _re.compile(rb'\xbf(..)([\xc0-\xff])\x85\x10\xe2\x20\xa9\2\x85\x12\xc2\x20\xa9..\x85\x28\x64\x15\x64\x17\x22', _re.S)
+_TSP_LOAD = _re.compile(rb'\xa9(.)\x00\x85\x26\xaf(..)([\xc0-\xff])\x85\x10\xa9\3\x00\x85\x12\xa9(..)\x85\x28', _re.S)
+
+
+def _tom_ins_pos(mode, n):
+    """Позиції байтів, які вставляє гра (а не потік)."""
+    res = set()
+    if mode < 2:
+        return res
+    row = bi = 0
+    for i in range(n):
+        if (row & 8) and (mode == 2 or bi == 1):
+            res.add(i)
+        bi += 1
+        if bi >= 2:
+            bi = 0
+            row = (row + 1) & 15
+    return res
+
+
+def tom_dec(r, o):
+    if o + 3 > len(r):
+        return None
+    h = r[o] | r[o + 1] << 8
+    if not h & 0x8000 or h == 0xFFFF:
+        return None
+    mode = (h >> 13) & 3
+    tiles = h & 0x3FF
+    if not tiles:
+        return None
+    F = tiles * (2, 4, 2, 3)[mode] if mode >= 2 else tiles * 4
+    p = o + 2
+    out = bytearray()
+    a1 = a2 = 0
+    row = bi = 0
+    try:
+        for _ in range(F):
+            fl = r[p]
+            p += 1
+            for k in range(8):
+                while mode >= 2 and (row & 8) and (mode == 2 or bi == 1):
+                    out.append(0)
+                    bi += 1
+                    if bi >= 2:
+                        bi = 0
+                        row = (row + 1) & 15
+                if fl & (0x80 >> k):
+                    v = r[p]
+                    p += 1
+                else:
+                    v = a2
+                a2 = a1
+                a1 = v
+                out.append(v)
+                if mode >= 2:
+                    bi += 1
+                    if bi >= 2:
+                        bi = 0
+                        row = (row + 1) & 15
+    except IndexError:
+        return None
+    return bytes(out), p - o
+
+
+def tom_enc(data, h):
+    mode = (h >> 13) & 3
+    tiles = h & 0x3FF
+    d = bytes(data)
+    ins = _tom_ins_pos(mode, len(d))
+    stream = [v for i, v in enumerate(d) if i not in ins]
+    need = tiles * (8 * (2, 4, 2, 3)[mode] if mode >= 2 else 32)
+    stream = (stream + [0] * need)[:need]
+    out = bytearray([h & 255, h >> 8])
+    a1 = a2 = 0
+    for i in range(0, need, 8):
+        fl = 0
+        lits = bytearray()
+        for k in range(8):
+            v = stream[i + k]
+            if v != a2:
+                fl |= 0x80 >> k
+                lits.append(v)
+            a2 = a1
+            a1 = v
+        out.append(fl)
+        out += lits
+    return bytes(out)
+
+
+def tsp_dec(r, o, tiles):
+    p = o
+    out = bytearray()
+    try:
+        for _ in range(tiles * 4):
+            fl = r[p]
+            p += 1
+            for k in range(8):
+                if fl & (0x80 >> k):
+                    out.append(r[p])
+                    p += 1
+                else:
+                    out.append(0)
+    except IndexError:
+        return None
+    s15 = s17 = 0
+    for t in range(tiles):
+        b = t * 32
+        for y in range(0, 16, 2):
+            s15 ^= out[b + y] | out[b + y + 1] << 8
+            out[b + y] = s15 & 255
+            out[b + y + 1] = s15 >> 8
+            s17 ^= out[b + 16 + y] | out[b + 17 + y] << 8
+            out[b + 16 + y] = s17 & 255
+            out[b + 17 + y] = s17 >> 8
+    return bytes(out), p - o
+
+
+def tsp_enc(data, target=None, orig=None):
+    """target — точний розмір; orig — старий потік: його «зайві» нулі-байти беруться першими."""
+    d = bytearray(data)
+    if len(d) % 32:
+        raise ValueError('Розмір даних має бути кратним 32 байтам.')
+    s15 = s17 = 0
+    for t in range(len(d) // 32):
+        b = t * 32
+        for y in range(0, 16, 2):
+            w = d[b + y] | d[b + y + 1] << 8
+            v = w ^ s15
+            s15 = w
+            d[b + y] = v & 255
+            d[b + y + 1] = v >> 8
+            w = d[b + 16 + y] | d[b + 17 + y] << 8
+            v = w ^ s17
+            s17 = w
+            d[b + 16 + y] = v & 255
+            d[b + 17 + y] = v >> 8
+    lit0 = set()
+    if orig is not None:
+        p = 0
+        try:
+            for g in range(len(d) // 8):
+                fl = orig[p]
+                p += 1
+                for k in range(8):
+                    if fl & (0x80 >> k):
+                        if orig[p] == 0:
+                            lit0.add(g * 8 + k)
+                        p += 1
+        except IndexError:
+            pass
+    base = len(d) // 8 + sum(1 for x in d if x)
+    extra = 0 if target is None else target - base
+    if extra < 0:
+        raise ValueError('Стиснений блок вийшов на %d байтів більшим, ніж місце (%d).' % (-extra, target))
+    force = set()
+    for i in sorted(lit0):
+        if extra <= 0:
+            break
+        if d[i] == 0:
+            force.add(i)
+            extra -= 1
+    out = bytearray()
+    for i in range(0, len(d), 8):
+        fl = 0
+        lit = bytearray()
+        for k in range(8):
+            v = d[i + k]
+            if v or i + k in force or (extra > 0 and not v):
+                if not v and i + k not in force:
+                    extra -= 1
+                fl |= 0x80 >> k
+                lit.append(v)
+        out.append(fl)
+        out += lit
+    return bytes(out)
+
+
+def _tom_bank(t):
+    return (0xC0 | (t >> 16)) if t < 0x400000 else (t >> 16)
+
+
+def tom_scan(rom):
+    r = bytes(rom)
+    m = _TOM_SIG.search(r)
+    if not m:
+        return []
+    res = {}
+    tab = ((m.group(2)[0] & 0x3F) << 16) | m.group(1)[0] | m.group(1)[1] << 8
+    for k in range(2048):
+        q = tab + 3 * k
+        if q + 3 > len(r) or r[q + 2] < 0xC0:
+            break
+        p = ((r[q + 2] & 0x3F) << 16) | r[q] | r[q + 1] << 8
+        if p in res:
+            res[p][4]['refs'] = res[p][4]['refs'] + ((k, q, q + 2),)
+            continue
+        x = tom_dec(r, p)
+        if not x:
+            continue
+        h = r[p] | r[p + 1] << 8
+        res[p] = [p, len(x[0]), x[1], 'tomgs', {'refs': ((k, q, q + 2),), 'h': h, 'n': len(x[0])}]
+    out = list(res.values())
+    # tsp
+    t = _TSP_TAB.search(r)
+    if t:
+        bank = t.group(2)[0]
+        tb = ((bank & 0x3F) << 16) | t.group(1)[0] | t.group(1)[1] << 8
+        loads = {}
+        for L in _TSP_LOAD.finditer(r):
+            if L.group(3)[0] != bank:
+                continue
+            a = ((bank & 0x3F) << 16) | L.group(2)[0] | L.group(2)[1] << 8
+            idx = (a - tb) // 2
+            if a < tb or (a - tb) % 2 or idx > 64:
+                continue
+            loads[idx] = L.group(1)[0] * (L.group(4)[0] | L.group(4)[1] << 8)
+        if loads:
+            cnt = max(loads) + 1
+            starts = [((bank & 0x3F) << 16) | r[tb + 2 * i] | r[tb + 2 * i + 1] << 8 for i in range(cnt)]
+            uniq = sorted(set(starts))
+            for i, s in enumerate(starts):
+                if any(o[0] == s for o in out):
+                    continue
+                nxt = min([u for u in uniq if u > s] or [None]) if any(u > s for u in uniq) else None
+                tiles = None
+                if i in loads:
+                    tiles = loads[i]
+                    if nxt is not None:
+                        x = tsp_dec(r, s, tiles)
+                        if x and s + x[1] > nxt:
+                            tiles = None
+                if tiles is None and nxt is not None:
+                    c = g = 0
+                    while c < nxt - s:
+                        c += 1 + bin(r[s + c]).count('1')
+                        g += 1
+                    if c != nxt - s or g % 4:
+                        continue
+                    tiles = g // 4
+                if not tiles:
+                    continue
+                x = tsp_dec(r, s, tiles)
+                if not x:
+                    continue
+                out.append([s, len(x[0]), x[1], 'tsp', {'tiles': tiles, 'clen': x[1]}])
+    out += _tom_som(r, set(o[0] for o in out))
+    return sorted(out)
+
+
+_TOM_D0 = _re.compile(rb'\x0a\xaa\xbf\x00\x00([\xc0-\xff])\xaa\xbf\x02\x00\1\xeb', _re.S)
+
+
+def _tom_som(r, have):
+    """Блоки Secret of Mana LZ у Trials of Mana: адреси 16-бітні в межах банку, лише заміна на місці."""
+    m = _SOM_ENTRY.search(r)
+    if not m:
+        return []
+    ent = m.start()
+    bank = ent & 0xFF0000
+    offs = set()
+    jsr = bytes((0x20, ent & 0xFF, (ent >> 8) & 0xFF, 0x6B))
+    for c in _re.finditer(_re.escape(jsr), r[bank:bank + 0x10000]):
+        st = bank + c.start()
+        jsl = bytes((0x22, st & 0xFF, (st >> 8) & 0xFF, 0xC0 | (st >> 16)))
+        for x in _re.finditer(_re.escape(jsl), r):
+            w = r[max(0, x.start() - 20):x.start()]
+            if len(w) < 5:
+                continue
+            if w[-5] == 0xA9 and w[-3] == 0xA2 and w[-4] >= 0xC0:
+                offs.add(((w[-4] & 0x3F) << 16) | w[-2] | w[-1] << 8)
+            elif w[-2] == 0xA9 and w[-1] >= 0xC0:
+                bk = w[-1]
+                t = _re.search(rb'(?:\xaf(..)' + bytes((bk,)) + rb'\xaa|\xae(..)\xab)', w, _re.S)
+                if t:
+                    a = t.group(1) or t.group(2)
+                    q = ((bk & 0x3F) << 16) | a[0] | a[1] << 8
+                    offs.add(((bk & 0x3F) << 16) | r[q] | r[q + 1] << 8)
+    for t in _TOM_D0.finditer(r):
+        tb = (t.group(1)[0] & 0x3F) << 16
+        w = [r[tb + 2 * i] | r[tb + 2 * i + 1] << 8 for i in range(0x200)]
+        n = w[0] // 2 if w[0] % 2 == 0 else 0
+        for i in range(n):
+            if w[i] >= 2 * n:
+                offs.add(tb + w[i])
+    res = []
+    for o in sorted(offs):
+        if o in have:
+            continue
+        x = som_dec(r, o, minsz=1)
+        if not x or (o & 0xFFFF) + x[1] > 0x10000:
+            continue
+        res.append([o, len(x[0]), x[1], 'somlz', {'refs': (), 'inner': False, 'fixed': True}])
+    return res
+
+
+class SquareToMFmt(Fmt):
+    """Trials of Mana: tomgs — адреси в таблиці (можна переносити); tsp — лише на місці."""
+    SNES_POINTERS = True
+    WARN_BIGGER = True
+
+    def _refs(self, e):
+        return e[4].get('refs', ()) if len(e) > 4 and isinstance(e[4], dict) else ()
+
+    def pointers(self, app, e):
+        return [x[1] for x in self._refs(e)]
+
+    def go_check(self, dlg, tgt, blob):
+        e = dlg.entry
+        if entry_fmt(e) == 'tsp':
+            if tgt != e[0]:
+                return ('Не можна перенести', 'Гра знає лише початок блоку, а розмір рахує з кількості тайлів: '
+                        'замінити можна лише на тому ж місці.')
+            if len(blob) != e[2]:
+                return ('Не той розмір', 'Стиснений блок має бути рівно %d байтів, а вийшло %d.' % (e[2], len(blob)))
+        return None
+
+    def target_problem(self, dlg, tgt):
+        if tgt != dlg.entry[0] and not self._refs(dlg.entry):
+            return ('Цей блок можна замінити лише на тому ж місці.', True)
+        return None
+
+    def pack_for(self, rom, e, data):
+        if entry_fmt(e) == 'tsp':
+            return tsp_enc(data, e[2], bytes(rom[e[0]:e[0] + e[2]]))
+        return tom_enc(data, e[4]['h'])
+
+    def repoint(self, app, entry, target, ptrs):
+        n = 0
+        for k, p, q in self._refs(entry):
+            if p not in ptrs:
+                continue
+            app.rom[p] = target & 0xFF
+            app.rom[p + 1] = (target >> 8) & 0xFF
+            app.rom[q] = _tom_bank(target)
+            n += 1
+        return n
+
+    def reprobe(self, app, e):
+        if entry_fmt(e) == 'tsp':
+            x = tsp_dec(app.rom, e[0], e[4]['tiles'])
+            return [e[0], len(x[0]), x[1], 'tsp', e[4]] if x else None
+        x = tom_dec(app.rom, e[0])
+        return [e[0], len(x[0]), x[1], 'tomgs', e[4]] if x else None
+
+    REPROBE_KEEP_OFF = False
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if entry_fmt(entry) == 'tsp' or any(f[0] == target for f in found):
+            return []
+        x = tom_dec(app.rom, target)
+        return [[target, len(x[0]), x[1], 'tomgs', entry[4]]] if x else []
+
+
+# =====================================================================
 #  Підключення до Rozpack
 # =====================================================================
 def scan_tables(rom, platform):
@@ -2243,13 +2609,13 @@ def scan_tables(rom, platform):
         return f3_scan(rom)
     if platform != 'snes':
         return []
-    return fm_scan(rom) or som_scan(rom)
+    return fm_scan(rom) or tom_scan(rom) or som_scan(rom)
 
 
 def scan_full(rom, platform, opt):
     if platform != 'snes':
         return []
-    if fm_table(rom) is not None or _SOM_SIG.search(bytes(rom)):
+    if fm_table(rom) is not None or _SOM_SIG.search(bytes(rom)) or _TOM_SIG.search(bytes(rom)):
         return []
     if ff6_decoder(rom) is not None:
         return ff6_scan(rom)
@@ -2263,11 +2629,15 @@ def scan_full(rom, platform, opt):
 
 
 def unpack(rom, e):
+    if entry_fmt(e) == 'tomgs':
+        return tom_dec(rom, e[0])
+    if entry_fmt(e) == 'tsp':
+        return tsp_dec(rom, e[0], e[4]['tiles'])
     if entry_fmt(e) == 'f3z':
         x = f3_dec(rom, e[0], e[0] + e[2])
         return (x[0], e[2]) if x else None
     if entry_fmt(e) == 'somlz':
-        return som_dec(rom, e[0])
+        return som_dec(rom, e[0], minsz=1)
     if entry_fmt(e) == 'fmlz':
         x = fm_decode(rom, e[0])
         return (x[0], x[1] - e[0]) if x else None
@@ -2284,6 +2654,13 @@ def unpack(rom, e):
 
 
 def pack(data, kind, meta):
+    m = meta or {}
+    if kind in ('tomgs', 'tsp') and m.get('n', m.get('tiles', 0) * 32) and len(data) != m.get('n', m.get('tiles', 0) * 32):
+        raise ValueError('Розмір даних має лишитися %d байтів.' % m.get('n', m.get('tiles', 0) * 32))
+    if kind == 'tomgs':
+        return tom_enc(data, m['h'])
+    if kind == 'tsp':
+        return tsp_enc(data, m.get('clen'))
     if kind == 'f3z':
         m = meta or {}
         if m.get('n') is not None and len(data) != m['n']:
@@ -2305,4 +2682,5 @@ def pack(data, kind, meta):
 
 
 BEHAVIORS = {'ct': SquareCTFmt, 'ff6': SquareFF6Fmt, 'smrpg': SquareSMRPGFmt, 'ff5': SquareFF5Fmt,
-             'fmlz': SquareFMFmt, 'fmtl': SquareFMFmt, 'somlz': SquareSoMFmt, 'f3z': SquareF3Fmt}
+             'fmlz': SquareFMFmt, 'fmtl': SquareFMFmt, 'somlz': SquareSoMFmt, 'f3z': SquareF3Fmt,
+             'tomgs': SquareToMFmt, 'tsp': SquareToMFmt}
