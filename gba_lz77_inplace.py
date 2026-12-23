@@ -1,12 +1,12 @@
 """Плагін Rozpack. GBA: LZ77 BIOS без вказівників (лише заміна на місці).
 Mario Kart: Super Circuit, GT Advance 3: Pro Concept Racing, Mario vs. Donkey Kong,
-Mega Man Battle Network, Boktai: The Sun Is in Your Hand.
+Mega Man Battle Network, Boktai: The Sun Is in Your Hand, Boktai 2: Solar Boy Django.
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'GBA: LZ77 без вказівників (Mario Kart SC, GT Advance 3, Mario vs. DK, Mega Man BN, Boktai)'
+NAME = 'GBA: LZ77 без вказівників (Mario Kart SC, GT Advance 3, Mario vs. DK, Mega Man BN, Boktai 1–2)'
 PLATFORMS = ('gba',)
 ORDER = 80
 FORMATS = {'iplz': 'GBA: LZ77 без вказівника (лише заміна на місці)'}
@@ -21,7 +21,7 @@ FORMATS = {'iplz': 'GBA: LZ77 без вказівника (лише заміна
 #  Mario vs. Donkey Kong — тайли, карти й спрайти рівнів у файлах тем: зсуви від заголовка файлу
 #    (стандартний пошук не знаходить нічого); тут беруться й карти з розміром, не кратним 32 (кратним 4);
 #  Mega Man Battle Network — графіка за зсувами у власних таблицях гри (розміри кратні 4);
-#  Boktai — дані рівнів і екранів у архівах, де файл шукають за номером (розміри кратні 4).
+#  Boktai 1–2 — дані рівнів і екранів у архівах, де файл шукають за номером (розміри кратні 4).
 #  Після знайденого блоку пошук іде далі одразу за ним, а якщо там не LZ77 — з адреси, кратної 4.
 #  Плагін шукає решту перебором (суворо перевірений LZ77, розмір кратний 32, без вказівника) і
 #  показує як 'iplz': розпакування й пакування — як у LZ77 BIOS, але лише заміна на місці.
@@ -35,6 +35,7 @@ _GAMES = (
     ((b'BM5E', b'BM5P', b'BM5J'), -1, 'гра знаходить блок за зсувом від заголовка файлу теми, а не за вказівником', True),
     ((b'AREE', b'AREP', b'AREJ'), -1, 'гра знаходить блок за зсувом у своїх таблицях, а не за вказівником', True),
     ((b'U3IE', b'U3IP', b'U3IJ'), -1, 'гра знаходить блок через свої архіви (за номером), а не за вказівником', True),
+    ((b'U32E', b'U32P', b'U32J'), -1, 'гра знаходить блок через свої архіви (за номером), а не за вказівником', True),
 )
 
 
