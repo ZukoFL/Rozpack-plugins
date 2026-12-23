@@ -233,7 +233,8 @@
   tose.py          Tose LZ (Dragon Warrior I & II, Dragon Warrior III, Dragon Warrior Monsters 1–2, GBC)
   torus.py         Torus Games: бітовий LZ (Duke Nukem, Spider-Man 2: The Sinister Six, The Lion King: Simba's Mighty Adventure, GBC)
   hudson.py        Hudson Soft: LZ з кільцем 256 байт (Pokémon Trading Card Game і Pokémon Card GB2, GBC): карти тайлів,
-                   прохідність карт, рамки й палітри SGB; Felix the Cat і Bomberman GB 3 (GB): тайли з масками рядків;
+                   прохідність карт, рамки й палітри SGB; Felix the Cat, Bomberman GB 3 і Wario Blast (GB): тайли з масками
+                   рядків (Wario Blast: 63 блоки; блоки зі списків у банку $0B переносяться лише в межах цього банку);
                    Super Bomberman 5 (SNES): повтори з кільця 256 байт (графіка й карти із записів);
                    Super Bomberman 3 (SNES): той самий формат — графіка із записів (можна переносити) і карти екранів
                    (ланцюжки шматків; переносити можна лише в межах їхнього банку 64 КБ);

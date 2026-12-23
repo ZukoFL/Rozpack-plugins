@@ -602,17 +602,25 @@ def _fx_records(r):
         while a >= 0:
             if a >= 3 and r[a - 3] == 0x21:
                 tab = r[a - 2] | r[a - 1] << 8
-                first = r[tab] | r[tab + 1] << 8 if tab + 2 <= 0x4000 else 0
-                if tab < first < 0x4000 and not (first - tab) % 2:
-                    for i in range((first - tab) // 2):
+                lim = r[tab] | r[tab + 1] << 8 if tab + 2 <= 0x4000 else 0
+                ptrs = []
+                if tab < lim < 0x4000:
+                    i = 0
+                    while tab + 2 * i + 1 < lim:
                         q = r[tab + 2 * i] | r[tab + 2 * i + 1] << 8
+                        if not tab < q < 0x4000:
+                            break
+                        lim = min(lim, q)
+                        ptrs.append(q)
+                        i += 1
+                    for q in ptrs:
                         while q < 0x3FFA and r[q] != 0xFF:
                             bk, sl, sh, _dl, _dh, c = r[q:q + 6]
                             res.append((q, bk, sl | sh << 8, c))
                             q += 6
             a = r.find(sig, a + 1, 0x4000)
     if res:
-        return res
+        return list(dict.fromkeys(res))
     # інші ігри (Bomberman GB 3): списки шукаємо напряму — слово в банку 0 указує на список, у якому
     # всі записи коректні (банк, джерело в $4000–$7FFF, куди у VRAM, тайли розпаковуються в межах банку)
     nb = len(r) // 0x4000
@@ -644,27 +652,94 @@ def _fx_records(r):
     return list(dict.fromkeys(res))
 
 
+_FX_LISTS5 = _re.compile(rb'\x87\x5f\x16\x00\xfa..\xf5\x3e(.)\xcd..\xcd..\x19\x2a\x66\x6f\x7e\xfe\xff', _re.S)
+
+
+def _fx_records5(r):
+    """Wario Blast: списки в одному банку (його задає код), записи по 5 байтів [джерело][куди][кількість].
+    [(позиція запису, банк, джерело, кількість)]"""
+    res = []
+    nb = len(r) // 0x4000
+    for m in _FX_LISTS5.finditer(r, 0, 0x4000):
+        bk = r[m.start(1)]
+        if not 0 < bk < nb:
+            continue
+        fn = m.start()
+        sig = bytes((0xCD, fn & 0xFF, fn >> 8))
+        a = r.find(sig, 0, 0x4000)
+        while a >= 0:
+            if a >= 3 and r[a - 3] == 0x21:
+                tab = r[a - 2] | r[a - 1] << 8
+                for i in range(64):
+                    if tab + 2 * i + 2 > 0x4000:
+                        break
+                    p = r[tab + 2 * i] | r[tab + 2 * i + 1] << 8
+                    if not 0x4000 <= p < 0x8000:
+                        break
+                    q = bk * 0x4000 + p - 0x4000
+                    lst = []
+                    while q + 5 <= (bk + 1) * 0x4000 and r[q] != 0xFF and len(lst) <= 64:
+                        sl, sh, dl, dh, c = r[q:q + 5]
+                        src, dst = sl | sh << 8, dl | dh << 8
+                        if not (0x4000 <= src < 0x8000 and 0x8000 <= dst < 0xA000 and c):
+                            lst = None
+                            break
+                        x = fx_decode(r, bk * 0x4000 + src - 0x4000, c)
+                        if not x or (x[1] - 1) // 0x4000 != bk:
+                            lst = None
+                            break
+                        lst.append((q, bk, src, c))
+                        q += 5
+                    if not lst or len(lst) > 64 or r[q] != 0xFF:
+                        break
+                    res += lst
+            a = r.find(sig, a + 1, 0x4000)
+    return list(dict.fromkeys(res))
+
+
 def fx_scan(rom):
     r = bytes(rom)
     if r.find(_FX_SIG) < 0:
         return []
     nb = len(r) // 0x4000
     blocks = {}
+    trunc = {}
+    for q, bk, src, c in _fx_records5(r):
+        o = bk * 0x4000 + src - 0x4000
+        b = blocks.setdefault(o, [0, set(), set()])
+        b[0] = max(b[0], c or 256)
+        b[2].add(q)
     for q, bk, src, c in _fx_records(r):
         if not (0 < bk < nb and 0x4000 <= src < 0x8000):
             continue
         o = bk * 0x4000 + src - 0x4000
         x = fx_decode(r, o, c)
-        if not x or (x[1] - 1) // 0x4000 != bk:
+        if not x:
             continue
-        b = blocks.setdefault(o, [0, set()])
+        if (x[1] - 1) // 0x4000 != bk:
+            # гра дочитує блок уже за межею банку (з $8000…): беремо лише тайли, що лежать у банку,
+            # і лише заміну на місці
+            dst = r[q + 3] | r[q + 4] << 8
+            k = 0
+            while k < (c or 256) and fx_decode(r, o, k + 1)[1] <= (bk + 1) * 0x4000:
+                k += 1
+            if 0x8000 <= dst < 0xA000 and k >= 16:
+                trunc[o] = max(trunc.get(o, 0), k)
+            continue
+        b = blocks.setdefault(o, [0, set(), set()])
         b[0] = max(b[0], c or 256)
         b[1].add(q)
+    for o, k in trunc.items():
+        if o not in blocks:
+            blocks[o] = [k, set(), set()]
     res = []
     for o in sorted(blocks):
-        c, refs = blocks[o]
+        c, refs, refs5 = blocks[o]
         x = fx_decode(r, o, c)
-        res.append([o, c * 16, x[1] - o, 'fxtl', {'n': c * 16, 'refs': tuple(sorted(refs))}])
+        m = {'n': c * 16, 'refs': tuple(sorted(refs))}
+        if refs5:
+            m['refs5'] = tuple(sorted(refs5))
+        res.append([o, c * 16, x[1] - o, 'fxtl', m])
     return res
 
 
@@ -675,7 +750,11 @@ class FxFmt(Fmt):
 
     def _refs(self, e):
         m = e[4] if len(e) > 4 and isinstance(e[4], dict) else {}
-        return list(m.get('refs', ()))
+        return list(m.get('refs', ())) + list(m.get('refs5', ()))
+
+    def _refs5(self, e):
+        m = e[4] if len(e) > 4 and isinstance(e[4], dict) else {}
+        return set(m.get('refs5', ()))
 
     def _shared(self, app, e):
         return any(x[0] != e[0] and x[3] == 'fxtl' and x[0] < e[0] + e[2] and e[0] < x[0] + x[2]
@@ -714,7 +793,8 @@ class FxFmt(Fmt):
         if not self._refs(e):
             return None
         n = len(dlg.blob())
-        for b in [e[0] // 0x4000] + list(range(1, len(app.rom) // 0x4000)):
+        banks = [e[0] // 0x4000] + ([] if self._refs5(e) else list(range(1, len(app.rom) // 0x4000)))
+        for b in banks:
             t = self._bank_free(app, b, n)
             if t is not None:
                 return t
@@ -722,7 +802,7 @@ class FxFmt(Fmt):
 
     def end_target(self, dlg):
         t = self.free_target(dlg)
-        if t is not None or not self._refs(dlg.entry):
+        if t is not None or not self._refs(dlg.entry) or self._refs5(dlg.entry):
             return t if t is not None else dlg.entry[0]
         return len(dlg.app.rom)
 
@@ -737,6 +817,8 @@ class FxFmt(Fmt):
         bk = tgt // 0x4000
         if bk == 0 or (tgt + n - 1) // 0x4000 != bk:
             return 'Блок має лежати в одному банку 1 і далі (не в банку 0).'
+        if self._refs5(e) and bk != e[0] // 0x4000:
+            return 'Банк цього блоку задає код гри — переносити його можна лише в межах банку $%02X.' % (e[0] // 0x4000)
         if bk > 0x1F:
             return 'MBC1: номер банку не більше $1F (512 КБ).'
         if tgt < e[0] + e[2] and e[0] < tgt + n:
@@ -775,8 +857,12 @@ class FxFmt(Fmt):
 
     def repoint(self, app, entry, target, ptrs):
         a = target % 0x4000 + 0x4000
+        r5 = self._refs5(entry)
         for p in ptrs:
-            app.rom[p:p + 3] = bytes((target // 0x4000, a & 0xFF, a >> 8))
+            if p in r5:
+                app.rom[p:p + 2] = bytes((a & 0xFF, a >> 8))
+            else:
+                app.rom[p:p + 3] = bytes((target // 0x4000, a & 0xFF, a >> 8))
         return len(ptrs)
 
 
