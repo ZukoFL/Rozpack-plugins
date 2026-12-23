@@ -295,7 +295,8 @@
   wolfteam.py      Wolf Team: LZSS з заголовком 81h/83h (Tales of Phantasia, Star Ocean, SNES): блоки за
                    заголовком; лише заміна на місці
   disney.py        Disney Interactive: бітовий LZ (Gargoyles, Mega Drive): графіка з описів рівнів і коду;
-                   блок можна переносити
+                   блок можна переносити; LZSS бітами (Donald in Maui Mallard, Mega Drive): графіка з описів
+                   рівнів, блок можна переносити
   gamerefuge.py    Game Refuge: LZSS з розміром (General Chaos, Mega Drive): графіка за адресами в коді;
                    блок можна переносити
   activision.py    Activision: байт-коди з повторами й арифметичними серіями (Pitfall: The Mayan Adventure,
