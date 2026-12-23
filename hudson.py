@@ -5,7 +5,7 @@
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Hudson Soft (Pokémon Trading Card Game 1–2, Felix the Cat, Bomberman GB 3, Super Bomberman, Super Bomberman 5, Super Adventure Island II)'
+NAME = 'Hudson Soft (Pokémon Trading Card Game 1–2, Felix the Cat, Bomberman GB 3, Super Bomberman, Super Bomberman 3, Super Bomberman 5, Super Adventure Island II)'
 PLATFORMS = ('gb', 'snes')
 ORDER = 82
 FORMATS = {'tcgmap': 'Hudson LZ: карта тайлів',
@@ -15,7 +15,8 @@ FORMATS = {'tcgmap': 'Hudson LZ: карта тайлів',
            'sbrl': 'Hudson: повтори з кільця 256 байт (Super Bomberman 5)',
            'hslz': 'Hudson LZSS (Super Adventure Island II)',
            'sbtu': 'Hudson: тайли групами з масками (Super Bomberman)',
-           'sbtm': 'Hudson: тайли групами з масками, з маркером (Super Bomberman)'}
+           'sbtm': 'Hudson: тайли групами з масками, з маркером (Super Bomberman)',
+           'sbch': 'Hudson: карти екранів (Super Bomberman 3)'}
 
 
 # =====================================================================
@@ -947,6 +948,194 @@ class SbFmt(Fmt):
 
 
 # =====================================================================
+#  Super Bomberman 3 (SNES): той самий потік, що й у Super Bomberman 5. Записи по 8 байтів
+#  [VRAM][розмір][адреса 3 байти][тип] — один масив; на нього вказує таблиця списків у коді.
+#  Карти екранів (sbch): таблиця 16-бітних адрес у банку; на кожній — ланцюжок шматків
+#  [ширина в байтах][висота][x][y][прапорець] + потік ширина·висота байтів (прапорець 0 — два потоки,
+#  два шари), ланцюжок закінчує байт 0. Розпаковане — потоки підряд; заголовки лишаються як були.
+# =====================================================================
+_SB3_LIST = _re.compile(rb'\xa9(.)\x85\x25\xc2\x20\xbf(..)(.)\x85\x23\x98\xc2\x10\x29\xff\x00\x0a\x0a\x0a\xa8\xb7\x23', _re.S)
+_SB3_CH = _re.compile(rb'\xbf(..)(.)\x85\x06\xe2\x20\xbf..\2\x85\x08\x68\xc2\x30\x29\xff\x00\x0a\xa8\xb7\x06\x85\x06', _re.S)
+
+
+def sb3_records(r):
+    m = _SB3_LIST.search(r, 0, 0x40000)
+    if not m:
+        return []
+    lb = m.group(1)[0]
+    tab = (m.group(3)[0] & 0x3F) << 16 | m.group(2)[0] | m.group(2)[1] << 8
+    starts = []
+    for k in range(64):
+        w = r[tab + 2 * k] | r[tab + 2 * k + 1] << 8
+        if w >= 0x8000:
+            starts.append((lb & 0x3F) << 16 | w)
+        elif w:
+            break
+    if not starts:
+        return []
+    o = min(starts)
+    recs = []
+    while o + 8 <= len(r):
+        sz = r[o + 2] | r[o + 3] << 8
+        bk = r[o + 6]
+        if bk < 0xC0 or not sz:
+            break
+        src = (bk & 0x3F) << 16 | r[o + 4] | r[o + 5] << 8
+        if src >= len(r):
+            break
+        if r[o + 7] < 0x80:
+            recs.append((o, src, sz))
+        o += 8
+    return recs
+
+
+def sb3_chain(r, p):
+    parts = []
+    q = p
+    for _ in range(64):
+        if q >= len(r):
+            return None
+        w = r[q]
+        if w == 0:
+            return parts, q + 1 - p
+        h = r[q + 1]
+        if not h or w & 1 or w > 0x80 or h > 0x40:
+            return None
+        hdr = bytes(r[q:q + 5])
+        q += 5
+        segs = []
+        for _k in range(2 if hdr[4] == 0 else 1):
+            x = sb_decode(r, q, w * h)
+            if not x:
+                return None
+            segs.append(x[0])
+            q += x[1]
+        parts.append((hdr, segs))
+    return None
+
+
+def sbch_decode(r, p):
+    x = sb3_chain(r, p)
+    if not x:
+        return None
+    return b''.join(b''.join(sg) for _h, sg in x[0]), x[1]
+
+
+def sbch_encode(data, meta):
+    d = bytes(data)
+    out = bytearray()
+    q = 0
+    for hdr in meta['hdrs']:
+        hdr = bytes(hdr)
+        out += hdr
+        n = hdr[0] * hdr[1]
+        for _k in range(2 if hdr[4] == 0 else 1):
+            seg = d[q:q + n]
+            if len(seg) != n:
+                raise ValueError('Розмір карти має лишитися %d байтів.' % meta['n'])
+            out += sb_encode(seg)
+            q += n
+    if q != len(d):
+        raise ValueError('Розмір карти має лишитися %d байтів.' % meta['n'])
+    out.append(0)
+    return bytes(out)
+
+
+def sb3_scan(rom):
+    r = bytes(rom)
+    if not snes_is_hirom(r) or not _SB_GET.search(r, 0, 0x10000):
+        return []
+    recs = sb3_records(r)
+    if not recs:
+        return []
+    res = {}
+    for p, src, sz in recs:
+        x = res.setdefault(src, [0, []])
+        x[0] = max(x[0], sz)
+        x[1].append(p)
+    out = []
+    starts = sorted(res)
+    for k, src in enumerate(starts):
+        n, ps = res[src]
+        x = sb_decode(r, src, n)
+        if not x:
+            continue
+        nx = starts[k + 1] if k + 1 < len(starts) else None
+        if nx is not None and src + x[1] > nx:
+            continue
+        out.append([src, n, x[1], 'sbrl', {'refs': tuple(ps), 'n': n}])
+    m = _SB3_CH.search(r, 0, 0x40000)
+    if m:
+        tb = (m.group(2)[0] & 0x3F) << 16 | m.group(1)[0] | m.group(1)[1] << 8
+        ch = {}
+        for k in range(32):
+            q = tb + 3 * k
+            if q + 3 > len(r):
+                break
+            if r[q + 2] < 0xC0 or r[q + 2] - 0xC0 >= len(r) >> 16:
+                continue
+            lst = (r[q + 2] & 0x3F) << 16 | r[q] | r[q + 1] << 8
+            w0 = r[lst] | r[lst + 1] << 8
+            if not w0 or w0 & 1 or w0 > 0x800:
+                continue
+            for i in range(w0 // 2):
+                pa = lst + 2 * i
+                o = (lst & 0xFF0000) | r[pa] | r[pa + 1] << 8
+                ch.setdefault(o, []).append(pa)
+        have = set(e[0] for e in out)
+        for o, ps in sorted(ch.items()):
+            if o in have:
+                continue
+            x = sb3_chain(r, o)
+            if not x or not x[0]:
+                continue
+            data = b''.join(b''.join(sg) for _h, sg in x[0])
+            out.append([o, len(data), x[1], 'sbch', {'refs': tuple(ps), 'hdrs': tuple(h for h, _s in x[0]),
+                                                      'n': len(data)}])
+    return sorted(out)
+
+
+class SbchFmt(Fmt):
+    """Super Bomberman 3: карти екранів; адреса — 16-бітна в банку списку, переносити можна в межах банку."""
+    WARN_BIGGER = True
+
+    def pointers(self, app, e):
+        return list(e[4]['refs'])
+
+    def bank_size(self, dlg):
+        return 0x10000
+
+    def target_problem(self, dlg, tgt):
+        if tgt >> 16 != dlg.entry[0] >> 16:
+            return ('Гра зберігає лише 16-бітну адресу: блок має лишитися в банку 0x%02X (зсуви 0x%X–0x%X).'
+                    % (0xC0 | dlg.entry[0] >> 16, dlg.entry[0] & 0xFF0000, (dlg.entry[0] & 0xFF0000) + 0xFFFF), True)
+        return None
+
+    def pack_for(self, rom, e, data):
+        return sbch_encode(data, e[4])
+
+    def repoint(self, app, entry, target, ptrs):
+        n = 0
+        for p in entry[4]['refs']:
+            if p not in ptrs:
+                continue
+            app.rom[p] = target & 0xFF
+            app.rom[p + 1] = target >> 8 & 0xFF
+            n += 1
+        return n
+
+    def reprobe(self, app, e):
+        x = sbch_decode(app.rom, e[0])
+        return [e[0], len(x[0]), x[1], 'sbch', e[4]] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        x = sbch_decode(app.rom, target)
+        return [[target, len(x[0]), x[1], 'sbch', entry[4]]] if x else []
+
+
+# =====================================================================
 #  Підключення до Rozpack
 # =====================================================================
 # =====================================================================
@@ -1395,7 +1584,7 @@ def detect(rom, platform):
 
 def scan_tables(rom, platform):
     if platform == 'snes':
-        return sb_scan(rom) + hs_scan(rom) + sbt_scan(rom)
+        return (sb_scan(rom) or sb3_scan(rom)) + hs_scan(rom) + sbt_scan(rom)
     return tcg_scan(rom) + fx_scan(rom) if platform == 'gb' else []
 
 
@@ -1417,6 +1606,8 @@ def unpack(rom, e):
         return hs_decode(rom, e[0])
     if e[3] == 'sbrl':
         return sb_decode(rom, e[0], e[1])
+    if e[3] == 'sbch':
+        return sbch_decode(rom, e[0])
     if e[3] == 'fxtl':
         r = fx_decode(rom, e[0], _size_of(rom, e) // 16)
         return (r[0], r[1] - e[0]) if r else None
@@ -1431,6 +1622,8 @@ def pack(data, kind, meta):
         return sbt_unit_encode(data)
     if kind == 'sbtm':
         return sbt_mark_encode(data, meta)
+    if kind == 'sbch':
+        return sbch_encode(data, meta)
     d = bytes(data)
     n = meta.get('n') if isinstance(meta, dict) else None
     if n:
@@ -1464,4 +1657,4 @@ def probe_block(rom, off, kind, max_size, strict):
     return (n, r[1] - off) if r else None
 
 
-BEHAVIORS = {'tcgmap': TcgFmt, 'tcgprm': TcgFmt, 'tcgsgb': TcgFmt, 'fxtl': FxFmt, 'sbrl': SbFmt, 'hslz': HsFmt, 'sbtu': SbtFmt, 'sbtm': SbtFmt}
+BEHAVIORS = {'tcgmap': TcgFmt, 'tcgprm': TcgFmt, 'tcgsgb': TcgFmt, 'fxtl': FxFmt, 'sbrl': SbFmt, 'hslz': HsFmt, 'sbtu': SbtFmt, 'sbtm': SbtFmt, 'sbch': SbchFmt}

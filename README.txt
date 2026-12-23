@@ -219,6 +219,8 @@
   hudson.py        Hudson Soft: LZ з кільцем 256 байт (Pokémon Trading Card Game і Pokémon Card GB2, GBC): карти тайлів,
                    прохідність карт, рамки й палітри SGB; Felix the Cat і Bomberman GB 3 (GB): тайли з масками рядків;
                    Super Bomberman 5 (SNES): повтори з кільця 256 байт (графіка й карти із записів);
+                   Super Bomberman 3 (SNES): той самий формат — графіка із записів (можна переносити) і карти екранів
+                   (ланцюжки шматків; переносити можна лише в межах їхнього банку 64 КБ);
                    LZSS з кільцем 4 КБ Super Adventure Island II (SNES);
                    Super Bomberman (SNES): тайли групами по 8 байтів з масками повторів
   prince_of_persia.py  Prince of Persia (GB і GBC): тайли й спрайти (повтор рядків), розкладки рівнів (RLE)
