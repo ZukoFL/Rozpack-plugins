@@ -69,7 +69,8 @@
   zelda_lttp_gba.py The Legend of Zelda: A Link to the Past & Four Swords (GBA): LZ77 за зсувом від двох баз даних
                    (записи груп графіки, таблиці зсувів); блок можна переносити — посилання переписуються
   gba_lz77_unaligned.py LZ77 із невирівняними вказівниками (і з розміром, не кратним 32): Naruto: Ninja
-                   Council 2, Final Fight One (GBA)
+                   Council 2, Final Fight One (GBA); RLE за невирівняними адресами — Mortal Kombat: Tournament
+                   Edition (64 блоки: меню, екран імені, шрифти); блоки можна переносити
   final_fight_one.py Final Fight One (GBA): власне LZ фонів і зображень (52 блоки); блок можна переносити
   ace_attorney_gba.py Gyakuten Saiban (GBA): фони сцен шматками LZ77 за таблицею зсувів (1100 шматків; 2–10-й
                    можна переносити, перший — лише на місці) і LZ77 карт із розміром, не кратним 32
