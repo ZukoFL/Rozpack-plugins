@@ -192,6 +192,8 @@
                    (8 біт на піксель: дивитися в режимі GBA 8bpp, ширина = ширина спрайта / 8 тайлів; кольори 0…223;
                    кадр переноситься — Rozpack перепише вказівник; на місці — лише якщо інші кадри не беруть із нього повтори);
                    Mario Tennis і Mario Golf (GBC, LZSS: тайли й карти; лише заміна на місці)
+                   Shining Force II (MD): стиснення basic — графіка (переносити можна лише у вільне місце в межах 2 МБ:
+                   вище — пам'ять збережень)
   clockwork.py     Clockwork Tortoise LZ (The Adventures of Batman & Robin, MD)
   arcsys.py        Arc System Works, тайли (Battletoads, MD)
   ancient.py       Ancient LZ, байтовий і бітовий (Beyond Oasis, MD); байтовий — Streets of Rage 2 (MD)

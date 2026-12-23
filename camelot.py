@@ -1,16 +1,16 @@
 # -*- coding: utf-8 -*-
 """Плагін Rozpack. Camelot: Golden Sun і Golden Sun: The Lost Age (GBA) — формати 0, 1, 2 і архів спрайтів;
-кадри спрайтів обох частин; Mario Tennis і Mario Golf (GBC) — LZSS.
+кадри спрайтів обох частин; Shining Force II (Mega Drive) — стиснення basic; Mario Tennis і Mario Golf (GBC) — LZSS.
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Camelot (Golden Sun, Mario Tennis GBC, Mario Golf GBC)'
-PLATFORMS = ('gba', 'nds', 'gb')
+NAME = 'Camelot (Golden Sun, Shining Force II, Mario Tennis GBC, Mario Golf GBC)'
+PLATFORMS = ('gba', 'nds', 'gb', 'md')
 ORDER = 80
 FORMATS = {'gsun': 'Camelot LZ', 'gslh': 'Camelot, архів спрайтів', 'gscn': 'Camelot LZ у файлі-контейнері', 'cmlz': 'Camelot LZSS (Mario Tennis GBC)',
-           'cmgolf': 'Camelot LZSS (Mario Golf GBC)', 'gssp': 'Golden Sun, кадри спрайтів'}
+           'cmgolf': 'Camelot LZSS (Mario Golf GBC)', 'gssp': 'Golden Sun, кадри спрайтів', 'sfbc': 'Shining Force II (MD), стиснення basic'}
 
 
 # ---------------------------------------------------------------------------
@@ -740,6 +740,276 @@ class GSSpriteFmt(Fmt):
 
 
 # =====================================================================
+#  Shining Force II (Mega Drive): стиснення «basic». Потік бітів зі слів (старший біт першим), без заголовка.
+#  Групи по 16 елементів: спершу маска (4 півбайти: 0 — «0», 10x — 1 << x, 110 — 4, 1110 — 8, 1111 + 4 біти — як є),
+#  біт 0 — слово з 4 півбайтів через список «перемістити на початок» (16 значень, спершу 0…15):
+#  00/01 — позиції 0/1, 10x — 2/3, 110 — 4, 111 + 2 біти (0…2 → 5…7; 3 — ще 2 біти: 8…10; 3 — ще 2: 11…13; 3 — ще біт: 14/15);
+#  біт 1 — повтор: 11 біт відстані в словах (0 — кінець), довжина 2, далі «1» — кінець, «01» — ще 1, «00» — ще 2 і далі.
+#  Блоки — за 32-бітними вказівниками; одразу за 2 МБ ROM — пам'ять збережень, тож ROM не збільшується.
+# =====================================================================
+_SFB_SIG = bytes.fromhex('2afc000400052afc000600072afc00080009')
+
+
+class _SFBits:
+    __slots__ = ('r', 'p', 'acc', 'n')
+
+    def __init__(self, r, p):
+        self.r, self.p, self.acc, self.n = r, p, 0, 0
+
+    def get(self, k):
+        v = 0
+        for _ in range(k):
+            if not self.n:
+                self.acc = self.r[self.p] << 8 | self.r[self.p + 1]
+                self.p += 2
+                self.n = 16
+            self.n -= 1
+            v = (v << 1) | ((self.acc >> self.n) & 1)
+        return v
+
+
+def sfb_decode(r, o, maxo=0x10000):
+    if o & 1 or o < 0:
+        return None
+    b = _SFBits(r, o)
+    mtf = list(range(16))
+    out = []
+    try:
+        while True:
+            m = 0
+            for _ in range(4):
+                if not b.get(1):
+                    nib = 0
+                elif not b.get(1):
+                    nib = 1 << b.get(1)
+                elif not b.get(1):
+                    nib = 4
+                elif not b.get(1):
+                    nib = 8
+                else:
+                    nib = b.get(4)
+                m = (m << 4) | nib
+            for k in range(16):
+                if not (m >> (15 - k)) & 1:
+                    w = 0
+                    for _ in range(4):
+                        if not b.get(1):
+                            i = b.get(1)
+                        elif not b.get(1):
+                            i = 2 + b.get(1)
+                        elif not b.get(1):
+                            i = 4
+                        else:
+                            v = b.get(2)
+                            if v < 3:
+                                i = 5 + v
+                            else:
+                                v = b.get(2)
+                                if v < 3:
+                                    i = 8 + v
+                                else:
+                                    v = b.get(2)
+                                    i = 11 + v if v < 3 else 14 + b.get(1)
+                        x = mtf.pop(i)
+                        mtf.insert(0, x)
+                        w = (w << 4) | x
+                    out.append(w)
+                else:
+                    d = b.get(11)
+                    if not d:
+                        return b''.join(x.to_bytes(2, 'big') for x in out), b.p - o
+                    if d > len(out):
+                        return None
+                    L = 2
+                    while True:
+                        if b.get(1):
+                            break
+                        if b.get(1):
+                            L += 1
+                            break
+                        L += 2
+                        if L > 0x8000:
+                            return None
+                    for _ in range(L):
+                        out.append(out[-d])
+                if len(out) * 2 > maxo:
+                    return None
+    except IndexError:
+        return None
+
+
+class _SFWriter:
+    def __init__(self):
+        self.out = bytearray()
+        self.acc = self.n = 0
+
+    def put(self, v, k):
+        for i in range(k - 1, -1, -1):
+            self.acc = (self.acc << 1) | ((v >> i) & 1)
+            self.n += 1
+            if self.n == 16:
+                self.out += self.acc.to_bytes(2, 'big')
+                self.acc = self.n = 0
+
+    def done(self):
+        if self.n:
+            self.out += (self.acc << (16 - self.n)).to_bytes(2, 'big')
+        return bytes(self.out)
+
+
+_SFB_MASK = {0: (0, 1), 1: (0b100, 3), 2: (0b101, 3), 4: (0b110, 3), 8: (0b1110, 4)}
+
+
+def _sfb_nib(i):
+    if i < 2:
+        return i, 2
+    if i < 4:
+        return 0b100 | (i - 2), 3
+    if i == 4:
+        return 0b110, 3
+    if i < 8:
+        return (0b111 << 2) | (i - 5), 5
+    if i < 11:
+        return (0b11111 << 2) | (i - 8), 7
+    if i < 14:
+        return (0b1111111 << 2) | (i - 11), 9
+    return (0b111111111 << 1) | (i - 14), 10
+
+
+def sfb_encode(data):
+    d = bytes(data)
+    if not d or len(d) & 1:
+        raise ValueError('Розмір даних має бути парним і ненульовим.')
+    w = [d[i] << 8 | d[i + 1] for i in range(0, len(d), 2)]
+    n = len(w)
+    heads = {}
+    toks = []
+    i = 0
+    while i < n:
+        bl = bd = 0
+        if i + 1 < n:
+            c = 0
+            for s in reversed(heads.get((w[i], w[i + 1]), ())):
+                if i - s > 2047 or c > 128:
+                    break
+                c += 1
+                L = 2
+                while i + L < n and w[s + L] == w[i + L]:
+                    L += 1
+                if L > bl:
+                    bl, bd = L, i - s
+        step = bl if bl >= 2 else 1
+        for k in range(step):
+            if i + k + 1 < n:
+                heads.setdefault((w[i + k], w[i + k + 1]), []).append(i + k)
+        toks.append(('m', bd, bl) if bl >= 2 else ('l', w[i]))
+        i += step
+    toks.append(('e',))
+    b = _SFWriter()
+    mtf = list(range(16))
+    for g in range(0, len(toks), 16):
+        grp = toks[g:g + 16]
+        m = 0
+        for k, t in enumerate(grp):
+            if t[0] != 'l':
+                m |= 1 << (15 - k)
+        for sh in (12, 8, 4, 0):
+            nib = (m >> sh) & 15
+            if nib in _SFB_MASK:
+                b.put(*_SFB_MASK[nib])
+            else:
+                b.put(0b1111, 4)
+                b.put(nib, 4)
+        for t in grp:
+            if t[0] == 'l':
+                for sh in (12, 8, 4, 0):
+                    x = (t[1] >> sh) & 15
+                    idx = mtf.index(x)
+                    b.put(*_sfb_nib(idx))
+                    mtf.pop(idx)
+                    mtf.insert(0, x)
+            elif t[0] == 'm':
+                b.put(t[1], 11)
+                k2, extra = divmod(t[2] - 2, 2)
+                b.put(0, 2 * k2)
+                if extra:
+                    b.put(1, 2)
+                else:
+                    b.put(1, 1)
+            else:
+                b.put(0, 11)
+    return b.done()
+
+
+def sfb_scan(rom):
+    r = bytes(rom)
+    n = len(r)
+    if r.find(_SFB_SIG) < 0:
+        return []
+    refs = {}
+    for st in (0, 2):
+        a = array('I')
+        a.frombytes(r[st:st + ((n - st) & ~3)])
+        if sys.byteorder == 'little':
+            a.byteswap()
+        for k, w in enumerate(a):
+            if 0x200 <= w < n and not w & 1:
+                refs.setdefault(w, []).append(st + 4 * k)
+    found = {}
+    lea = {0x41F9, 0x43F9, 0x45F9, 0x47F9, 0x49F9, 0x4BF9, 0x4DF9, 0x203C, 0x223C, 0x243C, 0x263C, 0x283C, 0x2A3C}
+    for p, rs in refs.items():
+        # у коді (перші 64 КБ) збіги з адресою випадкові — рахуємо лише LEA / MOVE.L #адреса
+        rs = [q for q in rs if q >= 0x10000 or (q >= 2 and (r[q - 2] << 8 | r[q - 1]) in lea)]
+        if not rs:
+            continue
+        x = sfb_decode(r, p)
+        # короткі «блоки» трапляються випадково в коді — беремо від 512 байтів
+        if x and len(x[0]) >= 512 and x[1] < len(x[0]):
+            found[p] = [p, len(x[0]), x[1], 'sfbc', {'refs': tuple(rs)}]
+    res = []
+    last = 0
+    for p in sorted(found):
+        if p < last:
+            continue
+        res.append(found[p])
+        last = p + found[p][2]
+    return res
+
+
+class SFBFmt(Fmt):
+    """Shining Force II: 32-бітні вказівники — Rozpack переписує їх; ROM не можна збільшувати."""
+    WARN_BIGGER = True
+
+    def pointers(self, app, e):
+        a = e[0].to_bytes(4, 'big')
+        return [p for p in e[4].get('refs', ()) if bytes(app.rom[p:p + 4]) == a]
+
+    def rom_limit(self, dlg):
+        return 0x200000, "2 МБ (вище — пам'ять збережень гри)"
+
+    def target_problem(self, dlg, tgt):
+        if tgt & 1:
+            return ('Блок має починатися з парної адреси.', True)
+        if tgt != dlg.entry[0] and not self.pointers(dlg.app, dlg.entry):
+            return ('Вказівника на блок не знайдено: замінити можна лише на тому ж місці.', True)
+        return None
+
+    def reprobe(self, app, e):
+        x = sfb_decode(app.rom, e[0])
+        return [e[0], len(x[0]), x[1], 'sfbc', e[4]] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        x = sfb_decode(app.rom, target)
+        if not x:
+            return []
+        m = dict(entry[4] or {})
+        m['refs'] = tuple(ptrs or m.get('refs', ()))
+        return [[target, len(x[0]), x[1], 'sfbc', m]]
+
+
+# =====================================================================
 #  Підключення до Rozpack
 # =====================================================================
 
@@ -1143,6 +1413,8 @@ class MGFmt(Fmt):
 
 
 def scan_tables(rom, platform):
+    if platform == 'md':
+        return sfb_scan(rom)
     if platform == 'gb':
         return cm_scan(rom) + mg_scan(rom)
     g = gsun_scan(rom)
@@ -1150,6 +1422,8 @@ def scan_tables(rom, platform):
 
 
 def unpack(rom, e):
+    if e[3] == 'sfbc':
+        return sfb_decode(rom, e[0])
     if e[3] == 'gssp':
         m = e[4]
         x = gssp_frame(rom, e[0], m['w'], m['h'], m['hdr'])
@@ -1163,6 +1437,8 @@ def unpack(rom, e):
 
 
 def pack(data, kind, meta):
+    if kind == 'sfbc':
+        return sfb_encode(data)
     if kind == 'gssp':
         return gssp_encode(data, meta)
     if kind == 'cmlz':
@@ -1175,4 +1451,4 @@ def pack(data, kind, meta):
     return gsun_compress(data, kind, meta)
 
 
-BEHAVIORS = {'gslh': CamelotArcFmt, 'gscn': CamelotArcFmt, 'cmlz': CamelotGBFmt, 'cmgolf': MGFmt, 'gssp': GSSpriteFmt}
+BEHAVIORS = {'gslh': CamelotArcFmt, 'gscn': CamelotArcFmt, 'cmlz': CamelotGBFmt, 'cmgolf': MGFmt, 'gssp': GSSpriteFmt, 'sfbc': SFBFmt}
