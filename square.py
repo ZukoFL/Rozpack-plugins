@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """Плагін Rozpack. Square: Square LZ (Chrono Trigger), Square LZSS (Final Fantasy III/VI, Final Fantasy V),
-LZ і тайловий кодек Front Mission.
+LZ і тайловий кодек Front Mission, LZ Secret of Mana.
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
@@ -10,7 +10,8 @@ NAME = 'Square'
 PLATFORMS = ('snes',)
 ORDER = 35
 FORMATS = {'ct': 'Square LZ', 'ff6': 'Square LZSS (FF6)', 'smrpg': 'Square (Super Mario RPG)', 'ff5': 'Square LZSS (FF5)',
-           'fmlz': 'Square LZ (Front Mission)', 'fmtl': 'Square тайли (Front Mission)'}
+           'fmlz': 'Square LZ (Front Mission)', 'fmtl': 'Square тайли (Front Mission)',
+           'somlz': 'Square LZ (Secret of Mana)'}
 
 
 # ---- Square LZ (Chrono Trigger)
@@ -1900,18 +1901,199 @@ class SquareFMFmt(Fmt):
 
 
 # =====================================================================
+#  Secret of Mana: LZ. Заголовок [тип, u16 LE 0–5][розмір, u16 BE]; команди: c < 80h — c+1 байтів як є;
+#  c ≥ 80h, b — копія з відстані ((c−80h) & маска)·256 + b + 1, довжина (c−80h) / (маска+1) + 3;
+#  маска за типом: 1F, 0F, 07, 03, 01, 00 (довші посилання — коротші довжини). Розпаковувач ($C1:4C30)
+#  читає джерело 16-бітним індексом у межах банку, тому блок не може перетинати межу банку HiROM.
+#  Адреси: таблиця наборів графіки (записи по 8 байтів [банк][адреса]…, береться з LDA long,X у коді)
+#  і код перед викликом розпаковувача (LDX #адреса + банк у A).
+# =====================================================================
+_SOM_MASK={0:0x1f,1:0x0f,2:0x07,3:0x03,4:0x01,5:0x00}
+def som_dec(r,o,maxsz=0x10000):
+    if o+4>len(r) or r[o+1]!=0 or r[o]>5: return None
+    m=_SOM_MASK[r[o]]; size=r[o+2]<<8|r[o+3]
+    if not 16<=size<=maxsz: return None
+    p=o+4; out=bytearray()
+    try:
+        while len(out)<size:
+            b=r[p]
+            if b<0x80:
+                out+=r[p+1:p+2+b]; p+=b+2
+                if p>len(r): return None
+            else:
+                b2=r[p+1]; p+=2
+                off=((b-0x80)&m)*256+b2+1; L=(b-0x80)//(m+1)+3
+                s=len(out)-off
+                if s<0: return None
+                for k in range(L): out.append(out[s+k])
+    except IndexError: return None
+    if len(out)!=size: return None
+    return bytes(out),p-o
+
+def som_enc_t(d,t):
+    m=_SOM_MASK[t]; mb=m.bit_length(); maxoff=(m+1)*256; maxlen=(0x7f//(m+1))+3
+    n=len(d); INF=1<<40
+    heads={}; prev=[-1]*n; best=[None]*n
+    for i in range(n):
+        if i+3<=n:
+            k=d[i:i+3]; j=heads.get(k,-1); bl=0; bo=0; steps=0
+            lim=min(maxlen,n-i)
+            while j>=0 and i-j<=maxoff and steps<512:
+                if bl<3 or (d[j+bl]==d[i+bl] if bl<lim else False) or bl>=lim:
+                    L=3
+                    while L<lim and d[j+L]==d[i+L]: L+=1
+                    if L>bl: bl,bo=L,i-j
+                    if L==lim: break
+                j=prev[j]; steps+=1
+            best[i]=(bl,bo)
+            prev[i]=heads.get(k,-1); heads[k]=i
+    C=[INF]*(n+1); H=[None]*(n+1); C[n]=0
+    for i in range(n-1,-1,-1):
+        c=INF; h=None
+        for L in range(1,min(128,n-i)+1):
+            v=1+L+C[i+L]
+            if v<c: c=v; h=('l',L)
+        if best[i] and best[i][0]>=3:
+            bl,bo=best[i]
+            for L in range(3,bl+1):
+                v=2+C[i+L]
+                if v<c: c=v; h=('m',L,bo)
+        C[i]=c; H[i]=h
+    out=bytearray([t,0,n>>8,n&255]); i=0
+    while i<n:
+        h=H[i]
+        if h[0]=='l': L=h[1]; out.append(L-1); out+=d[i:i+L]
+        else:
+            L,o=h[1],h[2]; v=o-1
+            out+=bytes([0x80+(L-3)*(m+1)+(v>>8), v&255])
+        i+=h[1]
+    return bytes(out)
+
+def som_enc(data):
+    d=bytes(data)
+    return min((som_enc_t(d,t) for t in range(6)),key=len)
+
+
+_SOM_SIG = _re.compile(rb'\x4a\x4a\x4a\x4a\x4a\x18\x69\x02\x85\x01\xc2\x20\x98\x38\xe5\x03\xda\xaa\xa5\x01\x54', _re.S)
+_SOM_ENTRY = _re.compile(rb'\x0b\x08\xc2\x30\x48\x3b\x38\xe9\x31\x00\x5b\x1b', _re.S)
+_SOM_TAB = _re.compile(rb'\xbf(..)([\xc0-\xff])\x85\x95\x85\x9d', _re.S)
+
+
+def som_scan(rom):
+    r = bytes(rom)
+    hdr = snes_copier_header(r)
+    if not _SOM_SIG.search(r) or hdr:
+        return []
+    m = _SOM_ENTRY.search(r)
+    if not m:
+        return []
+    ent = m.start()
+    bank = ent & 0xFF0000
+    calls = []
+    jsr = bytes((0x20, ent & 0xFF, (ent >> 8) & 0xFF))
+    for c in _re.finditer(_re.escape(jsr), r[bank:bank + 0x10000]):
+        calls.append(bank + c.start())
+        if r[bank + c.start() + 3] == 0x6B:                # заглушка JSR + RTL у таблиці переходів
+            st = bank + c.start()
+            jsl = bytes((0x22, st & 0xFF, (st >> 8) & 0xFF, 0xC0 | (st >> 16)))
+            calls += [x.start() for x in _re.finditer(_re.escape(jsl), r)]
+    refs = {}
+    for c in calls:
+        w = r[max(0, c - 24):c]
+        base = c - len(w)
+        xi = w.rfind(b'\xa2')
+        while xi >= 0 and xi + 3 > len(w):
+            xi = w.rfind(b'\xa2', 0, xi)
+        bi = max(w.rfind(b'\xeb\xa9'), w.rfind(b'\xeb\x09'))
+        if xi < 0 or bi < 0:
+            continue
+        bk = w[bi + 2]
+        if bk < 0xC0:
+            continue
+        o = ((bk & 0x3F) << 16) | w[xi + 1] | w[xi + 2] << 8
+        refs.setdefault(o, []).append(('c', base + xi + 1, base + bi + 2))
+    for t in _SOM_TAB.finditer(r):
+        tb = ((t.group(2)[0] & 0x3F) << 16) | t.group(1)[0] | t.group(1)[1] << 8
+        for k in range(128):
+            e = tb + 8 * k
+            if e + 8 > len(r):
+                break
+            bk, hi = r[e], r[e + 1]
+            if bk < 0xC0 or hi not in (0x00, 0x7E, 0x7F):
+                break
+            o = ((bk & 0x3F) << 16) | r[e + 2] | r[e + 3] << 8
+            if ('t', e + 2, e) not in refs.get(o, ()):
+                refs.setdefault(o, []).append(('t', e + 2, e))
+    res = []
+    for o in sorted(refs):
+        x = som_dec(r, o)
+        if not x or x[1] > len(x[0]) + len(x[0]) // 8 + 16:
+            continue
+        if (o & 0xFFFF) + x[1] > 0x10000:
+            continue
+        res.append([o, len(x[0]), x[1], 'somlz', {'refs': tuple(refs[o])}])
+    return res
+
+
+class SquareSoMFmt(Fmt):
+    """Secret of Mana: адреси в таблиці наборів графіки і в коді; блок не може перетинати межу банку (64 КБ)."""
+    SNES_POINTERS = True
+    WARN_BIGGER = True
+
+    def _refs(self, e):
+        return e[4]['refs'] if len(e) > 4 and isinstance(e[4], dict) else ()
+
+    def pointers(self, app, e):
+        return [x[1] for x in self._refs(e)]
+
+    def bank_size(self, dlg):
+        return 0x10000
+
+    def pack_for(self, rom, e, data):
+        return som_enc(data)
+
+    def target_problem(self, dlg, tgt):
+        if tgt != dlg.entry[0] and not self._refs(dlg.entry):
+            return ('Вказівника на блок не знайдено: замінити можна лише на тому ж місці.', True)
+        return None
+
+    def repoint(self, app, entry, target, ptrs):
+        n = 0
+        for k, p, q in self._refs(entry):
+            if p not in ptrs:
+                continue
+            app.rom[p] = target & 0xFF
+            app.rom[p + 1] = (target >> 8) & 0xFF
+            app.rom[q] = 0xC0 | (target >> 16)
+            n += 1
+        return n
+
+    def reprobe(self, app, e):
+        x = som_dec(app.rom, e[0])
+        return [e[0], len(x[0]), x[1], 'somlz', e[4]] if x else None
+
+    REPROBE_KEEP_OFF = False
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        x = som_dec(app.rom, target)
+        return [[target, len(x[0]), x[1], 'somlz', entry[4]]] if x else []
+
+
+# =====================================================================
 #  Підключення до Rozpack
 # =====================================================================
 def scan_tables(rom, platform):
     if platform != 'snes':
         return []
-    return fm_scan(rom)
+    return fm_scan(rom) or som_scan(rom)
 
 
 def scan_full(rom, platform, opt):
     if platform != 'snes':
         return []
-    if fm_table(rom) is not None:
+    if fm_table(rom) is not None or _SOM_SIG.search(bytes(rom)):
         return []
     if ff6_decoder(rom) is not None:
         return ff6_scan(rom)
@@ -1925,6 +2107,8 @@ def scan_full(rom, platform, opt):
 
 
 def unpack(rom, e):
+    if entry_fmt(e) == 'somlz':
+        return som_dec(rom, e[0])
     if entry_fmt(e) == 'fmlz':
         x = fm_decode(rom, e[0])
         return (x[0], x[1] - e[0]) if x else None
@@ -1941,6 +2125,8 @@ def unpack(rom, e):
 
 
 def pack(data, kind, meta):
+    if kind == 'somlz':
+        return som_enc(data)
     if kind == 'fmlz':
         return fm_encode(data)
     if kind == 'fmtl':
@@ -1955,4 +2141,4 @@ def pack(data, kind, meta):
 
 
 BEHAVIORS = {'ct': SquareCTFmt, 'ff6': SquareFF6Fmt, 'smrpg': SquareSMRPGFmt, 'ff5': SquareFF5Fmt,
-             'fmlz': SquareFMFmt, 'fmtl': SquareFMFmt}
+             'fmlz': SquareFMFmt, 'fmtl': SquareFMFmt, 'somlz': SquareSoMFmt}

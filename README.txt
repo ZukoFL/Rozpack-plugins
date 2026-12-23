@@ -153,6 +153,7 @@
                    рівні Super Mario Land 2, LZSS Donkey Kong (GB, 1994), LZSS Game & Watch Gallery (GB), Game & Watch Gallery 2 і 3 (GBC)
   square.py        Chrono Trigger; Square LZSS (Final Fantasy III US / VI, Final Fantasy V); архіви Super Mario RPG
                    Front Mission (SNES): LZ і тайловий кодек (6 режимів) з таблиці ресурсів; блоки можна переносити
+                   Secret of Mana (SNES): LZ, набори графіки з таблиці і з коду; блоки можна переносити в межах банку
   midway.py        Ultimate Mortal Kombat 3, Virtual Bart (MD: тайли й карти; пакувальник уміє всі три режими)
   treasure.py      Treasure LZ і Treasure Tiles (MD);
                    Alien Soldier (MD): блоки зі списків завантаження, LZ шматками по 1 КБ; переносити
@@ -262,6 +263,8 @@
                    розкладки вікон і екранів (тайли в цих іграх не стиснені); адреси з таблиць гри
   pocketstudios.py Pocket Studios: Alone in the Dark: The New Nightmare (GBC): бітовий LZ (заставки, вікна)
                    і словниковий формат (фони кімнат, портрети); лише заміна на місці
+  delphine.py      Delphine RLE (Flashback, SNES): набори тайлів у контейнерах (заставки, інтерфейс);
+                   лише заміна на місці
   hotgen.py        HotGen: LZ Star Wars Episode I: Obi-Wan's Adventures (GBC): рівні (карта + тайли),
                    кімнати, графіка з коду; лише заміна на місці
   jaleco.py        Jaleco: LZSS Brawl Brothers (SNES): графіка й дані з коду та суміжні блоки; лише заміна на місці
