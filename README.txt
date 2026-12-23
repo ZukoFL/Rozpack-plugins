@@ -55,7 +55,8 @@
                    TMNT 2: Battle Nexus, Batman Begins, Spider-Man: Mysterio's Menace, Spider-Man 3 (GBA)
   gba_lz77_inplace.py LZ77 без вказівників (тайли, карти, фони, спрайти): Mario Kart: Super Circuit,
                    GT Advance 3: Pro Concept Racing, Mario vs. Donkey Kong, Mega Man Battle Network,
-                   Boktai 1–2 (GBA; у Boktai 2 — 495 карт рівнів і екранів); лише заміна на місці
+                   Boktai 1–2 (GBA; у Boktai 2 — 495 карт рівнів і екранів), The King of Fighters EX2 (3920 кадрів
+                   спрайтів бійців); лише заміна на місці
   tmnt_gba.py      Teenage Mutant Ninja Turtles (GBA, Konami 2003): LZ77-карти екранів із заголовком [ширина][висота]
                    (розмір не кратний 32, напр. 1204, 1284, 2052)
   magic_pockets.py Magic Pockets (GBA; раніше baldurs_gate.py — старий файл видаліть).
