@@ -9,7 +9,7 @@ API = 1
 NAME = 'Camelot (Golden Sun, Mario Tennis GBC, Mario Golf GBC)'
 PLATFORMS = ('gba', 'nds', 'gb')
 ORDER = 80
-FORMATS = {'gsun': 'Camelot LZ', 'gslh': 'Camelot, архів спрайтів', 'cmlz': 'Camelot LZSS (Mario Tennis GBC)',
+FORMATS = {'gsun': 'Camelot LZ', 'gslh': 'Camelot, архів спрайтів', 'gscn': 'Camelot LZ у файлі-контейнері', 'cmlz': 'Camelot LZSS (Mario Tennis GBC)',
            'cmgolf': 'Camelot LZSS (Mario Golf GBC)'}
 
 
@@ -412,6 +412,35 @@ def gsun_scan(rom):
         if len(got) >= max(2, len(set(offs)) * 4 // 5):
             for e in got:
                 found[e[0]] = e
+    # контейнери: файл із заголовком, де 32-бітні зсуви (від початку файлу) вказують на стиснені шматки
+    for t in raw:
+        if any(t <= x < nxt[t] for x in found):
+            continue
+        size = nxt[t] - t
+        offs = []
+        for k in range(min(64, size // 4)):
+            v = int.from_bytes(rom[t + 4 * k:t + 4 * k + 4], 'little')
+            if 16 <= v < size and v not in offs:
+                offs.append(v)
+        got = []
+        for v in sorted(offs):
+            q = t + v
+            if rom[q] > 2:
+                continue
+            r = gsun_stream(rom, q)
+            if r and r[1] <= nxt[t] and len(r[0]) >= 2:
+                got.append([q, len(r[0]), r[1] - q, 'gscn', {'f': rom[q], 'cont': t}])
+        got = [e for e in got if True]
+        ok = []
+        last = 0
+        for e in got:
+            if e[0] >= last:
+                ok.append(e)
+                last = e[0] + e[2]
+        if ok and sum(e[1] for e in ok) >= 256 and len(ok) * 2 >= len(got):
+            for e in ok:
+                if e[1] >= 16:
+                    found[e[0]] = e
     # інші вказівники на стиснені дані (поза таблицею файлів)
     a = array('I')
     a.frombytes(rom[:n & ~3])
@@ -447,6 +476,8 @@ class CamelotArcFmt(Fmt):
         return True
 
     def in_place_why(self, dlg):
+        if entry_fmt(dlg.entry) == 'gscn':
+            return 'зсув шматка записано всередині файлу-контейнера'
         return 'зсув шматка записано 16-бітним числом в архіві'
 
 
@@ -879,4 +910,4 @@ def pack(data, kind, meta):
     return gsun_compress(data, kind, meta)
 
 
-BEHAVIORS = {'gslh': CamelotArcFmt, 'cmlz': CamelotGBFmt, 'cmgolf': MGFmt}
+BEHAVIORS = {'gslh': CamelotArcFmt, 'gscn': CamelotArcFmt, 'cmlz': CamelotGBFmt, 'cmgolf': MGFmt}
