@@ -2,7 +2,7 @@
 """Плагін Rozpack. Electronic Arts: EA LZSS (Road Rash 3, Mega Drive) і той самий алгоритм у Shantae (GBC);
 LZSS 2 КБ і маска нулів (Desert Strike, Jungle Strike, Urban Strike, Mega Drive); EA LZSS у Desert Strike (SNES); у Urban Strike ще й тайли «зміни щодо
 попереднього» та карти тайлів (PackBits слів і словник з бітовими індексами); EA Гаффман (Haunting Starring Polterguy)
-і логотип EA (LZSS із розміром LE).
+і логотип EA (LZSS із розміром LE); EA LZSS у молодших байтах слів (Road Rash).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
@@ -15,7 +15,8 @@ FORMATS = {'ealz': 'EA LZSS', 'shlz': 'WayForward LZSS (GBC)', 'eads': 'EA LZSS 
            'eazm': 'EA маска нулів', 'eadt': 'EA тайли (зміни)', 'eapb': 'EA карта (PackBits)',
            'eabm': 'EA карта (словник)', 'easn': 'EA LZSS (SNES)',
            'mjlz': 'EA LZ (Michael Jordan: Chaos in the Windy City)', 'mjhf': 'EA Гаффман, тайлсети (Michael Jordan)',
-           'eahf': 'EA Гаффман (Haunting)', 'ealg': 'Логотип EA (LZSS)'}
+           'eahf': 'EA Гаффман (Haunting)', 'ealg': 'Логотип EA (LZSS)',
+           'ealw': 'EA LZSS у молодших байтах слів (Road Rash)'}
 
 
 # =====================================================================
@@ -641,7 +642,9 @@ def shlz_compress(data):
     return ealz_pack(data)
 
 class EALZFmt(MDGameBigFmt):
-    pass
+    def after_refs(self, app, entry, target, ptrs, data_len, state):
+        # захист Road Rash (сума ROM) — і для звичайних блоків EA LZSS у цій грі
+        return ', оновлено перевірку цілісності гри' if ealw_fix_guard(app.rom) else ''
 
 class ShantaeFmt(Fmt):
     """LZSS (Shantae): розмір записано в параметрах кожного виклику розпаковувача."""
@@ -1882,6 +1885,150 @@ class EALogoFmt(MDGameBigFmt):
         return []
 
 # =====================================================================
+#  Road Rash (Mega Drive): EA LZSS «через слово» — потік записано в молодших байтах слів (старші — нулі):
+#  [розмір u32][потік] як у EA LZSS, але кожен байт займає слово. Адреси — LEA #адреса,A3 у коді
+#  і 32-бітні вказівники: блок можна переносити.
+# =====================================================================
+_EALW_SIG = bytes.fromhex('48e7fffe524b141be182524b141be182524b141be182524b141b')
+
+
+# Захист Road Rash: сума довгих слів від 0 (без $18C) плюс непарні байти другої ділянки порівнюються
+# з константою в коді (константа — поза обома ділянками).
+_EALW_GUARD = _re.compile(rb'\x22\x3c(....)\xb0\xfc\x01\x8c\x66\x04\x58\x48\x60\x02\xd0\x98\x53\x81\x6e\xf0'
+                          rb'\x20\x7c(....)\x22\x3c(....)\x74\x00\x14\x10\xd0\x82\x54\x48\x53\x81\x6e\xf6'
+                          rb'\xb0\xbc(....)', _re.S)
+
+
+def ealw_fix_guard(rom):
+    m = _EALW_GUARD.search(bytes(rom))
+    if not m:
+        return False
+    cnt, start, cnt2 = (int.from_bytes(m.group(i), 'big') for i in (1, 2, 3))
+    if cnt * 4 > len(rom) or start + 2 * cnt2 > len(rom) + 1:
+        return False
+    a = array('I')
+    a.frombytes(bytes(rom[:cnt * 4]))
+    if sys.byteorder == 'little':
+        a.byteswap()
+    total = sum(a) - a[0x18C // 4] + sum(rom[start:start + 2 * cnt2:2])
+    total &= 0xFFFFFFFF
+    if int.from_bytes(rom[m.start(4):m.end(4)], 'big') == total:
+        return False
+    rom[m.start(4):m.end(4)] = total.to_bytes(4, 'big')
+    return True
+
+
+def ealw_decode(rom, off, max_out=0x40000):
+    n = len(rom)
+    if off & 1 or off + 16 > n:
+        return None
+    seg = bytes(rom[off:off + 0x80000])
+    if any(seg[i] for i in range(0, 8, 2)):
+        return None
+    x = ealz_decode(seg[1::2], 0, max_out, strict=True)
+    if not x or any(seg[i] for i in range(0, 2 * x[1], 2)):
+        return None
+    return x[0], 2 * x[1]
+
+
+def ealw_compress(data):
+    if not data:
+        raise ValueError('Порожні дані.')
+    s = len(data).to_bytes(4, 'big') + ealz_pack(data)
+    return bytes(b for c in s for b in (0, c))
+
+
+def ealw_scan(rom):
+    """Портрети тощо: перед потоком 8 байтів (у непарних — адреса опису), гра читає їх за вказівником
+    на потік — тоді блок починається на 8 байтів раніше (meta 'pre')."""
+    r = bytes(rom)
+    n = len(r)
+    if r.find(_EALW_SIG) < 0:
+        return []
+    cand = set()
+    for st in (0, 2):
+        a = array('I')
+        a.frombytes(r[st:st + ((n - st) & ~3)])
+        if sys.byteorder == 'little':
+            a.byteswap()
+        cand.update(w for w in a if 0x200 <= w < n - 16 and not w & 1 and not r[w] and not r[w + 2])
+    found = []
+    for o in sorted(cand):
+        x = ealw_decode(r, o)
+        if x and len(x[0]) >= 32:
+            found.append([o, len(x[0]), x[1], 'ealw', None])
+    res = []
+    last = 0
+    for e in found:
+        o = e[0]
+        if o < last:
+            continue
+        v = int.from_bytes(r[o - 7:o:2], 'big') if o >= 8 else 0
+        if o - 8 >= last and any(r[o - 8:o:2]) and 0x200 <= v < n and not v & 1:
+            e = [o - 8, e[1], e[2] + 8, 'ealw', {'pre': 8}]
+        res.append(e)
+        last = o + (e[2] - (8 if e[4] else 0))
+    return res
+
+
+def _ealw_pre(e):
+    return e[4].get('pre', 0) if len(e) > 4 and isinstance(e[4], dict) else 0
+
+
+class EALWFmt(MDGameBigFmt):
+    """Road Rash: потік у молодших байтах слів; вказівники — LEA і таблиці (Rozpack їх перепише).
+    Блок з 'pre': 8 байтів перед потоком копіюються разом із ним, вказівники ведуть на сам потік."""
+
+    def pointers(self, app, e):
+        ps = find_pointers_md(app.rom, e[0] + _ealw_pre(e))
+        return ps if len(ps) <= 16 else []      # адреса на зразок $80000 трапляється в даних — не чіпаємо
+
+    def repoint(self, app, entry, target, ptrs):
+        pre = _ealw_pre(entry)
+        k = 0
+        for p in ptrs:
+            app.rom[p + 1:p + 4] = (target + pre).to_bytes(3, 'big')
+            k += 1
+        return k
+
+    def blob(self, dlg, d, comp):
+        e = dlg.entry
+        key = ('ealw', bytes(d))
+        if key not in dlg.cache:
+            try:
+                dlg.cache[key] = (bytes(dlg.app.rom[e[0]:e[0] + _ealw_pre(e)]) + ealw_compress(d), None)
+            except ValueError as ex:
+                dlg.cache[key] = (b'', str(ex))
+        blob, dlg.err = dlg.cache[key]
+        return blob
+
+    def pack_for(self, rom, e, data):
+        return bytes(rom[e[0]:e[0] + _ealw_pre(e)]) + ealw_compress(data)
+
+    def target_problem(self, dlg, tgt):
+        if tgt & 1:
+            return ('Блок має починатися з парної адреси.', True)
+        if tgt != dlg.entry[0] and not self.pointers(dlg.app, dlg.entry):
+            return ('Надійного вказівника на блок не знайдено: замінити можна лише на тому ж місці.', True)
+        return None
+
+    def after_refs(self, app, entry, target, ptrs, data_len, state):
+        return ', оновлено перевірку цілісності гри' if ealw_fix_guard(app.rom) else ''
+
+    def reprobe(self, app, e):
+        pre = _ealw_pre(e)
+        x = ealw_decode(app.rom, e[0] + pre)
+        return [e[0], len(x[0]), x[1] + pre, 'ealw', e[4]] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        pre = _ealw_pre(entry)
+        x = ealw_decode(app.rom, target + pre)
+        return [[target, len(x[0]), x[1] + pre, 'ealw', entry[4]]] if x else []
+
+
+# =====================================================================
 #  Підключення до Rozpack
 # =====================================================================
 def scan_full(rom, platform, opt):
@@ -1890,7 +2037,7 @@ def scan_full(rom, platform, opt):
 
 def scan_tables(rom, platform):
     if platform == 'md':
-        return eads_scan(rom) + ea_us_scan(rom) + eahf_scan(rom) + ealg_scan(rom)
+        return eads_scan(rom) + ea_us_scan(rom) + eahf_scan(rom) + ealg_scan(rom) + ealw_scan(rom)
     if platform == 'snes':
         return easn_scan(rom) + mj_scan(rom)
     return shlz_scan(rom) if platform == 'gb' else []
@@ -1900,6 +2047,10 @@ def unpack(rom, e):
     k = e[3]
     if k == 'eahf':
         return eahf_decode(rom, e[0])
+    if k == 'ealw':
+        pre = _ealw_pre(e)
+        x = ealw_decode(rom, e[0] + pre)
+        return (x[0], x[1] + pre) if x else None
     if k == 'ealg':
         return ealg_decode(rom, e[0])
     if k == 'mjlz':
@@ -1930,6 +2081,8 @@ def unpack(rom, e):
 
 
 def pack(data, kind, meta):
+    if kind == 'ealw':
+        return ealw_compress(data)
     if kind == 'eahf':
         m = meta if isinstance(meta, dict) else {}
         return eahf_encode(data, m.get('t', 0x26), m.get('x', 0))
@@ -1977,4 +2130,4 @@ def probe_block(rom, off, kind, max_size, strict):
 
 BEHAVIORS = {'ealz': EALZFmt, 'shlz': ShantaeFmt, 'eads': EADSFmt, 'eazm': EADSFmt, 'eadt': EADSFmt,
              'eapb': EAMapFmt, 'eabm': EAMapFmt, 'easn': EASnesFmt, 'mjlz': MJFmt, 'mjhf': MJHFFmt,
-             'eahf': EAHFFmt, 'ealg': EALogoFmt}
+             'eahf': EAHFFmt, 'ealg': EALogoFmt, 'ealw': EALWFmt}

@@ -174,6 +174,8 @@
                    Haunting Starring Polterguy (MD): EA Гаффман — уся графіка гри (переносити можна лише блоки,
                    на які знайдено вказівник, решту — лише на місці й не довше старого); логотип EA (LZSS) у Haunting,
                    General Chaos, Desert Strike і Jungle Strike — лише на місці. Захист гри (сума ROM) оновлюється сам
+                   Road Rash (MD): EA LZSS у молодших байтах слів — портрети, екрани, графіка (можна переносити);
+                   захист гри (сума ROM) оновлюється сам
   sega.py          Comix Zone (MD); Sonic the Hedgehog 2 (MD): Kosinski з таблиці 16-бітних зсувів
                    (розкладки рівнів) і з коду гри;
                    Streets of Rage (MD): Kosinski і Enigma з таблиць рівнів;
