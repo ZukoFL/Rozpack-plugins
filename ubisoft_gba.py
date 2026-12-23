@@ -1,16 +1,17 @@
 """Плагін Rozpack. Ubisoft (GBA): Prince of Persia: The Sands of Time, TMNT (за фільмом 2007 року),
-Batman: Rise of Sin Tzu.
+Batman: Rise of Sin Tzu, Rayman: Raving Rabbids.
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 import math as _math
 
 API = 1
-NAME = 'Ubisoft GBA: Prince of Persia SoT, TMNT (2007), Batman: Rise of Sin Tzu'
+NAME = 'Ubisoft GBA: Prince of Persia SoT, TMNT (2007), Batman: Rise of Sin Tzu, Rayman: Raving Rabbids'
 PLATFORMS = ('gba',)
 ORDER = 80
 FORMATS = {'ubhl': 'Ubisoft GBA: Huffman 4 біти поверх LZ77 (лише заміна на місці)',
-           'ublz': 'Ubisoft GBA: LZ77 без вказівника (лише заміна на місці)'}
+           'ublz': 'Ubisoft GBA: LZ77 без вказівника (лише заміна на місці)',
+           'ublr': 'Rayman: Raving Rabbids: LZSS у таблиці ресурсів'}
 
 # =====================================================================
 #  Графіка лежить у ресурсах гри, на які немає прямих вказівників (лише зсуви всередині ресурсів),
@@ -251,13 +252,249 @@ class UBFmt(Fmt):
         return []
 
 
+
+# =====================================================================
+#  Rayman: Raving Rabbids. Ресурси — у таблиці записів по 16 байтів [тип][розмір][зсув від таблиці][0];
+#  тип $12345678 — стиснено: дані з міткою 67 45 23 01, далі LZSS Окумури (кільце 4 КБ із пробілами $20,
+#  початок $FEE, прапорці від молодшого біта, 1 — літерал; посилання: 12 біт позиції в кільці,
+#  4 біти довжини − 3). Розмір у записі — довжина потоку (гра розпаковує, поки його не вичерпає).
+#  Плагін переписує розмір і зсув у записі, тож блок можна переносити (після початку таблиці).
+# =====================================================================
+_RR_CODES = (b'BQ3E', b'BQ3P', b'BQ3J')
+_RR_MAGIC = bytes.fromhex('67452301')
+
+
+def rr_dec(r, p, clen, maxo=0x80000):
+    end = p + clen
+    out = bytearray()
+    flags = 0
+    q = p
+    try:
+        while q < end:
+            flags >>= 1
+            if not flags & 0x100:
+                flags = r[q] | 0xFF00
+                q += 1
+                if q >= end:
+                    break
+            if flags & 1:
+                out.append(r[q])
+                q += 1
+            else:
+                b0 = r[q]
+                b1 = r[q + 1]
+                q += 2
+                pos = b0 | ((b1 & 0xF0) << 4)
+                d = ((0xFEE + len(out)) - pos) & 0xFFF or 0x1000
+                for _ in range((b1 & 15) + 3):
+                    out.append(out[-d] if d <= len(out) else 0x20)
+            if len(out) > maxo:
+                return None
+        return bytes(out)
+    except IndexError:
+        return None
+
+
+def rr_len(r, p, n):
+    """Довжина потоку LZSS, що дає n байтів."""
+    out = 0
+    flags = 0
+    q = p
+    try:
+        while out < n:
+            flags >>= 1
+            if not flags & 0x100:
+                flags = r[q] | 0xFF00
+                q += 1
+            if flags & 1:
+                out += 1
+                q += 1
+            else:
+                out += (r[q + 1] & 15) + 3
+                q += 2
+    except IndexError:
+        return None
+    return q - p
+
+
+def rr_enc(data, tries=4096):
+    Z = 18                       # кільце спершу заповнене пробілами ($20) — на них теж можна посилатися
+    src = b' ' * Z + bytes(data)
+    n = len(data)
+    INF = 1 << 60
+    cost = [INF] * (n + 1)
+    cost[n] = 0
+    ch = [None] * (n + 1)
+    head = {}
+    prev = [-1] * len(src)
+    M = [None] * n
+    for gi in range(len(src)):
+        i = gi - Z
+        best = []
+        if i >= 0 and gi + 3 <= len(src):
+            key = src[gi:gi + 3]
+            j = head.get(key, -1)
+            t = tries
+            bl = 2
+            lim = min(18, n - i)
+            while j >= 0 and t:
+                d = gi - j
+                if d > 4095:
+                    break
+                l = 3
+                while l < lim and src[j + l] == src[gi + l]:
+                    l += 1
+                if l > bl:
+                    best.append((l, d))
+                    bl = l
+                if l == lim:
+                    break
+                j = prev[j]
+                t -= 1
+        if gi + 3 <= len(src):
+            key = src[gi:gi + 3]
+            prev[gi] = head.get(key, -1)
+            head[key] = gi
+        if i >= 0:
+            M[i] = best
+    for i in range(n - 1, -1, -1):
+        c = 9 + cost[i + 1]
+        b = None
+        lo = 3
+        for l, d in M[i]:
+            for L in range(lo, l + 1):
+                cc = 17 + cost[i + L]
+                if cc < c:
+                    c = cc
+                    b = (L, d)
+            lo = l + 1
+        cost[i] = c
+        ch[i] = b
+    out = bytearray()
+    i = 0
+    while i < n:
+        fpos = len(out)
+        out.append(0)
+        f = 0
+        for k in range(8):
+            if i >= n:
+                break
+            b = ch[i]
+            if b is None:
+                f |= 1 << k
+                out.append(data[i])
+                i += 1
+            else:
+                L, d = b
+                pos = (0xFEE + i - d) & 0xFFF
+                out.append(pos & 0xFF)
+                out.append(((pos >> 4) & 0xF0) | (L - 3))
+                i += L
+        out[fpos] = f
+    return bytes(out)
+
+
+def rr_table(r):
+    """Початок таблиці ресурсів (за записами типу $12345678, що вказують на мітку) або None."""
+    import collections as _c
+    marks = set()
+    p = r.find(_RR_MAGIC)
+    while p >= 0:
+        marks.add(p)
+        p = r.find(_RR_MAGIC, p + 1)
+    cnt = _c.Counter()
+    p = r.find(b'\x78\x56\x34\x12')
+    while p >= 0:
+        if not p & 3 and p + 16 <= len(r):
+            off = struct.unpack_from('<I', r, p + 8)[0]
+            for k in range(0, 4096):
+                b = p - 16 * k
+                if b < 0:
+                    break
+                if b + off - 4 in marks:
+                    cnt[b] += 1
+        p = r.find(b'\x78\x56\x34\x12', p + 4)
+    if not cnt:
+        return None
+    b, c = cnt.most_common(1)[0]
+    return b if c >= 8 else None
+
+
+def rr_scan(rom):
+    r = bytes(rom)
+    base = rr_table(r)
+    if base is None:
+        return []
+    first = struct.unpack_from('<I', r, base + 8)[0]
+    out = []
+    for i in range(min(first // 16, 0x4000)):
+        t, sz, off, z = struct.unpack_from('<4I', r, base + 16 * i)
+        if t != 0x12345678 or base + off + sz > len(r) or bytes(r[base + off - 4:base + off]) != _RR_MAGIC:
+            continue
+        d = rr_dec(r, base + off, sz)
+        if not d:
+            continue
+        out.append([base + off - 4, len(d), sz + 4, 'ublr', {'slot': base + 16 * i, 'base': base, 'n': len(d)}])
+    return sorted(out)
+
+
+class RRFmt(Fmt):
+    WARN_BIGGER = True
+
+    def pointers(self, app, e):
+        m = e[4] or {}
+        return [m['slot']] if 'slot' in m else []
+
+    def dialog_pointers(self, dlg):
+        return self.pointers(dlg.app, dlg.entry)
+
+    def target_problem(self, dlg, tgt):
+        m = dlg.entry[4] or {}
+        if tgt != dlg.entry[0] and tgt < m.get('base', 0):
+            return ('Ресурс задано зсувом від таблиці ресурсів: оберіть адресу після 0x%X.' % m.get('base', 0), True)
+        return None
+
+    def go_check(self, dlg, tgt, blob):
+        p = self.target_problem(dlg, tgt)
+        return ('Не можна вставити', p[0]) if p else None
+
+    def update_table_entry(self, app, entry, target, data_len, mode2):
+        m = entry[4] or {}
+        if 'slot' not in m:
+            return None
+        rom = app.rom
+        sz = rr_len(rom, target + 4, data_len if data_len else m.get('n', 0))
+        if sz is None:
+            return None
+        struct.pack_into('<II', rom, m['slot'] + 4, sz, target + 4 - m['base'])
+        return ', оновлено запис у таблиці ресурсів'
+
+    def pre_write(self, app, entry, compressed):
+        return None
+
+    def reprobe(self, app, e):
+        m = e[4] or {}
+        sz = struct.unpack_from('<I', app.rom, m['slot'] + 4)[0]
+        d = rr_dec(app.rom, e[0] + 4, sz)
+        return [e[0], len(d), sz + 4, 'ublr', m] if d else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        m = dict(entry[4] or {})
+        sz = struct.unpack_from('<I', app.rom, m['slot'] + 4)[0]
+        d = rr_dec(app.rom, target + 4, sz)
+        return [[target, len(d), sz + 4, 'ublr', m]] if d else []
+
 def detect(rom, platform):
-    return platform == 'gba' and (bytes(rom[0xA0:0xAC]) in _UB_TITLES or
+    return platform == 'gba' and (bytes(rom[0xA0:0xAC]) in _UB_TITLES or bytes(rom[0xAC:0xB0]) in _RR_CODES or
                                   (bytes(rom[0xAC:0xB0]) in _UB_CODES and bytes(rom[0xA0:0xA4]) == b'TMNT') or
                                   (bytes(rom[0xAC:0xB0]) in _UB_CODES2 and bytes(rom[0xA0:0xA6]) == b'BATMAN'))
 
 
 def scan_tables(rom, platform):
+    if platform == 'gba' and bytes(rom[0xAC:0xB0]) in _RR_CODES:
+        return rr_scan(rom)
     return ub_scan(rom) if detect(rom, platform) else []
 
 
@@ -266,6 +503,13 @@ def scan_full(rom, platform, opt):
 
 
 def unpack(rom, e):
+    if e[3] == 'ublr':
+        sz = e[2] - 4
+        m = e[4] or {}
+        if 'slot' in m:
+            sz = struct.unpack_from('<I', rom, m['slot'] + 4)[0]
+        d = rr_dec(rom, e[0] + 4, sz)
+        return (d, max(sz + 4, e[2])) if d else None
     if e[3] == 'ubhl':
         x = ph_dec(rom, e[0])
         if not x:
@@ -285,12 +529,16 @@ def pack(data, kind, meta):
     n = (meta or {}).get('n')
     if n is not None and len(data) != n:
         raise ValueError('Розмір має бути рівно %d байтів: його задає гра.' % n)
+    if kind == 'ublr':
+        return _RR_MAGIC + rr_enc(data)
     if kind == 'ubhl':
         return ph_compress(data, (meta or {}).get('room'), (meta or {}).get('vs', False))
     return compress(data, True)
 
 
 def probe_block(rom, off, kind, max_size, strict):
+    if kind == 'ublr':
+        return None
     if kind == 'ubhl':
         x = ph_dec(rom, off)
         return (len(x[0]), x[1]) if x else None
@@ -298,4 +546,4 @@ def probe_block(rom, off, kind, max_size, strict):
     return (b[0], b[1]) if b and b[2] == 'lz77' else None
 
 
-BEHAVIORS = {'ubhl': UBFmt, 'ublz': UBFmt}
+BEHAVIORS = {'ubhl': UBFmt, 'ublz': UBFmt, 'ublr': RRFmt}

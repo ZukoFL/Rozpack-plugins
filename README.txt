@@ -107,6 +107,8 @@
                    блок можна переносити
   ubisoft_gba.py   Ubisoft (GBA): Prince of Persia: The Sands of Time, TMNT (2007, за фільмом), Batman: Rise
                    of Sin Tzu — Huffman поверх LZ77 і LZ77 без вказівників у ресурсах гри; лише заміна на місці
+                   Rayman: Raving Rabbids — LZSS у таблиці ресурсів (296 блоків: заставки, фони, спрайти); блоки можна
+                   переносити (розмір і зсув у таблиці переписуються)
   shining_force_gba.py Shining Force: Resurrection of the Dark Dragon (GBA): LZSS тайлів (CHAS) і карт (MAPS)
                    у ресурсах гри (669 блоків); лише заміна на місці (довжина в заголовку оновлюється)
   summon_night_ss.py Summon Night: Swordcraft Story 1 і 2 (GBA): LZ77 і Huffman 8 у вкладених файлових архівах
