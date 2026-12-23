@@ -1,17 +1,17 @@
 # -*- coding: utf-8 -*-
 """Плагін Rozpack. Sculptured Software / Randy Linden: стиснення Doom (SNES, Super FX) — RLC і Eclipse;
 Eclipse без слова типу — Mortal Kombat II, Mortal Kombat 3 і Ultimate Mortal Kombat 3 (SNES);
-LZ Mortal Kombat (SNES).
+LZ Mortal Kombat (SNES); LZSS The Punisher (Mega Drive).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Sculptured Software (Doom, Mortal Kombat 1–3, WWF WrestleMania: The Arcade Game)'
-PLATFORMS = ('snes',)
+NAME = 'Sculptured Software (Doom, Mortal Kombat 1–3, WWF WrestleMania: The Arcade Game, The Punisher)'
+PLATFORMS = ('snes', 'md')
 ORDER = 74
 FORMATS = {'sfxc': 'Sculptured RLC / Eclipse', 'mk3e': 'Sculptured Eclipse (MK3)', 'mk1z': 'Sculptured LZ (Mortal Kombat)',
-           'wwft': 'Sculptured: тайли спрайтів з масками (WWF WrestleMania)'}
+           'wwft': 'Sculptured: тайли спрайтів з масками (WWF WrestleMania)', 'pulz': 'Sculptured LZSS (The Punisher, MD)'}
 
 
 # =====================================================================
@@ -1336,7 +1336,225 @@ class WWFTFmt(Fmt):
         return [x] if x else []
 
 
+# =====================================================================
+#  The Punisher (Mega Drive): LZSS. [розмір (u16 BE)], далі прапорці (молодшим бітом уперед): 1 — байт;
+#  0 — два байти b1 b2: b2 біт 7 = 0 — повтор: відстань b1 | (b2 & $70) << 4 (1…2047), довжина (b2 & $F) + 3;
+#  b2 біт 7 = 1: біт 6 — b1 (b2 & $3F) + 1 разів, інакше b1, b1+1, … ((b2 & $3F) + 1 байтів).
+#  Розпаковка йде, доки не набереться розмір (остання команда може дати зайві байти — їх відкидаємо).
+#  Блоки — за 32-бітними вказівниками (таблиці рівнів і графіки): можна переносити.
+# =====================================================================
+# Захист: суми слів 16 шматків по 128 КБ (від 0) порівнюються з таблицею в коді (тут — $320). Після вставки
+# записуємо в таблицю нові суми шматків 1–15, самі оновлюємо контрольну суму й кінець ROM у заголовку,
+# а суму шматка 0 (де лежать заголовок і таблиця) вирівнюємо словом у полі приміток заголовка ($1C8).
+_PUN_GUARD = _re.compile(rb'\x41\xf8\x00\x00\x22\x7c(....)\x74\x0f\x72\xff\x70\x00\xd0\x58\x51\xc9\xff\xfc\xb0\x59', _re.S)
+
+
+def _pun_chunk(rom, k):
+    a = array('H')
+    a.frombytes(bytes(rom[k * 0x20000:(k + 1) * 0x20000]).ljust(0x20000, b'\0'))
+    if sys.byteorder == 'little':
+        a.byteswap()
+    return sum(a) & 0xFFFF
+
+
+def pun_fix_guard(rom):
+    m = _PUN_GUARD.search(bytes(rom[:0x10000]))
+    if not m:
+        return False
+    tab = int.from_bytes(m.group(1), 'big')
+    if struct.unpack_from('>I', rom, 0x1A4)[0] < len(rom) - 1:
+        struct.pack_into('>I', rom, 0x1A4, len(rom) - 1)
+    struct.pack_into('>H', rom, 0x18E, md_checksum(rom))
+    for k in range(1, 16):
+        struct.pack_into('>H', rom, tab + 2 * k, _pun_chunk(rom, k))
+    struct.pack_into('>H', rom, 0x1C8, 0)
+    want = struct.unpack_from('>H', rom, tab)[0]
+    struct.pack_into('>H', rom, 0x1C8, (want - _pun_chunk(rom, 0)) & 0xFFFF)
+    return True
+
+
+_PUN_SIG = bytes.fromhex('76071418e20a6400000812d86000002e428442851818 1a1008050007'.replace(' ', ''))
+
+
+def pun_decode(r, o, maxo=0x10000):
+    try:
+        size = r[o] << 8 | r[o + 1]
+        if not 0 < size <= maxo:
+            return None
+        q = o + 2
+        out = bytearray()
+        while True:
+            fl = r[q]
+            q += 1
+            for _ in range(8):
+                if fl & 1:
+                    out.append(r[q])
+                    q += 1
+                else:
+                    b1, b2 = r[q], r[q + 1]
+                    q += 2
+                    if b2 & 0x80:
+                        k = (b2 & 0x3F) + 1
+                        if b2 & 0x40:
+                            out += bytes((b1,)) * k
+                        else:
+                            out += bytes((b1 + i) & 0xFF for i in range(k))
+                    else:
+                        d = b1 | (b2 & 0xF0) << 4
+                        if not d or d > len(out):
+                            return None
+                        for _ in range((b2 & 15) + 3):
+                            out.append(out[-d])
+                fl >>= 1
+                if len(out) >= size:
+                    return bytes(out[:size]), q - o
+    except IndexError:
+        return None
+
+
+def pun_encode(data):
+    d = bytes(data)
+    n = len(d)
+    if not 0 < n <= 0xFFFF:
+        raise ValueError('Розмір даних — від 1 до 65535 байтів.')
+    heads = {}
+    best = [(0, 0)] * n
+    for i in range(n):
+        key = d[i:i + 3]
+        bl = bd = 0
+        if len(key) == 3:
+            lim = min(18, n - i)
+            c = 0
+            for s in reversed(heads.get(key, ())):
+                if i - s > 0x7FF or c > 256:
+                    break
+                c += 1
+                L = 3
+                while L < lim and d[s + L] == d[i + L]:
+                    L += 1
+                if L > bl:
+                    bl, bd = L, i - s
+                    if L == lim:
+                        break
+            heads.setdefault(key, []).append(i)
+        best[i] = (bl, bd)
+    run = [1] * (n + 1)
+    seq = [1] * (n + 1)
+    for i in range(n - 2, -1, -1):
+        if d[i + 1] == d[i]:
+            run[i] = run[i + 1] + 1
+        if d[i + 1] == (d[i] + 1) & 0xFF:
+            seq[i] = seq[i + 1] + 1
+    INF = 1 << 30
+    cost = [INF] * (n + 1)
+    how = [None] * (n + 1)
+    cost[n] = 0
+    for i in range(n - 1, -1, -1):
+        c, h = cost[i + 1] + 9, None
+        bl, bd = best[i]
+        for L in range(3, bl + 1):
+            v = cost[i + L] + 17
+            if v < c:
+                c, h = v, ('m', L, bd)
+        for L in range(2, min(run[i], 64) + 1):
+            v = cost[i + L] + 17
+            if v < c:
+                c, h = v, ('r', L, 0)
+        for L in range(2, min(seq[i], 64) + 1):
+            v = cost[i + L] + 17
+            if v < c:
+                c, h = v, ('s', L, 0)
+        cost[i], how[i] = c, h
+    out = bytearray(struct.pack('>H', n))
+    i = t = 0
+    fpos = 0
+    while i < n:
+        if not t & 7:
+            fpos = len(out)
+            out.append(0)
+        h = how[i]
+        if h is None:
+            out[fpos] |= 1 << (t & 7)
+            out.append(d[i])
+            i += 1
+        else:
+            k, L, dist = h
+            if k == 'm':
+                out += bytes((dist & 0xFF, (dist >> 4) & 0xF0 | (L - 3)))
+            elif k == 'r':
+                out += bytes((d[i], 0xC0 | (L - 1)))
+            else:
+                out += bytes((d[i], 0x80 | (L - 1)))
+            i += L
+        t += 1
+    return bytes(out)
+
+
+def pun_scan(rom):
+    r = bytes(rom)
+    n = len(r)
+    if r.find(_PUN_SIG) < 0:
+        return []
+    refs = {}
+    for st in (0, 2):
+        a = array('I')
+        a.frombytes(r[st:st + ((n - st) & ~3)])
+        if sys.byteorder == 'little':
+            a.byteswap()
+        for k, w in enumerate(a):
+            if 0x200 <= w < n:
+                refs.setdefault(w, []).append(st + 4 * k)
+    found = {}
+    for p in refs:
+        if p & 1:
+            continue
+        x = pun_decode(r, p)
+        # короткі потоки з великим стисненням — випадкові збіги в коді й даних
+        if x and len(x[0]) >= 64 and 64 <= x[1] < len(x[0]) <= x[1] * 10:
+            found[p] = [p, len(x[0]), x[1], 'pulz', {'refs': tuple(refs[p])}]
+    res = []
+    last = 0
+    for p in sorted(found):
+        if p < last:
+            continue
+        res.append(found[p])
+        last = p + found[p][2]
+    return res
+
+
+class PunFmt(MDGameBigFmt):
+    """The Punisher: 32-бітні вказівники — Rozpack переписує їх при перенесенні."""
+
+    def pointers(self, app, e):
+        a = e[0].to_bytes(4, 'big')
+        return [p for p in e[4].get('refs', ()) if bytes(app.rom[p:p + 4]) == a]
+
+    def target_problem(self, dlg, tgt):
+        if tgt != dlg.entry[0] and not self.pointers(dlg.app, dlg.entry):
+            return ('Вказівника на блок не знайдено: замінити можна лише на тому ж місці.', True)
+        return None
+
+    def after_refs(self, app, entry, target, ptrs, data_len, state):
+        return ', оновлено перевірку цілісності гри' if pun_fix_guard(app.rom) else ''
+
+    def reprobe(self, app, e):
+        x = pun_decode(app.rom, e[0])
+        return [e[0], len(x[0]), x[1], 'pulz', e[4]] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        x = pun_decode(app.rom, target)
+        if not x:
+            return []
+        m = dict(entry[4] or {})
+        m['refs'] = tuple(ptrs or m.get('refs', ()))
+        return [[target, len(x[0]), x[1], 'pulz', m]]
+
+
 def detect(rom, platform):
+    if platform == 'md':
+        return bytes(rom).find(_PUN_SIG) >= 0
     if platform != 'snes':
         return False
     return (sfx_decomp_addr(rom) is not None or _MK3_SIG.search(rom, snes_copier_header(rom)) is not None
@@ -1344,7 +1562,7 @@ def detect(rom, platform):
 
 
 def scan_tables(rom, platform):
-    return []
+    return pun_scan(rom) if platform == 'md' else []
 
 
 def scan_full(rom, platform, opt):
@@ -1364,6 +1582,8 @@ def scan_full(rom, platform, opt):
 
 
 def unpack(rom, e):
+    if e[3] == 'pulz':
+        return pun_decode(rom, e[0])
     if e[3] == 'wwft':
         return wt_decode(rom, e[0], e[4]['s'], e[4]['n'])
     if e[3] == 'mk1z':
@@ -1374,6 +1594,8 @@ def unpack(rom, e):
 
 
 def pack(data, kind, meta):
+    if kind == 'pulz':
+        return pun_encode(data)
     if kind == 'wwft':
         return wt_encode(data, meta)
     if kind == 'mk1z':
@@ -1386,6 +1608,9 @@ def pack(data, kind, meta):
 
 
 def probe_block(rom, off, kind, max_size, strict):
+    if kind == 'pulz':
+        r = pun_decode(rom, off)
+        return (len(r[0]), r[1]) if r else None
     if kind == 'wwft':
         return None
     if kind == 'mk1z':
@@ -1398,4 +1623,4 @@ def probe_block(rom, off, kind, max_size, strict):
     return (len(r[0]), r[1]) if r else None
 
 
-BEHAVIORS = {'sfxc': SculpturedFmt, 'mk3e': MK3Fmt, 'mk1z': MK1Fmt, 'wwft': WWFTFmt}
+BEHAVIORS = {'sfxc': SculpturedFmt, 'mk3e': MK3Fmt, 'mk1z': MK1Fmt, 'wwft': WWFTFmt, 'pulz': PunFmt}

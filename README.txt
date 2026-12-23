@@ -206,6 +206,7 @@
                    Mortal Kombat 3 і Ultimate Mortal Kombat 3 (SNES); LZ Mortal Kombat і Super Star Wars:
                    The Empire Strikes Back (SNES);
                    WWF WrestleMania: The Arcade Game (SNES): Eclipse за форматом і тайли спрайтів з масками (лише на місці)
+                   The Punisher (MD): LZSS — графіка рівнів і персонажів (можна переносити; захист гри — суми ROM — оновлюється сам)
   twon.py          2n Productions: бітовий LZ (007: The World Is Not Enough, GBC); той самий LZ і RLE карт
                    рівнів у Bionic Commando: Elite Forces (GBC); той самий LZ в Asterix: Search for Dogmatix
                    (GBC: тайли, карти екранів — лише заміна на місці); копії розпаковувача в банках заставок
