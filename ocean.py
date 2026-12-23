@@ -8,7 +8,7 @@ API = 1
 NAME = 'Ocean (The Addams Family GB, Hook GB, Jurassic Park SNES)'
 PLATFORMS = ('gb', 'snes')
 ORDER = 80
-FORMATS = {'oclzw': 'Ocean LZW', 'jplz': 'Ocean LZ (Jurassic Park)', 'hkhf': 'Ocean Хаффман (Hook, GB)'}
+FORMATS = {'oclzw': 'Ocean LZW', 'jplz': 'Ocean LZ (Jurassic Park)', 'hkhf': 'Ocean Хаффман (Hook, GB)', 'rrrl': 'Ocean RLE (Road Rash, GB)'}
 
 
 # =====================================================================
@@ -708,18 +708,122 @@ class HKFmt(Fmt):
         return [[target, m['n'], x[1], 'hkhf', m]] if x else []
 
 
+# =====================================================================
+#  Ocean RLE (Road Rash, GB). [розмір слово LE], далі команди: c≥$80 — (c&$7F)+1 байтів як є,
+#  c<$80 — наступний байт × (c+1). Розпаковується в $8000. Адреса: LD A,банк / CALL банк / LD HL,адреса /
+#  CALL розпаковувач — блок можна переносити.
+# =====================================================================
+_RR_DEC = bytes.fromhex('2a4f2a471100802acb7f2815e67f3cf52a')
+
+
+def rr_decode(rom, o, maxn=0x1800):
+    try:
+        n = rom[o] | rom[o + 1] << 8
+        if not 0 < n <= maxn:
+            return None
+        p = o + 2
+        out = bytearray()
+        while len(out) < n:
+            c = rom[p]
+            p += 1
+            if c & 0x80:
+                k = min((c & 0x7F) + 1, n - len(out))
+                out += rom[p:p + k]
+                if len(rom[p:p + k]) < k:
+                    return None
+                p += k
+            else:
+                k = min(c + 1, n - len(out))
+                out += bytes((rom[p],)) * k
+                p += 1
+        return bytes(out), p - o
+    except IndexError:
+        return None
+
+
+def rr_encode(data):
+    data = bytes(data)
+    n = len(data)
+    if not 0 < n <= 0xFFFF:
+        raise ValueError('Розмір даних: 1…65535 байтів.')
+    out = bytearray((n & 0xFF, n >> 8))
+    lit = bytearray()
+
+    def flush():
+        while lit:
+            k = min(len(lit), 128)
+            out.append(0x80 | (k - 1))
+            out.extend(lit[:k])
+            del lit[:k]
+    i = 0
+    while i < n:
+        j = i
+        while j < n and j - i < 128 and data[j] == data[i]:
+            j += 1
+        run = j - i
+        if run >= 3 or (run == 2 and not lit):
+            flush()
+            out += bytes((run - 1, data[i]))
+            i = j
+        else:
+            lit.append(data[i])
+            i += 1
+    flush()
+    return bytes(out)
+
+
+def rr_scan(rom):
+    r = bytes(rom)
+    d = r.find(_RR_DEC, 0, 0x4000)
+    if d < 0:
+        return []
+    nb = len(r) // 0x4000
+    res = {}
+    pat = _re.compile(rb'\x3e(.)\xcd..\x21(..)\xcd' + _re.escape(struct.pack('<H', d)), _re.S)
+    for m in pat.finditer(r, 0, 0x4000):
+        bk = r[m.start(1)]
+        a = int.from_bytes(m.group(2), 'little')
+        if not (0 < bk < nb and 0x4000 <= a < 0x8000):
+            continue
+        o = bk * 0x4000 + a - 0x4000
+        x = rr_decode(r, o)
+        if not x or (o + x[1] - 1) // 0x4000 != bk:
+            continue
+        ref = (m.start(2) - 1, m.start())
+        if o in res:
+            res[o][4]['refs'] += (ref,)
+        else:
+            res[o] = [o, len(x[0]), x[1], 'rrrl', {'refs': (ref,)}]
+    return [res[o] for o in sorted(res)]
+
+
+class RRFmt(HKFmt):
+    """Блок можна перенести в будь-який банк, 1 і далі: Rozpack перепише адресу й банк у коді."""
+
+    def reprobe(self, app, e):
+        x = rr_decode(app.rom, e[0])
+        return [e[0], len(x[0]), x[1], 'rrrl', e[4]] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        x = rr_decode(app.rom, target)
+        return [[target, len(x[0]), x[1], 'rrrl', dict(entry[4] or {})]] if x else []
+
+
+
 def detect(rom, platform):
     r = bytes(rom)
     if platform == 'snes':
         return _JP_SIG.search(r, 0, min(len(r), 0x80000)) is not None
     return platform == 'gb' and ((r.find(_OC_SIG, 0, 0x4000) >= 0 and r.find(_OC_SIG2, 0, 0x4000) >= 0)
-                                 or r.find(_HK_DEC, 0, 0x4000) >= 0)
+                                 or r.find(_HK_DEC, 0, 0x4000) >= 0 or r.find(_RR_DEC, 0, 0x4000) >= 0)
 
 
 def scan_tables(rom, platform):
     if platform == 'snes':
         return jp_scan(rom)
-    return oc_scan(rom) + hk_scan(rom) if platform == 'gb' else []
+    return oc_scan(rom) + hk_scan(rom) + rr_scan(rom) if platform == 'gb' else []
 
 
 def scan_full(rom, platform, opt):
@@ -727,6 +831,8 @@ def scan_full(rom, platform, opt):
 
 
 def unpack(rom, e):
+    if e[3] == 'rrrl':
+        return rr_decode(rom, e[0])
     if e[3] == 'hkhf':
         m = e[4] or {}
         return hk_decode(rom, e[0], m['n'], m['root'])
@@ -740,6 +846,8 @@ def pack(data, kind, meta):
     data = bytes(data)
     if kind == 'jplz':
         return jp_encode(data)
+    if kind == 'rrrl':
+        return rr_encode(data)
     if kind == 'hkhf':
         m = meta if isinstance(meta, dict) else {}
         if not m.get('codes'):
@@ -757,4 +865,4 @@ def probe_block(rom, off, kind, max_size, strict):
     return None
 
 
-BEHAVIORS = {'oclzw': OCFmt, 'jplz': JPFmt, 'hkhf': HKFmt}
+BEHAVIORS = {'oclzw': OCFmt, 'jplz': JPFmt, 'hkhf': HKFmt, 'rrrl': RRFmt}
