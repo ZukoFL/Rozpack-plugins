@@ -283,6 +283,8 @@
   core_design.py   Core Design: RNC ProPack 2 без заголовка (Tomb Raider, Tomb Raider: Curse of the Sword, GBC):
                    тайли, карти, повноекранні картинки; лише заміна на місці
   ocean.py         Ocean: LZW The Addams Family (GB): тайли, карти; лише заміна на місці
+                   Hook (GB): Хаффман зі спільним деревом — заставки, карта, рівні (11 блоків); можна переносити
+                   (Rozpack перепише адресу й банк у коді), розмір даних задає код гри
                    Jurassic Park (SNES): LZ бітовим потоком (16-бітні слова; графіка поза RNC); блоки з адресою в коді можна переносити
   heartbeat.py     Heartbeat LZSS (Dragon Quest III і Dragon Quest VI, SNES): карти міст, підземель і світу,
                    розкладки вікон і екранів (тайли в цих іграх не стиснені); адреси з таблиць гри

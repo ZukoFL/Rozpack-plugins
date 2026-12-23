@@ -1,14 +1,14 @@
 # -*- coding: utf-8 -*-
-"""Плагін Rozpack. Ocean: LZW The Addams Family (Game Boy); LZ Jurassic Park (SNES).
+"""Плагін Rozpack. Ocean: LZW The Addams Family (Game Boy); Хаффман Hook (Game Boy); LZ Jurassic Park (SNES).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Ocean (The Addams Family GB, Jurassic Park SNES)'
+NAME = 'Ocean (The Addams Family GB, Hook GB, Jurassic Park SNES)'
 PLATFORMS = ('gb', 'snes')
 ORDER = 80
-FORMATS = {'oclzw': 'Ocean LZW', 'jplz': 'Ocean LZ (Jurassic Park)'}
+FORMATS = {'oclzw': 'Ocean LZW', 'jplz': 'Ocean LZ (Jurassic Park)', 'hkhf': 'Ocean Хаффман (Hook, GB)'}
 
 
 # =====================================================================
@@ -462,17 +462,264 @@ class JPFmt(Fmt):
 
 
 
+# =====================================================================
+#  Hook (GB): Хаффман зі спільним деревом у банку 0. Розпаковувач копіюється в WRAM ($DFA0) і ходить деревом
+#  через SP: вузол — два слова (для біта 0 і 1); слово з бітом 15 — лист (молодший байт — символ), інакше —
+#  зсув до наступного вузла від адреси після прочитаного слова. Біти — від старшого. Розмір даних задає код.
+#  Виклик: ld de,джерело / ld bc,розмір−1 / ld hl,ціль / ld a,банк / call $DFA0 (порядок довільний).
+# =====================================================================
+_HK_DEC = bytes.fromhex('ea0020f308e7dff908d1df')
+_HK_TREE = _re.compile(rb'\x31(..)\xcb\x11\x30\x01\xe1\x05\x20\x05', _re.S)
+
+
+def _hk_root(r):
+    p = r.find(_HK_DEC, 0, 0x4000)
+    if p < 0:
+        return None, None
+    m = _HK_TREE.search(r, p, p + 0x40)
+    if not m:
+        return None, None
+    root = int.from_bytes(m[1], 'little')
+    call = 0xDFA0 + 0  # адреса копії в WRAM
+    return (root if root < 0x4000 else None), call
+
+
+def hk_codes(r, root):
+    codes = {}
+    stack = [(root, '')]
+    seen = 0
+    while stack:
+        a, code = stack.pop()
+        seen += 1
+        if seen > 2000 or len(code) > 24 or a + 4 > 0x4000:
+            return None
+        for bit in (0, 1):
+            e = r[a + 2 * bit] | r[a + 2 * bit + 1] << 8
+            sp = a + 2 * bit + 2
+            if e & 0x8000:
+                codes.setdefault(e & 0xFF, code + str(bit))
+            else:
+                stack.append(((sp + e) & 0xFFFF, code + str(bit)))
+    return codes
+
+
+def hk_decode(r, o, n, root):
+    q = o
+    out = bytearray()
+    try:
+        c = r[q]
+        q += 1
+        b = 8
+        while len(out) < n:
+            a = root
+            while True:
+                bit = c >> 7 & 1
+                c = c << 1 & 0xFF
+                b -= 1
+                if b == 0:
+                    c = r[q]
+                    q += 1
+                    b = 8
+                e = r[a + 2 * bit] | r[a + 2 * bit + 1] << 8
+                sp = a + 2 * bit + 2
+                if e & 0x8000:
+                    out.append(e & 0xFF)
+                    break
+                a = (sp + e) & 0xFFFF
+                if a >= 0x4000:
+                    return None
+    except IndexError:
+        return None
+    # після восьмого біта гра одразу читає наступний байт, навіть якщо він уже не потрібен
+    return bytes(out), q - o - (1 if b == 8 else 0)
+
+
+def hk_encode(data, codes):
+    bits = []
+    for v in bytes(data):
+        cd = codes.get(v)
+        if cd is None:
+            raise ValueError('Байт $%02X не має коду в дереві Хаффмана гри — його неможливо закодувати.' % v)
+        bits.extend(1 if ch == '1' else 0 for ch in cd)
+    # хвіст останнього байта — кодами нуля: деякі виклики гри читають той самий потік далі (нулі)
+    z = codes.get(0, '0')
+    k = 0
+    while len(bits) % 8:
+        bits.append(1 if z[k % len(z)] == '1' else 0)
+        k += 1
+    out = bytearray()
+    for k in range(0, len(bits), 8):
+        v = 0
+        for x in bits[k:k + 8]:
+            v = v << 1 | x
+        out.append(v)
+    return bytes(out)
+
+
+def _hk_loads(r, p):
+    regs = {}
+    q = p
+    for _ in range(6):
+        if q >= 2 and r[q - 2] == 0x3E and 'a' not in regs:
+            regs['a'] = (r[q - 1], q - 2)
+            q -= 2
+            continue
+        if q >= 3 and r[q - 3] in (0x11, 0x01, 0x21):
+            k = {0x11: 'de', 0x01: 'bc', 0x21: 'hl'}[r[q - 3]]
+            if k in regs:
+                break
+            regs[k] = (r[q - 2] | r[q - 1] << 8, q - 3)
+            q -= 3
+            continue
+        break
+    return regs
+
+
+def hk_scan(rom):
+    r = bytes(rom)
+    root, call = _hk_root(r)
+    if root is None:
+        return []
+    codes = hk_codes(r, root)
+    if not codes:
+        return []
+    nb = len(r) // 0x4000
+    res = {}
+    for m in _re.finditer(_re.escape(bytes((0xCD, call & 0xFF, call >> 8))), r):
+        g = _hk_loads(r, m.start())
+        if not all(k in g for k in ('a', 'de', 'bc')):
+            continue
+        a, n, bk = g['de'][0], g['bc'][0] + 1, g['a'][0]
+        if a < 0x4000:
+            o = a
+        elif a < 0x8000 and 0 < bk < nb:
+            o = bk * 0x4000 + a - 0x4000
+        else:
+            continue
+        x = hk_decode(r, o, n, root)
+        if not x:
+            continue
+        e = res.setdefault(o, [o, n, x[1], 'hkhf', {'n': n, 'root': root, 'codes': codes, 'refs': ()}])
+        if e[1] != n:
+            e[4]['fixed'] = True
+        e[4]['refs'] += ((g['de'][1], g['a'][1]),)
+    out = []
+    last = 0
+    for o in sorted(res):
+        if o >= last:
+            e = res[o]
+            if o < 0x4000:
+                e[4]['fixed'] = True
+            out.append(e)
+            last = o + e[2]
+    return out
+
+
+class HKFmt(Fmt):
+    """Блок можна перенести в будь-який банк, 1 і далі: Rozpack перепише адресу й банк у коді.
+    Розмір даних задає код гри — дані мають бути тієї самої довжини."""
+    WARN_BIGGER = True
+
+    def _refs(self, e):
+        m = e[4] if len(e) > 4 and isinstance(e[4], dict) else {}
+        return [] if m.get('fixed') else list(m.get('refs', ()))
+
+    def pointers(self, app, e):
+        return [pd for pd, pa in self._refs(e)]
+
+    def dialog_pointers(self, dlg):
+        return self.pointers(dlg.app, dlg.entry)
+
+    def in_place(self, dlg):
+        return not self._refs(dlg.entry)
+
+    def in_place_why(self, dlg):
+        return 'адреса блока — у банку 0 або блок викликають із різним розміром'
+
+    def bank_size(self, dlg):
+        return 0x4000
+
+    def rom_limit(self, dlg):
+        return 0x80000, '512 КБ (MBC1: гра перемикає лише 32 банки)'
+
+    def post_write(self, app, entry, target, state):
+        rom = app.rom
+        n = len(rom)
+        code = rom[0x148]
+        if code < 9 and n > (0x8000 << code):
+            size, c = 0x8000, 0
+            while size < n:
+                size <<= 1
+                c += 1
+            rom.extend(b'\xFF' * (size - n))
+            rom[0x148] = c
+            x = 0
+            for b in rom[0x134:0x14D]:
+                x = (x - b - 1) & 0xFF
+            rom[0x14D] = x
+
+    def _problem(self, dlg, tgt, n):
+        e = dlg.entry
+        if tgt == e[0]:
+            return None
+        if not self._refs(e):
+            return 'Цей блок можна замінити лише на тому ж місці: ' + self.in_place_why(dlg) + '.'
+        bk = tgt // 0x4000
+        if bk == 0 or (tgt + n - 1) // 0x4000 != bk:
+            return 'Блок має лежати в одному банку, 1 і далі.'
+        if tgt < e[0] + e[2] and e[0] < tgt + n:
+            return 'Нове місце перекриває старий блок: оберіть адресу поза ним.'
+        return None
+
+    def target_problem(self, dlg, tgt):
+        p = self._problem(dlg, tgt, len(dlg.blob()))
+        return (p, True) if p else None
+
+    def go_check(self, dlg, tgt, blob):
+        p = self._problem(dlg, tgt, len(blob))
+        if p:
+            return ('Не можна вставити', p)
+        if tgt == dlg.entry[0] and len(blob) > dlg.entry[2]:
+            return ('Не поміщається', 'Стиснені дані на %d байт довші за оригінал. ' % (len(blob) - dlg.entry[2])
+                    + ('Вставте блок у вільне місце.' if self._refs(dlg.entry) else 'Перенести його не можна.'))
+        return None
+
+    def repoint(self, app, entry, target, ptrs):
+        a = (target & 0x3FFF) | 0x4000
+        pairs = dict(self._refs(entry))
+        for pd in ptrs:
+            app.rom[pd + 1] = a & 0xFF
+            app.rom[pd + 2] = a >> 8
+            pa = pairs.get(pd)
+            if pa is not None:
+                app.rom[pa + 1] = target >> 14
+        return len(ptrs)
+
+    def reprobe(self, app, e):
+        m = e[4] or {}
+        x = hk_decode(app.rom, e[0], m['n'], m['root'])
+        return [e[0], m['n'], x[1], 'hkhf', m] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        m = dict(entry[4] or {})
+        x = hk_decode(app.rom, target, m['n'], m['root'])
+        return [[target, m['n'], x[1], 'hkhf', m]] if x else []
+
+
 def detect(rom, platform):
     r = bytes(rom)
     if platform == 'snes':
         return _JP_SIG.search(r, 0, min(len(r), 0x80000)) is not None
-    return platform == 'gb' and r.find(_OC_SIG, 0, 0x4000) >= 0 and r.find(_OC_SIG2, 0, 0x4000) >= 0
+    return platform == 'gb' and ((r.find(_OC_SIG, 0, 0x4000) >= 0 and r.find(_OC_SIG2, 0, 0x4000) >= 0)
+                                 or r.find(_HK_DEC, 0, 0x4000) >= 0)
 
 
 def scan_tables(rom, platform):
     if platform == 'snes':
         return jp_scan(rom)
-    return oc_scan(rom) if platform == 'gb' else []
+    return oc_scan(rom) + hk_scan(rom) if platform == 'gb' else []
 
 
 def scan_full(rom, platform, opt):
@@ -480,6 +727,9 @@ def scan_full(rom, platform, opt):
 
 
 def unpack(rom, e):
+    if e[3] == 'hkhf':
+        m = e[4] or {}
+        return hk_decode(rom, e[0], m['n'], m['root'])
     if e[3] == 'jplz':
         x = jp_decode(rom, e[0])
         return (x[0], x[1] - e[0]) if x else None
@@ -490,6 +740,13 @@ def pack(data, kind, meta):
     data = bytes(data)
     if kind == 'jplz':
         return jp_encode(data)
+    if kind == 'hkhf':
+        m = meta if isinstance(meta, dict) else {}
+        if not m.get('codes'):
+            raise ValueError('Немає дерева Хаффмана — відкрийте ROM заново.')
+        if m.get('n') is not None and len(data) != m['n']:
+            raise ValueError('Розмір даних має лишитися %d байтів (його задає код гри).' % m['n'])
+        return hk_encode(data, m['codes'])
     n = (meta or {}).get('n')
     if n is not None and len(data) != n:
         raise ValueError('Розмір даних має лишитися %d байтів (гра копіює після розпакування рівно стільки).' % n)
@@ -500,4 +757,4 @@ def probe_block(rom, off, kind, max_size, strict):
     return None
 
 
-BEHAVIORS = {'oclzw': OCFmt, 'jplz': JPFmt}
+BEHAVIORS = {'oclzw': OCFmt, 'jplz': JPFmt, 'hkhf': HKFmt}
