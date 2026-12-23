@@ -191,7 +191,8 @@
   alexandria.py    Alexandria LZ (Demolition Man, MD); RLE графіки рівнів Demolition Man (SNES)
   adrenalin.py     Adrenalin LZSS (Doom Troopers, MD)
   taito.py         Taito LZ (The Flintstones, MD), LZ The Treasure of Sierra Madrock (SNES),
-                   The Flintstones: King Rock Treasure Island (GB: тайли з XOR-різницею площин)
+                   The Flintstones: King Rock Treasure Island (GB: тайли з XOR-різницею площин),
+                   Chase H.Q. II (MD: тайли «нулі + XOR рядків»; більшість можна переносити)
   eurocom.py       Virgin LZ (The Jungle Book, RoboCop versus The Terminator, MD);
                    Eurocom LZ з кінця (Atlantis: The Lost Empire, GBC: тайли рівнів — лише заміна на місці)
   probe.py         Probe, архіви спрайтів (Mortal Kombat II, MD), Probe LZ (Alien 3, SNES),

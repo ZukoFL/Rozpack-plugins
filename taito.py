@@ -10,7 +10,8 @@ API = 1
 NAME = 'Taito'
 PLATFORMS = ('md', 'snes', 'gb')
 ORDER = 71
-FORMATS = {'taitolz': 'Taito LZ', 'tsnz': 'Taito LZ (SNES)', 'tfxr': 'Taito XOR-площини (GB)'}
+FORMATS = {'taitolz': 'Taito LZ', 'tsnz': 'Taito LZ (SNES)', 'tfxr': 'Taito XOR-площини (GB)',
+           'tchq': 'Taito: нулі + XOR рядків (Chase H.Q. II)'}
 
 
 # =====================================================================
@@ -760,6 +761,213 @@ class TFXFmt(Fmt):
 
 
 # =====================================================================
+#  Chase H.Q. II (Mega Drive): тайли по одному прямо у VDP. Тайл — 4 групи [прапорці, старший біт
+#  першим] + байти: біт 1 — байт з потоку, 0 — нуль; потім кожен рядок (4 байти) XOR із попереднім
+#  уже розпакованим. Кінця в потоці немає: кількість тайлів задає код (LEA адреса,A6 / MOVE.W #n−1,D7 /
+#  JSR розпаковувач). Деякі виклики просять більше тайлів, ніж є до наступного блоку, — беремо до нього.
+# =====================================================================
+_TCHQ_SIG = bytes.fromhex('48e778607803')
+_TCHQ_SIG2 = bytes.fromhex('141e7607e30a6400000612de600412fc0000')
+
+
+def tchq_decode(r, p, tiles):
+    out = bytearray()
+    st = p
+    try:
+        for _ in range(tiles):
+            t = bytearray()
+            for g in range(4):
+                fl = r[p]
+                p += 1
+                for k in range(8):
+                    if fl & (0x80 >> k):
+                        t.append(r[p])
+                        p += 1
+                    else:
+                        t.append(0)
+            prev = 0
+            for y in range(8):
+                v = int.from_bytes(t[4 * y:4 * y + 4], 'big') ^ prev
+                t[4 * y:4 * y + 4] = v.to_bytes(4, 'big')
+                prev = v
+            out += t
+    except IndexError:
+        return None
+    return bytes(out), p - st
+
+
+def tchq_encode(data):
+    d = bytes(data)
+    if not d or len(d) % 32:
+        raise ValueError('Розмір даних має бути кратним 32 байтам (цілі тайли).')
+    out = bytearray()
+    for i in range(0, len(d), 32):
+        prev = 0
+        sd = bytearray()
+        for y in range(8):
+            v = int.from_bytes(d[i + 4 * y:i + 4 * y + 4], 'big')
+            sd += (v ^ prev).to_bytes(4, 'big')
+            prev = v
+        for g in range(4):
+            fl = 0
+            lit = bytearray()
+            for k in range(8):
+                b = sd[g * 8 + k]
+                if b:
+                    fl |= 0x80 >> k
+                    lit.append(b)
+            out.append(fl)
+            out += lit
+    return bytes(out)
+
+
+def tchq_scan(rom):
+    r = bytes(rom)
+    n = len(r)
+    ents = []
+    i = r.find(_TCHQ_SIG2, 0, min(n, 0x40000))
+    while i >= 0:
+        e = r.rfind(_TCHQ_SIG, max(0, i - 16), i)
+        if e >= 0:
+            ents.append(e)
+        i = r.find(_TCHQ_SIG2, i + 1, min(n, 0x40000))
+    calls = []
+    for ent in ents:
+        jsr = b'\x4e\xb9' + ent.to_bytes(4, 'big')
+        calls += [m.start() for m in _re.finditer(_re.escape(jsr), r)]
+    blocks = {}
+    for c in sorted(calls):
+        w = r[max(0, c - 40):c]
+        cm = list(_re.finditer(rb'\x3e\x3c(..)', w, _re.S))
+        lm = list(_re.finditer(rb'\x4d\xf9(....)', w, _re.S))
+        if not cm or not lm or lm[-1].start() > cm[-1].start():
+            continue
+        p = int.from_bytes(lm[-1].group(1), 'big')
+        cnt = int.from_bytes(cm[-1].group(1), 'big') + 1
+        if not 0x200 <= p < n or cnt > 0x800:
+            continue
+        ref = c - len(w) + lm[-1].start() + 2
+        b = blocks.setdefault(p, [0, []])
+        b[0] = max(b[0], cnt)
+        b[1].append(ref)
+    st = sorted(blocks)
+    res = []
+    chain = set()
+    for k, p in enumerate(st):
+        nxt = st[k + 1] if k + 1 < len(st) else n
+        cnt, refs = blocks[p]
+        x = tchq_decode(r, p, cnt)
+        if x and p + x[1] > nxt:
+            # гра читає далі, у наступні блоки: усі вони мають лишитися на місці й тих самих розмірів
+            end = p + x[1]
+            chain.add(p)
+            for q in st[k + 1:]:
+                if q >= end:
+                    break
+                chain.add(q)
+            lo = 0
+            while lo < cnt:
+                y = tchq_decode(r, p, lo + 1)
+                if not y or p + y[1] > nxt:
+                    break
+                lo += 1
+            x = tchq_decode(r, p, lo) if lo else None
+            cnt = lo
+        if not x:
+            continue
+        res.append([p, len(x[0]), x[1], 'tchq', {'refs': tuple(sorted(set(refs))), 'tiles': cnt}])
+    for e in res:
+        if e[0] in chain:
+            e[4]['fixed'] = True
+            # байт вирівнювання після блоку теж належить місцю
+            if e[0] + e[2] < n and (e[0] + e[2]) & 1 and (e[0] + e[2] + 1) in blocks:
+                e[4]['pad'] = 1
+    return res
+
+
+def tchq_pad(blob, size):
+    """Доводить стиснений блок рівно до size байтів: нулі, закодовані нулем-бітом, стають байтами 00."""
+    b = bytearray(blob)
+    extra = size - len(b)
+    if extra < 0:
+        raise ValueError('Стиснений блок на %d байтів довший за місце (%d): цей блок має лишитися '
+                         'на місці й того самого розміру, бо гра читає з нього далі, у наступні блоки.'
+                         % (-extra, size))
+    out = bytearray()
+    p = 0
+    while p < len(b):
+        fl = b[p]
+        p += 1
+        lit = bytearray()
+        nfl = fl
+        for k in range(8):
+            if fl & (0x80 >> k):
+                lit.append(b[p])
+                p += 1
+            elif extra > 0:
+                nfl |= 0x80 >> k
+                lit.append(0)
+                extra -= 1
+        # літери в порядку бітів
+        lit2 = bytearray()
+        q = 0
+        src = iter(lit)
+        for k in range(8):
+            if nfl & (0x80 >> k):
+                lit2.append(next(src))
+        out.append(nfl)
+        out += lit2
+    return bytes(out)
+
+
+class TCHQFmt(Fmt):
+    """Адреси блоків — у коді (LEA адреса,A6): блок можна переносити, кількість тайлів має лишитися.
+    Блоки, з яких гра читає далі (у наступні), — лише на місці й того самого розміру."""
+    WARN_BIGGER = True
+
+    def pack_for(self, rom, e, data):
+        b = tchq_encode(data)
+        if e[4].get('fixed'):
+            b = tchq_pad(b, e[2])
+        return b
+
+    def go_check(self, dlg, tgt, blob):
+        e = dlg.entry
+        if e[4].get('fixed') and (tgt != e[0] or len(blob) != e[2]):
+            return ('Лише на місці', 'Гра читає з цього блоку далі, у наступні блоки, тож він має лишитися '
+                    'на своєму місці й рівно того самого розміру.')
+        return None
+
+    def pointers(self, app, e):
+        return list(e[4]['refs'])
+
+    def target_problem(self, dlg, tgt):
+        if dlg.entry[4].get('fixed') and tgt != dlg.entry[0]:
+            return ('Гра читає з цього блоку далі, у наступні: замінити можна лише на тому ж місці.', True)
+        if tgt & 1:
+            return ('Блок має починатися з парної адреси.', False)
+        return None
+
+    def repoint(self, app, entry, target, ptrs):
+        k = 0
+        for p in entry[4]['refs']:
+            if p in ptrs:
+                struct.pack_into('>I', app.rom, p, target)
+                k += 1
+        return k
+
+    def reprobe(self, app, e):
+        x = tchq_decode(app.rom, e[0], e[4]['tiles'])
+        return [e[0], len(x[0]), x[1], 'tchq', e[4]] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        x = tchq_decode(app.rom, target, entry[4]['tiles'])
+        return [[target, len(x[0]), x[1], 'tchq', entry[4]]] if x else []
+
+
+# =====================================================================
 #  Підключення до Rozpack
 # =====================================================================
 def detect(rom, platform):
@@ -767,7 +975,8 @@ def detect(rom, platform):
         return _TFX_SIG.search(bytes(rom), 0, 0x4000) is not None
     if platform == 'snes':
         return _TSN_SIG.search(bytes(rom)) is not None
-    return platform == 'md' and rom.find(_TAITO_SIG, 0, min(len(rom), 0x40000)) >= 0
+    return platform == 'md' and (rom.find(_TAITO_SIG, 0, min(len(rom), 0x40000)) >= 0 or
+                                 bytes(rom).find(_TCHQ_SIG2, 0, min(len(rom), 0x40000)) >= 0)
 
 
 def scan_tables(rom, platform):
@@ -775,10 +984,12 @@ def scan_tables(rom, platform):
         return tfx_scan(rom)
     if platform == 'snes':
         return tsn_scan(rom)
-    return taito_scan(rom) if platform == 'md' else []
+    return taito_scan(rom) + tchq_scan(rom) if platform == 'md' else []
 
 
 def unpack(rom, e):
+    if e[3] == 'tchq':
+        return tchq_decode(rom, e[0], e[4]['tiles'])
     if e[3] == 'tfxr':
         return tfx_unpack(rom, e)
     if e[3] == 'tsnz':
@@ -787,6 +998,11 @@ def unpack(rom, e):
 
 
 def pack(data, kind, meta):
+    if kind == 'tchq':
+        if meta and len(data) != meta['tiles'] * 32:
+            raise ValueError('Розмір даних має лишитися %d байтів (%d тайлів): кількість задає код гри.'
+                             % (meta['tiles'] * 32, meta['tiles']))
+        return tchq_encode(data)
     if kind == 'tfxr':
         return tfx_pack(data, meta or {})
     if kind == 'tsnz':
@@ -795,7 +1011,7 @@ def pack(data, kind, meta):
 
 
 def probe_block(rom, off, kind, max_size, strict):
-    if kind == 'tfxr':
+    if kind in ('tfxr', 'tchq'):
         return None
     if kind == 'tsnz':
         x = tsn_decompress(rom, off)
@@ -804,4 +1020,4 @@ def probe_block(rom, off, kind, max_size, strict):
     return r if r else None
 
 
-BEHAVIORS = {'taitolz': MDGameBigFmt, 'tsnz': TaitoSnesFmt, 'tfxr': TFXFmt}
+BEHAVIORS = {'taitolz': MDGameBigFmt, 'tsnz': TaitoSnesFmt, 'tfxr': TFXFmt, 'tchq': TCHQFmt}
