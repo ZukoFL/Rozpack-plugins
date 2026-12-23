@@ -1,17 +1,17 @@
 # -*- coding: utf-8 -*-
 """Плагін Rozpack. Square: Square LZ (Chrono Trigger), Square LZSS (Final Fantasy III/VI, Final Fantasy V),
-LZ і тайловий кодек Front Mission, LZ Secret of Mana.
+LZ і тайловий кодек Front Mission, LZ Secret of Mana; Final Fantasy Legend III (Game Boy).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
 NAME = 'Square'
-PLATFORMS = ('snes',)
+PLATFORMS = ('snes', 'gb')
 ORDER = 35
 FORMATS = {'ct': 'Square LZ', 'ff6': 'Square LZSS (FF6)', 'smrpg': 'Square (Super Mario RPG)', 'ff5': 'Square LZSS (FF5)',
            'fmlz': 'Square LZ (Front Mission)', 'fmtl': 'Square тайли (Front Mission)',
-           'somlz': 'Square LZ (Secret of Mana)'}
+           'somlz': 'Square LZ (Secret of Mana)', 'f3z': 'Square: заповнювач + маска (Final Fantasy Legend III)'}
 
 
 # ---- Square LZ (Chrono Trigger)
@@ -2107,9 +2107,140 @@ class SquareSoMFmt(Fmt):
 
 
 # =====================================================================
+#  Final Fantasy Legend III (Game Boy): блоки «заповнювач + маска». Потік: [k] (блок 8·2^k байтів), далі
+#  блоки: [байт-заповнювач][маска: біт на байт, старший перший][байти для бітів 1]; біт 0 — заповнювач.
+#  Кінця в потоці немає: гра розпаковує до адреси кінця, а це початок наступного блоку з таблиці
+#  16-бітних адрес (банк задає код). Тому розмір стисненого блоку має лишитися рівно тим самим —
+#  пакувальник за потреби записує частину заповнювачів як звичайні байти. Лише заміна на місці.
+# =====================================================================
+def f3_dec(r,s,e):
+    if e<=s+1 or e>len(r): return None
+    k=r[s]
+    if k>3: return None
+    bs=8<<k; nm=bs//8; p=s+1; out=bytearray()
+    while p<e:
+        if p+1+nm>e: return None
+        f=r[p]; m=r[p+1:p+1+nm]; p+=1+nm
+        for mb in m:
+            for b in range(7,-1,-1):
+                if mb>>b&1:
+                    if p>=e: return None
+                    out.append(r[p]); p+=1
+                else: out.append(f)
+    if p!=e: return None
+    return bytes(out),k
+def f3_enc(data,k,target=None):
+    bs=8<<k; d=bytes(data)
+    if len(d)%bs: raise ValueError('Розмір даних має бути кратним %d байтам.'%bs)
+    blocks=[]
+    for i in range(0,len(d),bs):
+        blk=d[i:i+bs]
+        f=max(set(blk),key=blk.count)
+        blocks.append([blk,f,[x!=f for x in blk]])
+    size=1+sum(1+bs//8+sum(b[2]) for b in blocks)
+    if target is not None:
+        extra=target-size
+        if extra<0: raise ValueError('Не поміщається: на %d байт довше за оригінал.'%(-extra))
+        for b in blocks:
+            if extra<=0: break
+            for j in range(bs):
+                if extra<=0: break
+                if not b[2][j]: b[2][j]=True; extra-=1
+        if extra>0:
+            # додаткові блоки неможливі — дані надто короткі
+            raise ValueError('Не вдалося підігнати розмір під оригінал.')
+    out=bytearray([k])
+    for blk,f,lit in blocks:
+        out.append(f)
+        for j in range(0,bs,8):
+            out.append(sum(1<<(7-t) for t in range(8) if lit[j+t]))
+        out+=bytes(blk[j] for j in range(bs) if lit[j])
+    return bytes(out)
+
+
+_F3_SIG = _re.compile(rb'\x0a\xea(..)\xc5\x06\x08\xfa\1\xcb\x27\xea\1\x38\x06\xfa..\x12\x18\x02\x2a\x12', _re.S)
+
+
+def f3_scan(rom):
+    r = bytes(rom)
+    if not _F3_SIG.search(r, 0, 0x4000):
+        return []
+    n = len(r)
+    runs = []
+    i = 0
+    while i < n - 8:
+        run = []
+        j = i
+        while j + 2 <= n:
+            v = r[j] | r[j + 1] << 8
+            if not 0x4000 <= v < 0x8000 or (run and v <= run[-1]):
+                break
+            run.append(v)
+            j += 2
+        if len(run) >= 5:
+            best = None
+            for B in range(1, n // 0x4000):
+                ok = 0
+                for a, b in zip(run, run[1:]):
+                    if f3_dec(r, B * 0x4000 + a - 0x4000, B * 0x4000 + b - 0x4000):
+                        ok += 1
+                    else:
+                        break
+                if ok >= 4 and (best is None or ok > best[1]):
+                    best = (B, ok)
+            if best:
+                B, ok = best
+                runs.append([(B * 0x4000 + a - 0x4000, B * 0x4000 + b - 0x4000, i + 2 * k)
+                             for k, (a, b) in enumerate(zip(run[:ok], run[1:ok + 1]))])
+            i = j
+        else:
+            i += 2
+    runs.sort(key=len, reverse=True)
+    taken = []
+    res = {}
+    for run in runs:
+        for s, e, p in run:
+            if s in res:
+                res[s][4]['refs'] = res[s][4]['refs'] + (p,)
+                continue
+            if any(s < b and a < e for a, b in taken):
+                continue
+            d, k = f3_dec(r, s, e)
+            taken.append((s, e))
+            res[s] = [s, len(d), e - s, 'f3z', {'refs': (p,), 'k': k, 'n': len(d), 'clen': e - s}]
+    return sorted(res.values())
+
+
+class SquareF3Fmt(Fmt):
+    """FFL3: кінець блоку — початок наступного; лише заміна на місці, стиснений розмір незмінний."""
+    WARN_BIGGER = True
+
+    def go_check(self, dlg, tgt, blob):
+        e = dlg.entry
+        if tgt != e[0]:
+            return ('Не можна перенести', 'Гра визначає кінець блоку за початком наступного в таблиці: '
+                    'замінити можна лише на тому ж місці.')
+        if len(blob) != e[2]:
+            return ('Не той розмір', 'Стиснений блок має бути рівно %d байтів, а вийшло %d.' % (e[2], len(blob)))
+        return None
+
+    def pack_for(self, rom, e, data):
+        return f3_enc(data, e[4]['k'], e[2])
+
+    def reprobe(self, app, e):
+        x = f3_dec(app.rom, e[0], e[0] + e[2])
+        return [e[0], len(x[0]), e[2], 'f3z', e[4]] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        return []
+
+
+# =====================================================================
 #  Підключення до Rozpack
 # =====================================================================
 def scan_tables(rom, platform):
+    if platform == 'gb':
+        return f3_scan(rom)
     if platform != 'snes':
         return []
     return fm_scan(rom) or som_scan(rom)
@@ -2132,6 +2263,9 @@ def scan_full(rom, platform, opt):
 
 
 def unpack(rom, e):
+    if entry_fmt(e) == 'f3z':
+        x = f3_dec(rom, e[0], e[0] + e[2])
+        return (x[0], e[2]) if x else None
     if entry_fmt(e) == 'somlz':
         return som_dec(rom, e[0])
     if entry_fmt(e) == 'fmlz':
@@ -2150,6 +2284,11 @@ def unpack(rom, e):
 
 
 def pack(data, kind, meta):
+    if kind == 'f3z':
+        m = meta or {}
+        if m.get('n') is not None and len(data) != m['n']:
+            raise ValueError('Розмір даних має лишитися %d байтів.' % m['n'])
+        return f3_enc(data, m.get('k', 0), m.get('clen'))
     if kind == 'somlz':
         return som_enc(data)
     if kind == 'fmlz':
@@ -2166,4 +2305,4 @@ def pack(data, kind, meta):
 
 
 BEHAVIORS = {'ct': SquareCTFmt, 'ff6': SquareFF6Fmt, 'smrpg': SquareSMRPGFmt, 'ff5': SquareFF5Fmt,
-             'fmlz': SquareFMFmt, 'fmtl': SquareFMFmt, 'somlz': SquareSoMFmt}
+             'fmlz': SquareFMFmt, 'fmtl': SquareFMFmt, 'somlz': SquareSoMFmt, 'f3z': SquareF3Fmt}
