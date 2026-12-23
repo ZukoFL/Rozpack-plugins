@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
-"""Плагін Rozpack. Twilight: бітовий LZ на Game Boy (Alfred Chicken).
+"""Плагін Rozpack. Бітовий LZ на Game Boy: Twilight (Alfred Chicken), Ocean (Jurassic Park).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Twilight (бітовий LZ на GB: Alfred Chicken)'
+NAME = 'Twilight / Ocean (бітовий LZ на GB: Alfred Chicken, Jurassic Park)'
 PLATFORMS = ('gb',)
 ORDER = 80
 FORMATS = {'tclz': 'Twilight LZ (GB)'}
@@ -191,6 +191,38 @@ def tw_scan(rom):
         w = r.rfind(b'\xf0\x91\xf5\x78\xe0\x91\xea\x00\x20' + bytes((0xCD, dp & 0xFF, dp >> 8)), 0, 0x4000)
         if w >= 0:
             calls.add(bytes((0xCD, w & 0xFF, w >> 8)))
+        # обгортка: call <банк з A> / call розпаковувач (Jurassic Park)
+        for w in _re.finditer(rb'\xcd..\xcd' + _re.escape(bytes((dp & 0xFF, dp >> 8))), r[:0x4000], _re.S):
+            wa = w.start()
+            for m in _re.finditer(rb'\x21(..)\x11..(?:(?!\x21).){0,6}?\x3e(.)[\xcd\xc3]' + _re.escape(bytes((wa & 0xFF, wa >> 8))),
+                                  r, _re.S):
+                add(_off(r, int.from_bytes(m[1], 'little'), m[2][0]), 'c%d' % (m.start(2) - m.start()), m.start(), False)
+            # ld hl,адреса / ld a,банк / call (ціль DE задано раніше)
+            for m in _re.finditer(rb'\x21(..)\x3e(.)[\xcd\xc3]' + _re.escape(bytes((wa & 0xFF, wa >> 8))), r, _re.S):
+                add(_off(r, int.from_bytes(m[1], 'little'), m[2][0]), 'c3', m.start(), False)
+            # таблиці рівнів (Jurassic Park): банки — байти таблиці BT[рівень] → HRAM X; адреси — слова WT[рівень]
+            hram = {}
+            for m in _re.finditer(rb'\x21(..)\x09\x3e(.)\xcd..\x7e\xe0(.)', r[:0x4000], _re.S):
+                tb = m[2][0]
+                hram[m[3][0]] = (int.from_bytes(m[1], 'little'), tb)
+                q = m.end()
+                for m2 in _re.finditer(rb'\x21(..)\x09\x7e\xe0(.)', r[q:q + 0x40], _re.S):
+                    hram.setdefault(m2[2][0], (int.from_bytes(m2[1], 'little'), tb))
+            for m in _re.finditer(rb'\x21(..)\xcd..\x11..\xf0(.)\xcd' + _re.escape(bytes((wa & 0xFF, wa >> 8))), r, _re.S):
+                x = hram.get(m[2][0])
+                if not x:
+                    continue
+                bt, tb = x
+                wt = int.from_bytes(m[1], 'little')
+                if not (0x4000 <= wt < 0x8000 and 0x4000 <= bt < 0x8000) or not 0 < tb < len(r) // 0x4000:
+                    continue
+                cnt = (bt - wt) // 2 if 0 < bt - wt <= 0x80 else 32
+                for i in range(cnt):
+                    pw = tb * 0x4000 + wt - 0x4000 + 2 * i
+                    pb = tb * 0x4000 + bt - 0x4000 + i
+                    w = r[pw] | r[pw + 1] << 8
+                    if w:
+                        add(_off(r, w, r[pb]), 'tab', pw, True)
     for c in calls:
         for m in _re.finditer(rb'\x21(..)\x11..' + _re.escape(c), r, _re.S):
             p = m.start()
@@ -286,7 +318,7 @@ class TWFmt(Fmt):
         return len(dlg.app.rom)
 
     def rom_limit(self, dlg):
-        return 0x200000, '2 МБ (MBC1)'
+        return 0x80000, '512 КБ (MBC1: гра перемикає лише 32 банки)'
 
     def post_write(self, app, entry, target, state):
         rom = app.rom
@@ -337,7 +369,8 @@ class TWFmt(Fmt):
         a = (target & 0x3FFF) | 0x4000
         kinds = dict((p, k) for k, p in (entry[4] or {}).get('refs', ()))
         for p in ptrs:
-            pl, ph, pb = _TW_POS[kinds.get(p, 'a')]
+            k = kinds.get(p, 'a')
+            pl, ph, pb = (1, 2, int(k[1:])) if k.startswith('c') else _TW_POS[k]
             app.rom[p + pl] = a & 0xFF
             app.rom[p + ph] = a >> 8
             app.rom[p + pb] = target >> 14
