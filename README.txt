@@ -234,6 +234,8 @@
   natsume.py       Natsume LZSS (Action Man: Search for Base X, Croc 2, GBC; у Croc 2 — лише заміна на місці); повтори з 7 відстаней (Ninja Gaiden Shadow, GB)
                    LZSS із 16-бітними прапорцями (The Ninja Warriors, SNES)
   tose.py          Tose LZ (Dragon Warrior I & II, Dragon Warrior III, Dragon Warrior Monsters 1–2, GBC)
+  griptonite.py    Griptonite Games (GBA): The Lord of the Rings: The Two Towers — стиснення Pucrunch (фони, екрани,
+                   портрети, 1091 блок); блоки з вказівником (864) можна переносити, решта — лише заміна на місці
   torus.py         Torus Games: бітовий LZ (Duke Nukem, Spider-Man 2: The Sinister Six, The Lion King: Simba's Mighty Adventure, GBC)
                    GBA (раніше doom2_gba.py — старий файл видаліть): Doom II — ZW (LZW як у GIF — повноекранні
                    картинки, 42) і ZB (LZ з гамма-кодами — палітри, шрифти, дрібна графіка меню, 23);
