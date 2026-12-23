@@ -82,8 +82,6 @@
   millionaire_jr.py Who Wants to Be a Millionaire Junior (GBA): LZ77 у банках зображень (зсуви від початку банку)
   crash_gba.py     Crash Bandicoot: The Huge Adventure, Crash Bandicoot 2: N-Tranced, Crash Purple (GBA): повноекранні
                    зображення (палітра + LZ77, вказівник на палітру) і LZ77 із розміром, не кратним 32
-  doom2_gba.py     Doom II (GBA, Torus Games): стиснення ZW (LZW як у GIF — повноекранні картинки, 42) і ZB (LZ
-                   з гамма-кодами — палітри, шрифти, дрібна графіка меню, 23); лише заміна на місці
   gba_rle_over.py  F-Zero: Maximum Velocity (GBA): RLE BIOS, у якому остання серія довша за розмір у заголовку
                    (кадри машин та інші спрайти, ~640 блоків); блоки можна переносити
   guilty_gear_kof_gba.py Guilty Gear X: Advance Edition і The King of Fighters EX: NeoBlood (GBA): власне стиснення
@@ -236,6 +234,10 @@
                    LZSS із 16-бітними прапорцями (The Ninja Warriors, SNES)
   tose.py          Tose LZ (Dragon Warrior I & II, Dragon Warrior III, Dragon Warrior Monsters 1–2, GBC)
   torus.py         Torus Games: бітовий LZ (Duke Nukem, Spider-Man 2: The Sinister Six, The Lion King: Simba's Mighty Adventure, GBC)
+                   GBA (раніше doom2_gba.py — старий файл видаліть): Doom II — ZW (LZW як у GIF — повноекранні
+                   картинки, 42) і ZB (LZ з гамма-кодами — палітри, шрифти, дрібна графіка меню, 23);
+                   Jackie Chan Adventures: Legend of the Dark Hand — «LZW.» (той самий LZW: фони, спрайти, екрани, 314);
+                   лише заміна на місці
   hudson.py        Hudson Soft: LZ з кільцем 256 байт (Pokémon Trading Card Game і Pokémon Card GB2, GBC): карти тайлів,
                    прохідність карт, рамки й палітри SGB; Felix the Cat, Bomberman GB 3 і Wario Blast (GB): тайли з масками
                    рядків (Wario Blast: 63 блоки; блоки зі списків у банку $0B переносяться лише в межах цього банку);
