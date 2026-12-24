@@ -81,10 +81,6 @@
   ace_attorney_gba.py Gyakuten Saiban 1–3 (GBA): фони сцен шматками LZ77 за таблицею зсувів (1100, 1200 і 1260
                    шматків; 2–10-й можна переносити, перший — лише на місці) і LZ77 карт із розміром, не кратним 32;
                    Gyakuten Saiban 2–3: набори кадрів персонажів (RLE по 16 біт, 140 і 169 наборів, лише на місці)
-  harry_potter_gba.py Griptonite (GBA): Harry Potter and the Prisoner of Azkaban — власні бітовий і байтовий LZ
-                   ресурсів (кадри спрайтів, зображення — можна переносити) і фонів (лише на місці);
-                   The Lord of the Rings: The Return of the King — те саме плюс набори кадрів персонажів
-                   (3766 наборів, байтовий LZ/RLE і RLE BIOS; можна переносити)
   nfsu2.py         Need for Speed: Underground 2 (GBA): LZ77 із кільцем 0xFF у таблицях зображень (екрани,
                    спрайти, текстури); блок можна переносити (зсув у таблиці переписується)
   pmd_gba.py       Pokémon Mystery Dungeon: Red Rescue Team (GBA): стиснення AT4PX (929 блоків); ROM має 32 МБ,
@@ -280,8 +276,13 @@
   natsume.py       Natsume LZSS (Action Man: Search for Base X, Croc 2, GBC; у Croc 2 — лише заміна на місці); повтори з 7 відстаней (Ninja Gaiden Shadow, GB)
                    LZSS із 16-бітними прапорцями (The Ninja Warriors, SNES)
   tose.py          Tose LZ (Dragon Warrior I & II, Dragon Warrior III, Dragon Warrior Monsters 1–2, GBC)
-  griptonite.py    Griptonite Games (GBA): The Lord of the Rings: The Two Towers — стиснення Pucrunch (фони, екрани,
-                   портрети, 1091 блок); блоки з вказівником (864) можна переносити, решта — лише заміна на місці
+  griptonite.py    Griptonite Games (GBA) (раніше ще й harry_potter_gba.py — старий файл видаліть):
+                   The Lord of the Rings: The Two Towers — стиснення Pucrunch (фони, екрани, портрети, 1091 блок;
+                   блоки з вказівником (864) можна переносити, решта — лише заміна на місці);
+                   Harry Potter and the Prisoner of Azkaban — власні бітовий і байтовий LZ ресурсів (кадри
+                   спрайтів, зображення — можна переносити) і фонів (лише на місці);
+                   The Lord of the Rings: The Return of the King — те саме плюс набори кадрів персонажів
+                   (3766 наборів, байтовий LZ/RLE і RLE BIOS; можна переносити)
   torus.py         Torus Games: бітовий LZ (Duke Nukem, Spider-Man 2: The Sinister Six, The Lion King: Simba's Mighty Adventure, GBC)
                    GBA (раніше doom2_gba.py — старий файл видаліть): Doom II — ZW (LZW як у GIF — повноекранні
                    картинки, 42) і ZB (LZ з гамма-кодами — палітри, шрифти, дрібна графіка меню, 23);
