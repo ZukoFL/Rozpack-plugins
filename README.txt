@@ -224,6 +224,8 @@
                    Eurocom LZ з кінця (Atlantis: The Lost Empire, GBC: тайли рівнів — лише заміна на місці)
   probe.py         Probe, архіви спрайтів (Mortal Kombat II, MD), Probe LZ (Alien 3, SNES),
                    пакувальник «FIRE» (Alien 3, MD: тайли й карти з описів рівнів і коду)
+                   LZ з гамма-кодами Stargate (SNES): 177 блоків; гра читає їх ланцюжком, тож заміна лише на
+                   місці й рівно тієї ж довжини (Rozpack підганяє стиснення); розмір даних лишається
   sculptured.py    Sculptured Software: RLC і Eclipse (Doom, SNES / Super FX); Eclipse у Mortal Kombat II,
                    Mortal Kombat 3 і Ultimate Mortal Kombat 3 (SNES); LZ Mortal Kombat і Super Star Wars:
                    The Empire Strikes Back (SNES);

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Плагін Rozpack. Probe: архіви спрайтів Mortal Kombat II (Mega Drive); LZ з кільцем 128 байт (Alien 3, SNES);
+"""Плагін Rozpack. Probe: архіви спрайтів Mortal Kombat II (Mega Drive); LZ з кільцем 128 байт (Alien 3, SNES); LZ з гамма-кодами (Stargate, SNES);
 пакувальник «FIRE» (Alien 3, Mega Drive).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
@@ -10,7 +10,8 @@ API = 1
 NAME = 'Probe'
 PLATFORMS = ('md', 'snes')
 ORDER = 73
-FORMATS = {'mk2arc': 'Probe, архів спрайтів', 'prlz': 'Probe LZ (кільце 128 байт)', 'fire': 'Probe «FIRE» (Alien 3, Mega Drive)'}
+FORMATS = {'mk2arc': 'Probe, архів спрайтів', 'prlz': 'Probe LZ (кільце 128 байт)', 'fire': 'Probe «FIRE» (Alien 3, Mega Drive)',
+           'prsg': 'Probe LZ з гамма-кодами (Stargate, SNES)'}
 
 
 # =====================================================================
@@ -1185,11 +1186,464 @@ class FireFmt(Fmt):
 
 
 # =====================================================================
+#  Stargate (SNES, LoROM): 'prsg'. Блок: [розмір u16][зсув потоку бітів u16 — від цього поля] [байти літер]
+#  [потік бітів: 16-бітні слова, старший байт і старший біт першими]. Початок — серія літер; після серії
+#  завжди копія; після копії біт: 1 — серія літер, 0 — ще копія. Довжини — гамма-код (1, далі пари
+#  «1 + біт», кінець — 0): серія — n байтів з області літер, копія — n + 2 байти. Джерело копії —
+#  абсолютна позиція в уже розпакованому, записана стількома бітами, скільки займає поточна довжина виводу.
+#  Розпаковувач $80C2BE/$80C2F3. Блоки шукаємо за будовою (області літер і бітів мають зійтися точно);
+#  дрібні блоки (< 256 байтів) — лише з 3-байтовим вказівником. Заміна — на місці або за вказівником.
+# =====================================================================
+_SG_DEC = bytes.fromhex('a49cc8c8849c981867 9c8599c8c8849c64a5'.replace(' ', ''))
+
+
+def sg_gamma_len(v):
+    return 2 * (v.bit_length() - 1) + 1
+
+
+def sgate_decode(r, p, maxout=0x10000):
+    try:
+        size = r[p] | r[p + 1] << 8
+        if not size or size > maxout:
+            return None
+        bq = p + 2 + (r[p + 2] | r[p + 3] << 8)
+        lq = p + 4
+        if bq < lq or bq > len(r):
+            return None
+        q = bq
+        w = 0
+        nb = 0
+        out = bytearray()
+        lit = True
+        lim = size + 0x100
+        while True:
+            # гамма-код
+            if not nb:
+                w = r[q] << 8 | r[q + 1]
+                q += 2
+                nb = 16
+            if lit:
+                v = 1
+            else:
+                pos = len(out)
+                v = 0
+                for _ in range(pos.bit_length()):
+                    if not nb:
+                        w = r[q] << 8 | r[q + 1]
+                        q += 2
+                        nb = 16
+                    nb -= 1
+                    v = v * 2 + (w >> nb & 1)
+                if v >= pos:
+                    return None
+                src = v
+                v = 1
+            while True:
+                if not nb:
+                    w = r[q] << 8 | r[q + 1]
+                    q += 2
+                    nb = 16
+                nb -= 1
+                if not w >> nb & 1:
+                    break
+                if not nb:
+                    w = r[q] << 8 | r[q + 1]
+                    q += 2
+                    nb = 16
+                nb -= 1
+                v = v * 2 + (w >> nb & 1)
+                if v > lim:
+                    return None
+            if lit:
+                if lq + v > bq or len(out) + v > lim:
+                    return None
+                out += r[lq:lq + v]
+                lq += v
+            else:
+                L = v + 2
+                if len(out) + L > lim:
+                    return None
+                for i in range(L):
+                    out.append(out[src + i])
+            if len(out) >= size:
+                break
+            if lit:
+                lit = False
+            else:
+                if not nb:
+                    w = r[q] << 8 | r[q + 1]
+                    q += 2
+                    nb = 16
+                nb -= 1
+                lit = bool(w >> nb & 1)
+        if lq != bq:
+            return None
+        end = q - (1 if nb >= 8 else 0)
+        return bytes(out[:size]), max(lq, end) - p
+    except IndexError:
+        return None
+
+
+def _sg_parse(data):
+    d = bytes(data)
+    n = len(d)
+    if not 1 <= n <= 0xFFFF:
+        raise ValueError('Розмір має бути від 1 до 65535 байтів.')
+    MAXL = 0xFFFF
+    head = {}
+    prev = [-1] * n
+    best = [0] * n
+    bpos = [0] * n
+    for i in range(n):
+        bl = bj = 0
+        if i + 2 < n:
+            j = head.get(d[i:i + 3], -1)
+            tries = 512
+            maxl = min(MAXL, n - i)
+            while j >= 0 and tries:
+                tries -= 1
+                if bl < maxl and d[j + bl] == d[i + bl]:
+                    l = 0
+                    while l < maxl and d[j + l] == d[i + l]:
+                        l += 1
+                    if l > bl:
+                        bl, bj = l, j
+                        if l == maxl:
+                            break
+                j = prev[j]
+        if bl >= 3:
+            best[i] = bl
+            bpos[i] = bj
+        if i + 2 < n:
+            k = d[i:i + 3]
+            prev[i] = head.get(k, -1)
+            head[k] = i
+    nxt = [n] * (n + 2)        # найближча позиція з можливою копією
+    for i in range(n - 1, -1, -1):
+        nxt[i] = i if best[i] else nxt[i + 1]
+    INF = 1 << 60
+    CL = [INF] * (n + 1)       # далі після серії літер (обов'язкова копія)
+    CM = [INF] * (n + 1)       # далі після копії
+    CL[n] = CM[n] = 0
+    chL = [0] * (n + 1)
+    chM = [0] * (n + 1)
+    G = sg_gamma_len
+    for i in range(n - 1, -1, -1):
+        if best[i]:
+            pb = i.bit_length()
+            bc = INF
+            bL = 0
+            for L in (range(3, best[i] + 1) if best[i] <= 300 else list(range(3, 301)) + [best[i]]):
+                c = pb + G(L - 2) + CM[i + L]
+                if c < bc:
+                    bc = c
+                    bL = L
+            CL[i] = bc
+            chL[i] = bL
+        bc = 1 + CL[i] if CL[i] < INF else INF
+        ch = 0
+        ks = list(range(1, min(256, n - i) + 1))
+        far = nxt[i + 1] - i
+        if far > 256:
+            ks.append(far)
+        for k in ks:
+            c = 1 + G(k) + 8 * k + CL[i + k]
+            if c < bc:
+                bc = c
+                ch = k
+        CM[i] = bc
+        chM[i] = ch
+    bc = INF
+    k0 = 0
+    ks = list(range(1, min(256, n) + 1))
+    if nxt[1] > 256:
+        ks.append(nxt[1])
+    for k in ks:
+        c = G(k) + 8 * k + CL[k]
+        if c < bc:
+            bc = c
+            k0 = k
+    if bc >= INF:
+        raise ValueError('Не вдалося стиснути дані.')
+
+    toks = [('L', 0, k0)]
+    i = k0
+    after_lit = True
+    while i < n:
+        if after_lit:
+            L = chL[i]
+            toks.append(('M', bpos[i], L))
+            i += L
+            after_lit = False
+        else:
+            k = chM[i]
+            if not k:
+                after_lit = True
+            else:
+                toks.append(('L', i, k))
+                i += k
+                after_lit = True
+    return toks
+
+
+def _sg_gb(v):
+    o = []
+    for c in bin(v)[3:]:
+        o += [1, int(c)]
+    o.append(0)
+    return o
+
+
+def _sg_emit(d, toks):
+    """Байти блоку з послідовності команд [('L', початок, n) | ('M', джерело, довжина)]."""
+    bits = []
+    lits = bytearray()
+    pos = 0
+    prev = None
+    for t in toks:
+        if t[0] == 'L':
+            if prev is not None:
+                bits.append(1)
+            bits += _sg_gb(t[2])
+            lits += d[t[1]:t[1] + t[2]]
+            pos += t[2]
+        else:
+            if prev == 'M':
+                bits.append(0)
+            nb = pos.bit_length()
+            bits += [(t[1] >> (nb - 1 - k)) & 1 for k in range(nb)]
+            bits += _sg_gb(t[2] - 2)
+            pos += t[2]
+        prev = t[0]
+    nbits = len(bits)
+    while len(bits) % 16:
+        bits.append(0)
+    bs = bytearray()
+    for t in range(0, len(bits), 16):
+        w = 0
+        for b in bits[t:t + 16]:
+            w = w * 2 + b
+        bs += bytes((w >> 8, w & 0xFF))
+    n = len(d)
+    boff = 2 + len(lits)
+    blob = bytes((n & 0xFF, n >> 8, boff & 0xFF, boff >> 8)) + bytes(lits) + bytes(bs)
+    eff = 4 + len(lits) + (nbits + 7) // 8      # де розпаковувач закінчить читання
+    return blob, eff
+
+
+def _sg_tail(d, toks, s):
+    """Команди до позиції s, а решта даних — однією серією літер."""
+    out = []
+    pos = 0
+    for t in toks:
+        ln = t[2]
+        if pos + ln <= s:
+            out.append(t)
+            pos += ln
+            continue
+        if t[0] == 'M' and s - pos >= 3:
+            out.append(('M', t[1], s - pos))
+            pos = s
+        elif t[0] == 'L' and s > pos:
+            out.append(('L', t[1], s - pos))
+            pos = s
+        break
+    if pos < len(d):
+        if out and out[-1][0] == 'L':
+            a = out.pop()
+            out.append(('L', a[1], len(d) - a[1]))
+        else:
+            out.append(('L', pos, len(d) - pos))
+    return out
+
+
+def _sg_len(d, toks):
+    """Довжина блоку (до кінця читання) для послідовності команд."""
+    bits = 0
+    lits = 0
+    pos = 0
+    prev = None
+    G = sg_gamma_len
+    for t in toks:
+        if t[0] == 'L':
+            bits += (prev is not None) + G(t[2])
+            lits += t[2]
+        else:
+            bits += (prev == 'M') + pos.bit_length() + G(t[2] - 2)
+        pos += t[2]
+        prev = t[0]
+    return 4 + lits + (bits + 7) // 8
+
+
+def sgate_encode(data, target=None):
+    """target — точна довжина блоку (кінець читання): ланцюжки блоків гра читає один за одним."""
+    d = bytes(data)
+    n = len(d)
+    toks = _sg_parse(d)
+    eff = _sg_len(d, toks)
+    if target is None or eff >= target:
+        b, e = _sg_emit(d, toks)
+        return b[:e]
+    # хвіст даних — серією літер: довжина росте приблизно на байт за крок
+    near = []
+    # префіксні суми бітів і літер для швидкого підрахунку довжини «команди до s + хвіст літерами»
+    starts = []
+    pb = [0]
+    pl = [0]
+    pos = 0
+    prev = None
+    G = sg_gamma_len
+    for t in toks:
+        starts.append(pos)
+        if t[0] == 'L':
+            bb = (prev is not None) + G(t[2])
+            pl.append(pl[-1] + t[2])
+        else:
+            bb = (prev == 'M') + pos.bit_length() + G(t[2] - 2)
+            pl.append(pl[-1])
+        pb.append(pb[-1] + bb)
+        pos += t[2]
+        prev = t[0]
+    import bisect as _bs
+
+    def fast_len(s):
+        k = _bs.bisect_right(starts, s) - 1          # команда, що містить s
+        t = toks[k]
+        st = starts[k]
+        bits = pb[k]
+        lits = pl[k]
+        prv = toks[k - 1][0] if k else None
+        if s == st:
+            last = prv
+        elif t[0] == 'M' and s - st >= 3:
+            bits += (prv == 'M') + st.bit_length() + G(s - st - 2)
+            last = 'M'
+        elif t[0] == 'L':
+            # серія літер продовжується до кінця
+            bits += (prv is not None) + G(n - st)
+            return 4 + lits + (n - st) + (bits + 7) // 8, True
+        else:
+            return None, False
+        if last == 'L':
+            # злиття з попередньою серією: перераховуємо її
+            pt = toks[k - 1]
+            bits -= G(pt[2])
+            bits += G(n - starts[k - 1])
+            return 4 + lits - pt[2] + (n - starts[k - 1]) + (bits + 7) // 8, True
+        if last is None:
+            return None, False
+        bits += 1 + G(n - s)
+        return 4 + lits + (n - s) + (bits + 7) // 8, True
+
+    for s in range(n - 1, 0, -1):
+        e2, ok = fast_len(s)
+        if not ok:
+            continue
+        t2 = _sg_tail(d, toks, s) if e2 == target or target - 4 <= e2 < target else None
+        if t2 is not None and t2[0][0] != 'L':
+            continue
+        if t2 is not None:
+            e2 = _sg_len(d, t2)
+        if e2 == target:
+            b, e = _sg_emit(d, t2)
+            return b[:e]
+        if target - 4 <= e2 < target:
+            near.append(t2)
+        if e2 > target + 8:
+            break
+    if not near:
+        near = [toks]
+    # не влучили: ділимо одну-дві копії на дві (кожен поділ додає 10–20 бітів)
+    for t2 in near[-12:]:
+        ms = [k for k, t in enumerate(t2) if t[0] == 'M' and t[2] >= 6][-40:]
+        for k in ms:
+            t = t2[k]
+            for h in (3, t[2] // 2):
+                t3 = t2[:k] + [('M', t[1], h), ('M', t[1] + h, t[2] - h)] + t2[k + 1:]
+                e3 = _sg_len(d, t3)
+                if e3 == target:
+                    b, e = _sg_emit(d, t3)
+                    return b[:e]
+                if e3 < target:
+                    for k2 in ms:
+                        if k2 >= k:
+                            continue
+                        u = t3[k2]
+                        t4 = t3[:k2] + [('M', u[1], 3), ('M', u[1] + 3, u[2] - 3)] + t3[k2 + 1:]
+                        if _sg_len(d, t4) == target:
+                            b, e = _sg_emit(d, t4)
+                            return b[:e]
+    raise ValueError('Не вдалося підібрати стиснення точно під довжину оригіналу (%d байтів).' % target)
+
+
+def sgate_scan(rom):
+    r = bytes(rom)
+    if snes_is_hirom(r):
+        return []
+    hdr = snes_copier_header(r)
+    b = r[hdr:] if hdr else r
+    if b.find(_SG_DEC, 0, min(len(b), 0x20000)) < 0:
+        return []
+    n = len(b)
+    hits = []
+    p = 0
+    while p < n - 4:
+        size = b[p] | b[p + 1] << 8
+        boff = b[p + 2] | b[p + 3] << 8
+        if 16 <= size and 3 <= boff < size and p + 2 + boff < n:
+            x = sgate_decode(b, p)
+            if x and x[1] < size and (p >> 15) == ((p + x[1] - 1) >> 15):
+                hits.append([p, len(x[0]), x[1]])
+                p += x[1]
+                continue
+        p += 1
+    # дрібні «блоки» без сусідів-блоків — найчастіше випадкові збіги
+    S = {o for o, _s, _c in hits}
+    E = {o + c for o, _s, c in hits}
+    return [[hdr + o, s, c, 'prsg', {'n': s, 'clen': c}] for o, s, c in hits
+            if s >= 256 or o in E or o + c in S]
+
+
+class ProbeSGFmt(Fmt):
+    """Stargate: блоки гра часто читає ланцюжком (наступний — одразу за кінцем попереднього), тож заміна
+    лише на місці й з точною довжиною оригіналу (Rozpack підбирає стиснення під неї)."""
+    WARN_BIGGER = True
+
+    def in_place(self, dlg):
+        return True
+
+    def in_place_err(self, dlg):
+        return 'гра читає блоки ланцюжком: наступний починається одразу за кінцем цього.'
+
+    def go_check(self, dlg, tgt, blob):
+        e = dlg.entry
+        if tgt != e[0]:
+            return ('Не можна перенести', 'Гра читає ці блоки ланцюжком — блок можна замінити лише на тому ж місці.')
+        if len(blob) != e[2]:
+            return ('Не поміщається', 'Стиснені дані мають довжину %d байтів, а потрібно рівно %d (як в оригіналі).'
+                    % (len(blob), e[2]))
+        return None
+
+    def blob(self, dlg, d, comp):
+        return sgate_encode(d, dlg.entry[2])
+
+    def pack_for(self, rom, e, data):
+        return sgate_encode(data, e[2])
+
+    def reprobe(self, app, e):
+        x = sgate_decode(app.rom, e[0])
+        return [e[0], len(x[0]), x[1], 'prsg', e[4]] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        return []
+
+
+# =====================================================================
 #  Підключення до Rozpack
 # =====================================================================
 def detect(rom, platform):
     if platform == 'snes':
-        return rom.find(_PRLZ_SIG, 0, min(len(rom), 0x40000)) >= 0
+        return rom.find(_PRLZ_SIG, 0, min(len(rom), 0x40000)) >= 0 or bytes(rom).find(_SG_DEC, 0, 0x20200) >= 0
     if platform != 'md':
         return False
     r = bytes(rom[:min(len(rom), 0x100000)])
@@ -1197,6 +1651,8 @@ def detect(rom, platform):
 
 
 def scan_tables(rom, platform):
+    if platform == 'snes':
+        return sgate_scan(rom)
     return (mk2_scan(rom) + fire_scan(rom)) if platform == 'md' else []
 
 
@@ -1205,6 +1661,8 @@ def scan_full(rom, platform, opt):
 
 
 def unpack(rom, e):
+    if e[3] == 'prsg':
+        return sgate_decode(rom, e[0])
     if e[3] == 'prlz':
         return prlz_unpack(rom, e)
     if e[3] == 'fire':
@@ -1213,6 +1671,11 @@ def unpack(rom, e):
 
 
 def pack(data, kind, meta):
+    if kind == 'prsg':
+        nn = (meta or {}).get('n')
+        if nn is not None and len(data) != nn:
+            raise ValueError('Розмір має бути рівно %d байтів (стільки чекає гра).' % nn)
+        return sgate_encode(data, (meta or {}).get('clen'))
     if kind == 'prlz':
         return prlz_pack(data, meta)
     if kind == 'fire':
@@ -1224,6 +1687,8 @@ def pack(data, kind, meta):
 
 
 def probe_block(rom, off, kind, max_size, strict):
+    if kind == 'prsg':
+        return None
     if kind == 'prlz':
         r = prlz_decode(rom, off, max(max_size, 0x20000))
         return (len(r[0]), r[1]) if r else None
@@ -1234,4 +1699,4 @@ def probe_block(rom, off, kind, max_size, strict):
     return (len(r[0]), r[1]) if r else None
 
 
-BEHAVIORS = {'mk2arc': MK2Fmt, 'prlz': ProbeSnesFmt, 'fire': FireFmt}
+BEHAVIORS = {'mk2arc': MK2Fmt, 'prlz': ProbeSnesFmt, 'fire': FireFmt, 'prsg': ProbeSGFmt}
