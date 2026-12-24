@@ -1,14 +1,14 @@
 # -*- coding: utf-8 -*-
-"""Плагін Rozpack. Realtime Associates: LZ графіки й карт AAAHH!!! Real Monsters (SNES).
+"""Плагін Rozpack. Realtime Associates: LZ графіки й карт AAAHH!!! Real Monsters (SNES і Mega Drive).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
 NAME = 'Realtime Associates (AAAHH!!! Real Monsters)'
-PLATFORMS = ('snes',)
+PLATFORMS = ('snes', 'md')
 ORDER = 76
-FORMATS = {'rtlz': 'Realtime Associates LZ (Real Monsters)'}
+FORMATS = {'rtlz': 'Realtime Associates LZ (Real Monsters)', 'rtmd': 'Realtime Associates LZ (Real Monsters MD)'}
 
 
 # =====================================================================
@@ -358,11 +358,292 @@ class RTFmt(Fmt):
         return [[target, len(x[0]), x[1] - target, 'rtlz', dict(self._meta(entry))]]
 
 
+# =====================================================================
+#  AAAHH!!! Real Monsters (Mega Drive). Розпаковувач $D4AE (a0 — блок, a1 — буфер у RAM).
+#  Блок: [u16 BE кількість команд N], далі команди; перед кожними 8 — байт-маска (старший біт
+#  першим): 0 — байт як є; 1 — два байти b0 b1: v = b0 + 0x20, копія (v>>4)+1 байтів (3..18)
+#  з відстані ((v&15)<<8)|b1 (1..4095).
+#  Графіка рівнів лежить у вигляді [u16 BE розпакований розмір][блок]; вказівники в таблиці рівнів
+#  ведуть на поле розміру (гра читає його словом, тож адреса парна). Карти й описи рівнів —
+#  блоки без поля розміру; вказівники на них стоять у тій самій таблиці.
+# =====================================================================
+_MD_SIG = bytes.fromhex('78201218e14912183a0102450007e649')
+
+
+def rtm_decode(r, p, cap=0x10000):
+    """(дані, довжина потоку) або None."""
+    n = len(r)
+    if p + 2 > n:
+        return None
+    N = r[p] << 8 | r[p + 1]
+    if not N:
+        return None
+    q = p + 2
+    out = bytearray()
+    fl = 0
+    for it in range(N):
+        if not it & 7:
+            if q >= n:
+                return None
+            fl = r[q]
+            q += 1
+        if fl & 0x80:
+            if q + 2 > n:
+                return None
+            v = r[q] + 0x20
+            d = (v & 15) << 8 | r[q + 1]
+            q += 2
+            L = (v >> 4) + 1
+            o = len(out)
+            if not d or d > o or o + L > cap:
+                return None
+            if d >= L:
+                out += out[o - d:o - d + L]
+            else:
+                for k in range(L):
+                    out.append(out[o - d + k])
+        else:
+            if q >= n or len(out) >= cap:
+                return None
+            out.append(r[q])
+            q += 1
+        fl = (fl << 1) & 0xFF
+    return bytes(out), q - p
+
+
+def rtm_encode(raw):
+    d = bytes(raw)
+    n = len(d)
+    if not n:
+        raise ValueError('Порожні дані.')
+    heads = {}
+    ml = [0] * n
+    md = [0] * n
+    for i in range(n):
+        if i + 3 <= n:
+            key = d[i:i + 3]
+            lst = heads.get(key)
+            if lst:
+                bl = 0
+                lim = min(18, n - i)
+                cnt = 0
+                for s in reversed(lst):
+                    if i - s > 4095:
+                        break
+                    cnt += 1
+                    if cnt > 4096:
+                        break
+                    if bl and (bl >= lim or d[s + bl] != d[i + bl]):
+                        continue
+                    L = 3
+                    while L < lim and d[s + L] == d[i + L]:
+                        L += 1
+                    if L > bl:
+                        bl = L
+                        ml[i] = L
+                        md[i] = i - s
+                        if L == lim:
+                            break
+                lst.append(i)
+            else:
+                heads[key] = [i]
+    INF = 1 << 60
+    cost = [INF] * (n + 1)
+    how = [1] * (n + 1)
+    cost[n] = 0
+    for i in range(n - 1, -1, -1):
+        c = 9 + cost[i + 1]
+        h = 1
+        for L in range(3, ml[i] + 1):
+            v = 17 + cost[i + L]
+            if v < c:
+                c, h = v, L
+        cost[i] = c
+        how[i] = h
+    toks = []
+    i = 0
+    while i < n:
+        L = how[i]
+        if L == 1:
+            toks.append((0, d[i]))
+            i += 1
+        else:
+            toks.append((1, L, md[i]))
+            i += L
+    if len(toks) > 0xFFFF:
+        raise ValueError('Забагато даних: більше 65 535 команд.')
+    out = bytearray(len(toks).to_bytes(2, 'big'))
+    for k in range(0, len(toks), 8):
+        grp = toks[k:k + 8]
+        c = 0
+        for j, t in enumerate(grp):
+            if t[0]:
+                c |= 0x80 >> j
+        out.append(c)
+        for t in grp:
+            if t[0]:
+                v = ((t[1] - 1) << 4) | (t[2] >> 8)
+                out += bytes((v - 0x20, t[2] & 0xFF))
+            else:
+                out.append(t[1])
+    return bytes(out)
+
+
+def _rtm_u(r, a):
+    """Блок із полем розміру за адресою a: (дані, загальна довжина) або None."""
+    if a & 1 or a + 4 > len(r):
+        return None
+    us = r[a] << 8 | r[a + 1]
+    if us < 0x20:
+        return None
+    x = rtm_decode(r, a + 2, us)
+    if not x or len(x[0]) != us:
+        return None
+    return x[0], x[1] + 2
+
+
+def _rtm_d(r, a):
+    if a & 1:
+        return None
+    x = rtm_decode(r, a)
+    if not x or len(x[0]) < 0x20 or x[1] >= len(x[0]):
+        return None
+    return x
+
+
+def rtm_scan(rom):
+    r = bytes(rom)
+    n = len(r)
+    if r.find(_MD_SIG) < 0:
+        return []
+    # вказівники: 32-бітні BE значення на парних адресах
+    U = {}
+    ptr_ok = []
+    for par in (0, 2):
+        for i in range(par, n - 3, 4):
+            v = r[i] << 24 | r[i + 1] << 16 | r[i + 2] << 8 | r[i + 3]
+            if 0x200 <= v < n - 4:
+                ptr_ok.append((i, v))
+    pos = {}
+    for i, v in ptr_ok:
+        pos[i] = v
+    ucache = {}
+    for i, v in ptr_ok:
+        if v & 1:
+            continue
+        if v not in ucache:
+            ucache[v] = _rtm_u(r, v)
+        if ucache[v]:
+            U.setdefault(v, []).append(i)
+    res = {}
+    for v, refs in U.items():
+        x = ucache[v]
+        res[v] = [v, len(x[0]), x[1], 'rtmd', {'u': 1, 'refs': tuple(sorted(refs))}]
+    # таблиці рівнів: безперервні ряди вказівників, де є блоки з полем розміру
+    D = {}
+    dcache = {}
+    for par in (0, 2):
+        i = par
+        while i < n - 3:
+            if i not in pos:
+                i += 4
+                continue
+            j = i
+            while j in pos:
+                j += 4
+            run = range(i, j, 4)
+            if len(run) >= 8 and sum(1 for k in run if pos[k] in U) >= 2:
+                good = []
+                for k in run:
+                    v = pos[k]
+                    if v not in dcache:
+                        dcache[v] = None if v in U else _rtm_d(r, v)
+                    good.append(v in U or dcache[v] is not None)
+                # блок без поля розміру приймаємо, лише якщо довкола в таблиці переважають блоки
+                for t, k in enumerate(run):
+                    v = pos[k]
+                    if v in U or not dcache[v]:
+                        continue
+                    w = good[max(0, t - 4):t + 5]
+                    if sum(w) >= 5:
+                        D.setdefault(v, []).append(k)
+            i = j + 4
+    for v, refs in D.items():
+        x = dcache[v]
+        res.setdefault(v, [v, len(x[0]), x[1], 'rtmd', {'u': 0, 'refs': tuple(sorted(refs))}])
+    out = []
+    end = 0
+    for v in sorted(res):
+        e = res[v]
+        if v < end:
+            continue
+        out.append(e)
+        end = v + e[2]
+    return out
+
+
+def _rtm_meta(e):
+    return e[4] if len(e) > 4 and isinstance(e[4], dict) else {}
+
+
+def rtm_unpack_at(r, a, u):
+    if u:
+        x = _rtm_u(r, a)
+        return x
+    x = rtm_decode(r, a)
+    return x
+
+
+def rtm_pack(data, meta):
+    s = rtm_encode(data)
+    if (meta or {}).get('u'):
+        if len(data) > 0xFFFF:
+            raise ValueError('Розпаковані дані більші за 64 КБ.')
+        s = len(data).to_bytes(2, 'big') + s
+    return s
+
+
+class RTMDFmt(MDGameBigFmt):
+    """Real Monsters (MD): вказівники на блоки — у таблиці рівнів, тож блок можна переносити."""
+
+    def pointers(self, app, e):
+        a = e[0].to_bytes(4, 'big')
+        return [p for p in _rtm_meta(e).get('refs', ()) if bytes(app.rom[p:p + 4]) == a]
+
+    def pack_for(self, rom, e, data):
+        return rtm_pack(data, _rtm_meta(e))
+
+    def target_problem(self, dlg, tgt):
+        if tgt & 1:
+            return ('Адреса блоку має бути парною.', True)
+        if tgt != dlg.entry[0] and not self.pointers(dlg.app, dlg.entry):
+            return ('Вказівника на блок не знайдено: замінити можна лише на тому ж місці.', True)
+        return None
+
+    def reprobe(self, app, e):
+        x = rtm_unpack_at(app.rom, e[0], _rtm_meta(e).get('u'))
+        return [e[0], len(x[0]), x[1], 'rtmd', e[4]] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        m = dict(_rtm_meta(entry))
+        x = rtm_unpack_at(app.rom, target, m.get('u'))
+        if not x:
+            return []
+        m['refs'] = tuple(ptrs or m.get('refs', ()))
+        return [[target, len(x[0]), x[1], 'rtmd', m]]
+
+
 def detect(rom, platform):
+    if platform == 'md':
+        return bytes(rom).find(_MD_SIG) >= 0
     return platform == 'snes' and bytes(rom).find(_SIG) >= 0
 
 
 def scan_tables(rom, platform):
+    if platform == 'md':
+        return rtm_scan(rom)
     return rt_scan(rom) if platform == 'snes' else []
 
 
@@ -371,6 +652,8 @@ def scan_full(rom, platform, opt):
 
 
 def unpack(rom, e):
+    if e[3] == 'rtmd':
+        return rtm_unpack_at(rom, e[0], _rtm_meta(e).get('u'))
     x = rt_lz(rom, e[0])
     if not x:
         return None
@@ -378,15 +661,20 @@ def unpack(rom, e):
 
 
 def pack(data, kind, meta):
+    if kind == 'rtmd':
+        return rtm_pack(data, meta)
     F = (meta or {}).get('f', 1)
     return rt_encode(rt_unpost(F, data), F)
 
 
 def probe_block(rom, off, kind, max_size, strict):
+    if kind == 'rtmd':
+        x = _rtm_u(rom, off) or rtm_decode(rom, off)
+        return x if x and x[0] else None
     x = rt_lz(rom, off)
     if not x or not x[0]:
         return None
     return rt_post(x[2], x[0]), x[1] - off
 
 
-BEHAVIORS = {'rtlz': RTFmt}
+BEHAVIORS = {'rtlz': RTFmt, 'rtmd': RTMDFmt}
