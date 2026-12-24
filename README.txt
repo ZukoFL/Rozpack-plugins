@@ -227,6 +227,9 @@
                    The Empire Strikes Back (SNES);
                    WWF WrestleMania: The Arcade Game (SNES): Eclipse за форматом і тайли спрайтів з масками (лише на місці)
                    The Punisher (MD): LZSS — графіка рівнів і персонажів (можна переносити; захист гри — суми ROM — оновлюється сам)
+  sensible.py      Sensible Software: Cannon Fodder (SNES) — 6 стиснених наборів тайлів місцевості (бітовий LZ;
+                   у ромі вони лежать пікселями по 4 біти, Rozpack показує їх як тайли SNES 4bpp). Кількість тайлів
+                   лишається; блок можна переносити на парну адресу
   twon.py          2n Productions: бітовий LZ (007: The World Is Not Enough, GBC); той самий LZ і RLE карт
                    рівнів у Bionic Commando: Elite Forces (GBC); той самий LZ в Asterix: Search for Dogmatix
                    (GBC: тайли, карти екранів — лише заміна на місці); копії розпаковувача в банках заставок
