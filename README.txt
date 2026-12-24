@@ -277,6 +277,8 @@
                    True Lies (MD): банки кадрів спрайтів (RLE, кадри по 128 байтів), банк можна переносити
   blackpearl.py    Black Pearl Software: LZ ресурсів The Mask (SNES), з перестановками бітів для тайлів
   realtime.py      Realtime Associates: LZ графіки й карт AAAHH!!! Real Monsters (SNES); тайли й карти показано вже готовими
+  polestar.py      Polestar: LZSS Magical Pop'n (SNES) — 691 блок (тайли, карти); розмір лишається; блоки з адресою
+                   в таблицях гри (665) можна переносити в межах 32-КБ банку
   quintet.py       Quintet: LZ з кільцем 256 байт (ActRaiser 2, SNES); блоки з адресою в коді можна переносити, решту — лише на місце
                    Illusion of Gaia (SNES): той самий формат — 498 блоків (тайли, карти); адреси в скриптах — лише на місце
   jorudan.py       Jorudan: LZSS графіки Alien vs. Predator (SNES), ресурси з таблиць банків — лише на місце оригіналу
