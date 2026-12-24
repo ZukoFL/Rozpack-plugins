@@ -281,6 +281,8 @@
   vicarious.py     Vicarious Visions: LZ/RLE з байтом-маркером (Spider-Man, SpongeBob: Legend of the Lost Spatula, GBC)
   factor5.py       Factor 5: LZ з копіями від початку виводу (Contra: The Alien Wars, Animaniacs, GB);
                    Super Turrican 2 (SNES): LZ «PH» і LZ з розміром (лише на місці, рівно тієї ж довжини)
+                   Mega Turrican (MD): LZ «PH» — 21 блок графіки (заставки, рівні), блоки можна переносити
+                   (на парну адресу)
   beam.py          Beam Software: бітовий LZ Shadowrun (SNES): тайли, шрифт, карти; кадри спрайтів по 128 байтів (лише на місці);
                    True Lies (MD): банки кадрів спрайтів (RLE, кадри по 128 байтів), банк можна переносити
   blackpearl.py    Black Pearl Software: LZ ресурсів The Mask (SNES), з перестановками бітів для тайлів

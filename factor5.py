@@ -1,14 +1,16 @@
 # -*- coding: utf-8 -*-
-"""Плагін Rozpack. Factor 5: LZ з копіями від початку виводу (Contra: The Alien Wars, Animaniacs, GB).
+"""Плагін Rozpack. Factor 5: LZ з копіями від початку виводу (Contra: The Alien Wars, Animaniacs, GB;
+Super Turrican 2, SNES; Mega Turrican, Mega Drive).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Factor 5 (Contra: The Alien Wars, Animaniacs, Super Turrican 2)'
-PLATFORMS = ('gb', 'snes')
+NAME = 'Factor 5 (Contra: The Alien Wars, Animaniacs, Super Turrican 2, Mega Turrican)'
+PLATFORMS = ('gb', 'snes', 'md')
 ORDER = 85
-FORMATS = {'f5lz': 'Factor 5 LZ', 'f5ph': 'Factor 5 LZ «PH» (Super Turrican 2)', 'f5sz': 'Factor 5 LZ (Super Turrican 2)'}
+FORMATS = {'f5lz': 'Factor 5 LZ', 'f5ph': 'Factor 5 LZ «PH» (Super Turrican 2)', 'f5sz': 'Factor 5 LZ (Super Turrican 2)',
+           'f5pm': 'Factor 5 LZ «PH» (Mega Turrican)'}
 
 
 # =====================================================================
@@ -406,15 +408,88 @@ class STFmt(Fmt):
 
 
 # =====================================================================
+#  Mega Turrican (MD): той самий формат «PH» (['PH'][u16 LE розмір] + команди). Адреси блоків —
+#  32-бітні (LEA #блок,A0 перед викликом розпаковувача, таблиця вказівників) — блок можна переносити.
+# =====================================================================
+_MT_SIG = bytes.fromhex('101848806b0812d851c8fffc')
+
+
+def mt_scan(rom):
+    r = bytes(rom)
+    if r.find(_MT_SIG) < 0:
+        return []
+    n = len(r)
+    blocks = {}
+    i = r.find(b'PH')
+    while i >= 0:
+        x = st_decode(r, i)
+        if x and len(x[0]) >= 16 and x[1] < len(x[0]) + 8:
+            blocks[i] = x
+        i = r.find(b'PH', i + 1)
+    refs = {o: [] for o in blocks}
+    for i in range(0, n - 4, 2):
+        v = r[i] << 24 | r[i + 1] << 16 | r[i + 2] << 8 | r[i + 3]
+        if v in refs:
+            refs[v].append(i)
+    res = []
+    end = -1
+    for o in sorted(blocks):
+        x = blocks[o]
+        if o < end or not refs[o]:
+            continue
+        res.append([o, len(x[0]), x[1], 'f5pm', {'refs': tuple(refs[o])}])
+        end = o + x[1]
+    return res
+
+
+class MTFmt(Fmt):
+    """Mega Turrican: адреси блоків — 32-бітні вказівники, блок можна переносити."""
+    WARN_BIGGER = True
+
+    def pointers(self, app, e):
+        return list(e[4]['refs'])
+
+    def pack_for(self, rom, e, data):
+        return st_encode(data, 'f5ph')
+
+    def target_problem(self, dlg, tgt):
+        if tgt & 1:
+            return ('Блок має починатися з парної адреси.', True)
+        return None
+
+    def repoint(self, app, entry, target, ptrs):
+        k = 0
+        for p in entry[4]['refs']:
+            if p in ptrs:
+                struct.pack_into('>I', app.rom, p, target)
+                k += 1
+        return k
+
+    def reprobe(self, app, e):
+        x = st_decode(app.rom, e[0])
+        return [e[0], len(x[0]), x[1], 'f5pm', e[4]] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        x = st_decode(app.rom, target)
+        return [[target, len(x[0]), x[1], 'f5pm', entry[4]]] if x else []
+
+
+# =====================================================================
 #  Підключення до Rozpack
 # =====================================================================
 def detect(rom, platform):
+    if platform == 'md':
+        return bytes(rom).find(_MT_SIG) >= 0
     if platform == 'snes':
         return _ST_SIG.search(bytes(rom)) is not None
     return platform == 'gb' and bytes(rom).find(_DEC_SIG) >= 0
 
 
 def scan_tables(rom, platform):
+    if platform == 'md':
+        return mt_scan(rom)
     if platform == 'snes':
         return st_scan(rom)
     return f5_scan(rom) if platform == 'gb' else []
@@ -425,7 +500,7 @@ def scan_full(rom, platform, opt):
 
 
 def unpack(rom, e):
-    if e[3] in ('f5ph', 'f5sz'):
+    if e[3] in ('f5ph', 'f5sz', 'f5pm'):
         x = st_decode(rom, e[0])
         return (x[0], x[1]) if x else None
     r = f5_decode(rom, e[0])
@@ -433,6 +508,8 @@ def unpack(rom, e):
 
 
 def pack(data, kind, meta):
+    if kind == 'f5pm':
+        return st_encode(data, 'f5ph')
     if kind in ('f5ph', 'f5sz'):
         n = meta.get('n') if isinstance(meta, dict) else None
         if n is not None and len(data) != n:
@@ -446,11 +523,11 @@ def pack(data, kind, meta):
 
 
 def probe_block(rom, off, kind, max_size, strict):
-    if kind in ('f5ph', 'f5sz'):
+    if kind in ('f5ph', 'f5sz', 'f5pm'):
         x = st_decode(rom, off)
         return (len(x[0]), x[1]) if x else None
     r = f5_decode(rom, off, max_size)
     return (len(r[0]), r[1] - off) if r and r[2] else None
 
 
-BEHAVIORS = {'f5lz': F5Fmt, 'f5ph': STFmt, 'f5sz': STFmt}
+BEHAVIORS = {'f5lz': F5Fmt, 'f5ph': STFmt, 'f5sz': STFmt, 'f5pm': MTFmt}
