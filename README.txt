@@ -197,6 +197,7 @@
                    Streets of Rage (MD): Kosinski і Enigma з таблиць рівнів;
                    Golden Axe II (MD): RLE клітинок розкладки рівнів;
                    Shinobi III (MD): LZ групами по 8 елементів (записи з заголовком, таблиці, код)
+                   Sonic Compilation (MD): блоки Kosinski з коду шукаються в кожній грі збірки
                    Batman Returns (MD): LZ бітовим потоком — 64 блоки графіки й карт, можна переносити
                    (на парну адресу)
   digital_eclipse.py Digital Eclipse: RNC ProPack 2 із заголовком і без (Alice in Wonderland, Mortal Kombat 4, Ghosts'n Goblins, GBC)

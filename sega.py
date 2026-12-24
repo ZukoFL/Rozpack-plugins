@@ -7,7 +7,7 @@ Golden Axe II (RLE клітинок рівня), Shinobi III (LZ групами 
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Sega (Comix Zone, Sonic the Hedgehog 2, Streets of Rage, Golden Axe II, Shinobi III, Batman Returns)'
+NAME = 'Sega (Comix Zone, Sonic the Hedgehog 2, Sonic Compilation, Streets of Rage, Golden Axe II, Shinobi III, Batman Returns)'
 PLATFORMS = ('md',)
 ORDER = 62
 FORMATS = {'czl': 'Sega LZSS (тайли)', 'czm': 'Sega LZSS (карта)', 'czb': 'Sega, словник',
@@ -854,31 +854,46 @@ class ComixDictFmt(MDGameFmt):
 _KOSDEC_SIG = bytes.fromhex('558f1f5800011e983a17780f')
 
 
+def _segments(rom):
+    """Початки ігор у збірці (Sonic Compilation: кожна гра — своя частина по 1 МБ із власним
+    заголовком SEGA); для звичайного рому — лише 0."""
+    seg = [0]
+    for s in range(0x100000, len(rom) - 0x200, 0x100000):
+        if rom[s + 0x100:s + 0x104] == b'SEGA':
+            seg.append(s)
+    return seg
+
+
 def _kosdec_targets(rom):
-    """Адреси розпаковувача Kosinski і переходів на нього (jmp/bra)."""
-    k = rom.find(_KOSDEC_SIG, 0, min(len(rom), 0x80000))
-    if k < 0:
-        return set()
-    t = {k}
-    for i in range(0, min(len(rom), 0x80000) - 6, 2):
-        w = rom[i:i + 2]
-        if w == b'\x4e\xf9' and int.from_bytes(rom[i + 2:i + 6], 'big') == k:
-            t.add(i)
-        elif w == b'\x60\x00' and i + 2 + int.from_bytes(rom[i + 2:i + 4], 'big', signed=True) == k:
-            t.add(i)
+    """Адреси розпаковувача Kosinski і переходів на нього (jmp/bra) — у кожній грі збірки."""
+    t = set()
+    for s in _segments(rom):
+        lim = min(len(rom), s + 0x80000)
+        k = rom.find(_KOSDEC_SIG, s, lim)
+        if k < 0:
+            continue
+        t.add(k)
+        for i in range(s, lim - 6, 2):
+            w = rom[i:i + 2]
+            if w == b'\x4e\xf9' and int.from_bytes(rom[i + 2:i + 6], 'big') == k:
+                t.add(i)
+            elif w == b'\x60\x00' and i + 2 + int.from_bytes(rom[i + 2:i + 4], 'big', signed=True) == k:
+                t.add(i)
     return t
 
 
 def _calls_to(rom, targets, lim=0x80000):
     res = []
-    for i in range(0, min(len(rom), lim) - 6, 2):
-        w = rom[i:i + 2]
-        if w in (b'\x4e\xb9', b'\x4e\xf9') and int.from_bytes(rom[i + 2:i + 6], 'big') in targets:
-            res.append(i)
-        elif w in (b'\x61\x00', b'\x60\x00', b'\x4e\xba') and i + 2 + int.from_bytes(rom[i + 2:i + 4], 'big', signed=True) in targets:
-            res.append(i)
-        elif rom[i] in (0x61, 0x60) and rom[i + 1] not in (0, 0xFF) and i + 2 + ((rom[i + 1] ^ 0x80) - 0x80) in targets:
-            res.append(i)
+    for s in _segments(rom):
+        for i in range(s, min(len(rom), s + lim) - 6, 2):
+            w = rom[i:i + 2]
+            if w in (b'\x4e\xb9', b'\x4e\xf9') and int.from_bytes(rom[i + 2:i + 6], 'big') in targets:
+                res.append(i)
+            elif (w in (b'\x61\x00', b'\x60\x00', b'\x4e\xba') and
+                  i + 2 + int.from_bytes(rom[i + 2:i + 4], 'big', signed=True) in targets):
+                res.append(i)
+            elif rom[i] in (0x61, 0x60) and rom[i + 1] not in (0, 0xFF) and i + 2 + ((rom[i + 1] ^ 0x80) - 0x80) in targets:
+                res.append(i)
     return res
 
 
