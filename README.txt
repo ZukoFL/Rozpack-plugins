@@ -232,6 +232,8 @@
   sensible.py      Sensible Software: Cannon Fodder (SNES) — 6 стиснених наборів тайлів місцевості (бітовий LZ;
                    у ромі вони лежать пікселями по 4 біти, Rozpack показує їх як тайли SNES 4bpp). Кількість тайлів
                    лишається; блок можна переносити на парну адресу
+  titus.py         Titus: стиснення DIET у Prince of Persia 2 (SNES) — 174 блоки тайлів і спрайтів; розмір лишається;
+                   блоки з адресою в коді (26) можна переносити в межах 32-КБ банку, решту — лише на місці
   twon.py          2n Productions: бітовий LZ (007: The World Is Not Enough, GBC); той самий LZ і RLE карт
                    рівнів у Bionic Commando: Elite Forces (GBC); той самий LZ в Asterix: Search for Dogmatix
                    (GBC: тайли, карти екранів — лише заміна на місці); копії розпаковувача в банках заставок
