@@ -224,6 +224,8 @@
                    Chase H.Q. II (MD: тайли «нулі + XOR рядків»; більшість можна переносити)
   eurocom.py       Virgin LZ (The Jungle Book, RoboCop versus The Terminator, MD);
                    Eurocom LZ з кінця (Atlantis: The Lost Empire, GBC: тайли рівнів — лише заміна на місці)
+  codemasters.py   Codemasters: стиснення Imploder «IMP!» (Micro Machines 2: Turbo Tournament, MD) — 321 блок
+                   графіки, шрифтів і карт; блоки можна переносити (на парну адресу)
   piko.py          Piko Interactive: LZSS Duke Nukem 3D (Mega Drive, 2015) — заставки, меню, рамка екрана,
                    картинки епізодів (17 блоків); блоки 'pkls' можна переносити, 'pkla' — лише на місці
   probe.py         Probe, архіви спрайтів (Mortal Kombat II, MD), Probe LZ (Alien 3, SNES),
