@@ -17,6 +17,8 @@
                    Mickey to Donald: Magical Adventure 3 (SNES: ті самі формати, виклики через JML і скрипти)
                    Bonkers (SNES): ті самі тайли з масками (224 блоки: спрайти, фони, екрани); блоки з
                    вказівником можна переносити в межах 32-КБ банку
+                   The King of Dragons (SNES): тайли, закодовані по площинах (186 блоків з таблиці ресурсів);
+                   кількість тайлів лишається; блок можна переносити куди завгодно
   kemco.py         Kemco: LZSS ресурсів тайлів і карт (Batman Beyond: Return of the Joker, GBC);
                    LZSS і RLE тайлів, карт екранів і рівнів (Bugs Bunny Crazy Castle 3 і 4, GBC);
                    RLE екранів 20×18 (Bugs Bunny Crazy Castle II, GB)

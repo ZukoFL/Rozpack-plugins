@@ -9,7 +9,7 @@ API = 1
 NAME = 'Capcom'
 PLATFORMS = ('gba', 'nds', 'snes', 'gb')
 ORDER = 10
-FORMATS = {'capcom': 'Capcom LZ', 'mmx': 'Capcom MMX', 'bofm': 'Capcom BoF', 'bof2': 'Capcom BoF2', 'cap8': 'Capcom 8', 'gbcap': 'Capcom GB', 'oosz': 'Capcom GBC', 'dwrl': 'Capcom RLE з маркером', 'cff3': 'Capcom LZ (Final Fight 3)', 'dcbg': "Capcom, тайли фонів (Demon's Crest)", 'dcsp': "Capcom, спрайти (Demon's Crest)", 'cff2': 'Capcom LZ (Final Fight 2)', 'wglz': 'Capcom LZ (War of the Gems)', 'wgtl': 'Capcom, тайли з масками (War of the Gems, Bonkers)', 'wgsz': 'Capcom LZSS 2 КБ (War of the Gems)', 'ssf2': 'Capcom, групи з масками (Super Street Fighter II)', 'krlz': 'Capcom LZSS (Knights of the Round)', 'sgng': "Capcom LZ (Super Ghouls'n Ghosts, GBA)"}
+FORMATS = {'capcom': 'Capcom LZ', 'mmx': 'Capcom MMX', 'bofm': 'Capcom BoF', 'bof2': 'Capcom BoF2', 'cap8': 'Capcom 8', 'gbcap': 'Capcom GB', 'oosz': 'Capcom GBC', 'dwrl': 'Capcom RLE з маркером', 'cff3': 'Capcom LZ (Final Fight 3)', 'dcbg': "Capcom, тайли фонів (Demon's Crest)", 'dcsp': "Capcom, спрайти (Demon's Crest)", 'cff2': 'Capcom LZ (Final Fight 2)', 'wglz': 'Capcom LZ (War of the Gems)', 'wgtl': 'Capcom, тайли з масками (War of the Gems, Bonkers)', 'wgsz': 'Capcom LZSS 2 КБ (War of the Gems)', 'ssf2': 'Capcom, групи з масками (Super Street Fighter II)', 'krlz': 'Capcom LZSS (Knights of the Round)', 'sgng': "Capcom LZ (Super Ghouls'n Ghosts, GBA)", 'kdpl': 'Capcom, тайли по площинах (The King of Dragons)'}
 
 
 _CAPCOM_SIG = _re.compile(
@@ -3695,9 +3695,375 @@ def scan_full(rom, platform, opt):
     return []
 
 
+# =====================================================================
+#  The King of Dragons (SNES, HiROM): 'kdpl' — тайли, закодовані по площинах. Блок: [режим: старший
+#  півбайт 0 / $10 (байт прапорців на кожні 8 тайлів, молодший біт першим) / $80 (завжди); молодший
+#  півбайт 0 — 2bpp, інакше 4bpp], далі тайли, кінець — $FF.
+#  Тайл 4bpp: 2 байти b1 b2 — коди площин p0 = b2>>5, p1 = (b2>>1)&15, p2 = ((b1|b2<<8)>>5)&15, p3 = b1&31
+#  ($1E/$1D замість b1 — увесь тайл 0/$FF, 1 байт). Тайл 2bpp: 1 байт, p0 = b>>5, p1 = (b>>1)&15.
+#  Коди площин — нулі, $FF, копія/інверсія/OR/AND/XOR уже розкодованих площин, «одна точка»,
+#  повтори рядків чи стовпців, маска 0/$FF + байти, 8 байтів як є. Після площин (режим $80 або прапорець)
+#  p2 ^= p3, p1 ^= p2, p0 ^= p1. Розпаковувач $C40E15; адреси блоків — у таблиці ресурсів ($C50000).
+# =====================================================================
+_KD_DEC = bytes.fromhex('c230e220a428b724852fc8842829ffc91ef010c91df020c9fff033')
+_KD_TAB = _re.compile(rb'\xa5\x00\x30\x15\x0a\x18\x65\x00\xaa\xbf(...)\x85\x20\xbf..(.)\x29\xff\x00\x85\x22', _re.S)
+_KD_T = (('z', 'f', 'pix', 'npix', 'rep', 'm0', 'mf', 'raw'),
+         ('z', 'f', 'c0', 'n0', 'pix', 'npix', 'rep', 'm0', 'mf', 'raw'),
+         ('z', 'f', 'c0', 'c1', 'n0', 'n1', 'o01', 'a01', 'x01', 'pix', 'npix', 'rep', 'm0', 'mf', 'raw'),
+         ('z', 'f', 'c0', 'c1', 'c2', 'n0', 'n1', 'n2', 'o01', 'o12', 'o02', 'o012', 'a01', 'a12', 'a02', 'a012',
+          'x01', 'x12', 'x02', 'x012', 'pix', 'npix', 'rep', 'm0', 'mf', 'raw'))
+
+
+def _kd_logic(o, P):
+    if o == 'z':
+        return bytes(8)
+    if o == 'f':
+        return b'\xff' * 8
+    k = o[0]
+    idx = [int(c) for c in o[1:]]
+    v = bytearray(P[idx[0] * 8:idx[0] * 8 + 8])
+    if k == 'c':
+        return bytes(v)
+    if k == 'n':
+        return bytes(255 - x for x in v)
+    for j in idx[1:]:
+        w = P[j * 8:j * 8 + 8]
+        for y in range(8):
+            if k == 'o':
+                v[y] |= w[y]
+            elif k == 'a':
+                v[y] &= w[y]
+            else:
+                v[y] ^= w[y]
+    return bytes(v)
+
+
+def _kd_op(o, P, pl, r, q):
+    if o == 'pix' or o == 'npix':
+        c = r[q]
+        q += 1
+        if c >> 3 >= 8:
+            return None
+        v = bytearray(8) if o == 'pix' else bytearray(b'\xff' * 8)
+        v[c >> 3] = (1 << (c & 7)) if o == 'pix' else 255 - (1 << (c & 7))
+    elif o == 'rep':
+        c = r[q]
+        prev = r[q + 1]
+        q += 2
+        vals = [prev]
+        for k in range(7):
+            if (c << (k + 1)) & 0x80:
+                prev = r[q]
+                q += 1
+            vals.append(prev)
+        if c & 0x80:
+            v = bytearray(8)
+            for k, cb in enumerate(vals):
+                for y in range(8):
+                    if cb & (0x80 >> y):
+                        v[y] |= 0x80 >> k
+        else:
+            v = vals
+    elif o == 'm0' or o == 'mf':
+        c = r[q]
+        q += 1
+        v = bytearray()
+        for k in range(8):
+            if (c << k) & 0x80:
+                v.append(r[q])
+                q += 1
+            else:
+                v.append(0 if o == 'm0' else 0xFF)
+    elif o == 'raw':
+        v = r[q:q + 8]
+        if len(v) < 8:
+            raise IndexError
+        q += 8
+    else:
+        v = _kd_logic(o, P)
+    P[pl * 8:pl * 8 + 8] = bytes(v)
+    return q
+
+
+def kd_decode(r, p, maxtiles=4096):
+    """(дані, довжина) або None."""
+    try:
+        b0 = r[p]
+        mode = b0 & 0xF0
+        b4 = (b0 & 0x0F) != 0
+        if mode not in (0, 0x10, 0x80):
+            return None
+        q = p + 1
+        out = bytearray()
+        fc = 8
+        fl = 0
+        tiles = 0
+        while True:
+            xor = mode == 0x80
+            if mode == 0x10:
+                if fc == 8:
+                    fl = r[q]
+                    q += 1
+                    fc = 0
+                fc += 1
+                xor = bool(fl & 1)
+                fl >>= 1
+            P = bytearray(32)
+            if b4:
+                b1 = r[q]
+                if b1 == 0xFF:
+                    q += 1
+                    break
+                if b1 in (0x1E, 0x1D):
+                    q += 1
+                    P = bytearray((0 if b1 == 0x1E else 0xFF,) * 32)
+                    xor = False
+                else:
+                    b2 = r[q + 1]
+                    q += 2
+                    codes = ((b2 >> 5) & 7, (b2 >> 1) & 15, ((b1 | b2 << 8) >> 5) & 15, b1 & 31)
+                    for pl in range(4):
+                        if codes[pl] >= len(_KD_T[pl]):
+                            return None
+                        q = _kd_op(_KD_T[pl][codes[pl]], P, pl, r, q)
+                        if q is None:
+                            return None
+                    if xor:
+                        for x in range(8):
+                            P[16 + x] ^= P[24 + x]
+                            P[8 + x] ^= P[16 + x]
+                            P[x] ^= P[8 + x]
+                for y in range(8):
+                    out.append(P[y])
+                    out.append(P[8 + y])
+                for y in range(8):
+                    out.append(P[16 + y])
+                    out.append(P[24 + y])
+            else:
+                b = r[q]
+                q += 1
+                if b == 0xFF:
+                    break
+                if b in (0x1E, 0x1D):
+                    P = bytearray((0 if b == 0x1E else 0xFF,) * 32)
+                else:
+                    codes = ((b >> 5) & 7, (b >> 1) & 15)
+                    for pl in range(2):
+                        if codes[pl] >= len(_KD_T[pl]):
+                            return None
+                        q = _kd_op(_KD_T[pl][codes[pl]], P, pl, r, q)
+                        if q is None:
+                            return None
+                for y in range(8):
+                    out.append(P[y])
+                    out.append(P[8 + y])
+            tiles += 1
+            if tiles > maxtiles:
+                return None
+        if not tiles:
+            return None
+        return bytes(out), q - p
+    except IndexError:
+        return None
+
+
+def _kd_plane_best(pl, T, S):
+    """Найкоротший код площини pl (значення T[pl]) при вже записаних площинах S[0..pl-1]: (код, байти)."""
+    v = T[pl]
+    best = None
+    names = _KD_T[pl]
+    for code, o in enumerate(names):
+        if o in ('pix', 'npix', 'rep', 'm0', 'mf', 'raw'):
+            continue
+        if _kd_logic(o, S) == v:
+            return code, b''
+    cands = []
+    nz = [y for y in range(8) if v[y]]
+    if len(nz) == 1 and bin(v[nz[0]]).count('1') == 1:
+        cands.append(('pix', bytes((nz[0] << 3 | (v[nz[0]].bit_length() - 1),))))
+    nf = [y for y in range(8) if v[y] != 0xFF]
+    if len(nf) == 1 and bin(255 - v[nf[0]]).count('1') == 1:
+        cands.append(('npix', bytes((nf[0] << 3 | ((255 - v[nf[0]]).bit_length() - 1),))))
+    # повтори рядків / стовпців
+    for colm in (False, True):
+        if colm:
+            vals = [sum(((v[y] >> (7 - k)) & 1) << (7 - y) for y in range(8)) for k in range(8)]
+        else:
+            vals = list(v)
+        c = 0x80 if colm else 0
+        data = bytearray((vals[0],))
+        for k in range(1, 8):
+            if vals[k] != vals[k - 1]:
+                c |= 0x80 >> k
+                data.append(vals[k])
+        if colm or True:
+            cands.append(('rep', bytes((c,)) + bytes(data)))
+    for o, fill in (('m0', 0), ('mf', 0xFF)):
+        c = 0
+        data = bytearray()
+        for k in range(8):
+            if v[k] != fill:
+                c |= 0x80 >> k
+                data.append(v[k])
+        cands.append((o, bytes((c,)) + bytes(data)))
+    cands.append(('raw', bytes(v)))
+    o, b = min(cands, key=lambda x: len(x[1]))
+    return names.index(o), b
+
+
+def _kd_tile(T, b4):
+    """T — площини (4×8 або 2×8 байтів). → (байти заголовка+даних)."""
+    S = bytearray(32)
+    codes = []
+    body = b''
+    for pl in range(4 if b4 else 2):
+        code, b = _kd_plane_best(pl, [bytes(T[i * 8:i * 8 + 8]) for i in range(4)], S)
+        codes.append(code)
+        body += b
+        S[pl * 8:pl * 8 + 8] = T[pl * 8:pl * 8 + 8]
+    if b4:
+        b1 = (codes[3] & 31) | (codes[2] & 7) << 5
+        b2 = (codes[2] >> 3) | codes[1] << 1 | codes[0] << 5
+        return bytes((b1, b2)) + body
+    return bytes((codes[0] << 5 | codes[1] << 1,)) + body
+
+
+def kd_encode(data, mode_byte):
+    d = bytes(data)
+    b4 = (mode_byte & 0x0F) != 0
+    mode = mode_byte & 0xF0
+    ts = 32 if b4 else 16
+    if not d or len(d) % ts:
+        raise ValueError('Розмір має бути кратний %d байтам.' % ts)
+    out = bytearray((mode_byte,))
+    nt = len(d) // ts
+    flpos = -1
+    for t in range(nt + 1):
+        if mode == 0x10 and t % 8 == 0:
+            flpos = len(out)
+            out.append(0)
+        if t == nt:
+            out.append(0xFF)
+            break
+        tile = d[t * ts:(t + 1) * ts]
+        if b4:
+            T = bytearray(32)
+            for y in range(8):
+                T[y], T[8 + y] = tile[2 * y], tile[2 * y + 1]
+                T[16 + y], T[24 + y] = tile[16 + 2 * y], tile[17 + 2 * y]
+        else:
+            T = bytearray(32)
+            for y in range(8):
+                T[y], T[8 + y] = tile[2 * y], tile[2 * y + 1]
+        if all(x == 0 for x in tile) or all(x == 0xFF for x in tile):
+            out.append(0x1E if tile[0] == 0 else 0x1D)
+            continue
+        plain = _kd_tile(T, b4)
+        enc = plain
+        use_x = False
+        if b4 and mode in (0x10, 0x80):
+            F = bytearray(T)
+            for x in range(8):                        # обернене до p2^=p3, p1^=p2, p0^=p1
+                F[x] = T[x] ^ T[8 + x]
+                F[8 + x] = T[8 + x] ^ T[16 + x]
+                F[16 + x] = T[16 + x] ^ T[24 + x]
+            xe = _kd_tile(F, True)
+            if mode == 0x80 or len(xe) < len(plain):
+                enc = xe
+                use_x = True
+        if use_x and mode == 0x10:
+            out[flpos] |= 1 << (t % 8)
+        out += enc
+    return bytes(out)
+
+
+def kd_scan(rom):
+    r = bytes(rom)
+    if not snes_is_hirom(r):
+        return []
+    hdr = snes_copier_header(r)
+    b = r[hdr:] if hdr else r
+    if b.find(_KD_DEC, 0, min(len(b), 0x80000)) < 0:
+        return []
+    m = _KD_TAB.search(b, 0, min(len(b), 0x80000))
+    if not m:
+        return []
+    a = m.group(1)
+    t = (a[2] & 0x3F) << 16 | a[1] << 8 | a[0]
+    n = len(b)
+    blocks = {}
+    i = 0
+    while t + 3 * i + 3 <= n:
+        q = t + 3 * i
+        bk = b[q + 2]
+        if bk < 0xC0 or ((bk & 0x3F) << 16) >= n:
+            break
+        o = (bk & 0x3F) << 16 | b[q + 1] << 8 | b[q]
+        if o < n:
+            if o not in blocks:
+                blocks[o] = [kd_decode(b, o), []]
+            blocks[o][1].append(hdr + q)
+        i += 1
+    res = []
+    for o in sorted(blocks):
+        x, refs = blocks[o]
+        if not x:
+            continue
+        if res and res[-1][0] + res[-1][2] > hdr + o:
+            continue
+        res.append([hdr + o, len(x[0]), x[1], 'kdpl', {'n': len(x[0]), 'mode': b[o], 'refs': tuple(refs)}])
+    return res
+
+
+class CapcomKDFmt(Fmt):
+    """King of Dragons: адреса блоку — у таблиці ресурсів, тож блок можна переносити куди завгодно."""
+    SNES_POINTERS = True
+    WARN_BIGGER = True
+
+    def _m(self, e):
+        return e[4] if len(e) > 4 and isinstance(e[4], dict) else {}
+
+    def pointers(self, app, e):
+        return list(self._m(e).get('refs', ()))
+
+    def dialog_pointers(self, dlg):
+        return self.pointers(dlg.app, dlg.entry)
+
+    def target_problem(self, dlg, tgt):
+        if tgt != dlg.entry[0] and not self.pointers(dlg.app, dlg.entry):
+            return ('Вказівника на блок не знайдено: замінити можна лише на тому ж місці.', True)
+        if tgt - snes_copier_header(dlg.app.rom) >= 0x400000:
+            return ('Блок має лежати в перших 4 МБ ROM.', True)
+        return None
+
+    def repoint(self, app, entry, target, ptrs):
+        o = target - snes_copier_header(app.rom)
+        k = 0
+        for q in self._m(entry).get('refs', ()):
+            if q in ptrs:
+                app.rom[q:q + 3] = bytes((o & 0xFF, o >> 8 & 0xFF, 0xC0 | o >> 16))
+                k += 1
+        return k
+
+    def reprobe(self, app, e):
+        x = kd_decode(app.rom, e[0])
+        return [e[0], len(x[0]), x[1], 'kdpl', e[4]] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        x = kd_decode(app.rom, target)
+        if not x:
+            return []
+        m = dict(self._m(entry))
+        if target != entry[0]:
+            m['refs'] = tuple(q for q in m.get('refs', ()) if q in ptrs)
+        return [[target, len(x[0]), x[1], 'kdpl', m]]
+
+
 def scan_tables(rom, platform):
     if platform == 'snes':
-        return mmx_scan(rom) + capsnes_scan(rom) + bofm_scan(rom) + bof2_scan(rom) + dc_scan(rom) + ff2_scan(rom) + wg_scan(rom) + sf_scan(rom) + kr_scan(rom) + bk_scan(rom)
+        return mmx_scan(rom) + capsnes_scan(rom) + bofm_scan(rom) + bof2_scan(rom) + dc_scan(rom) + ff2_scan(rom) + wg_scan(rom) + sf_scan(rom) + kr_scan(rom) + bk_scan(rom) + kd_scan(rom)
     if platform == 'gb':
         return oosz_scan(rom) + dwrl_scan(rom)
     if platform in ('gba', 'nds'):
@@ -3737,6 +4103,8 @@ def unpack(rom, e):
     if f == 'krlz':
         x = kr_decode(rom, e[0])
         return (x[0], x[1] - e[0]) if x else None
+    if f == 'kdpl':
+        return kd_decode(rom, e[0])
     if f == 'sgng':
         x = sg_decode(rom, e[0])
         return (x[0], max(x[1], e[2])) if x else None
@@ -3776,6 +4144,11 @@ def pack(data, kind, meta):
         return sf_encode(data, meta)
     if kind == 'krlz':
         return kr_encode(data)
+    if kind == 'kdpl':
+        n = (meta or {}).get('n')
+        if n is not None and len(data) != n:
+            raise ValueError('Розмір має бути рівно %d байтів (стільки тайлів чекає гра).' % n)
+        return kd_encode(data, (meta or {}).get('mode', 0x11))
     if kind == 'sgng':
         n = (meta or {}).get('n')
         if n is not None and len(data) != n:
@@ -3797,4 +4170,4 @@ def probe_block(rom, off, kind, max_size, strict):
 BEHAVIORS = {'capcom': CapcomTableFmt, 'mmx': CapcomTableFmt, 'bofm': CapcomBoFFmt, 'bof2': CapcomBoFFmt,
              'cap8': Capcom8Fmt, 'gbcap': CapcomGBFmt, 'oosz': CapcomOraFmt, 'dwrl': CapcomDWFmt,
              'cff3': CapcomFF3Fmt, 'dcbg': CapcomDCFmt, 'dcsp': CapcomDCFmt, 'cff2': CapcomFF2Fmt,
-             'wglz': CapcomWGFmt, 'wgsz': CapcomWGFmt, 'wgtl': CapcomWGFmt, 'ssf2': CapcomSFFmt, 'krlz': CapcomKRFmt, 'sgng': CapcomSGFmt}
+             'wglz': CapcomWGFmt, 'wgsz': CapcomWGFmt, 'wgtl': CapcomWGFmt, 'ssf2': CapcomSFFmt, 'krlz': CapcomKRFmt, 'sgng': CapcomSGFmt, 'kdpl': CapcomKDFmt}
