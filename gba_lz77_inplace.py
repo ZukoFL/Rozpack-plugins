@@ -1,13 +1,14 @@
 """Плагін Rozpack. GBA: LZ77 BIOS без вказівників (лише заміна на місці).
 Mario Kart: Super Circuit, GT Advance 3: Pro Concept Racing, Mario vs. Donkey Kong,
 Mega Man Battle Network, Boktai: The Sun Is in Your Hand, Boktai 2: Solar Boy Django,
-The King of Fighters EX2: Howling Blood, X-Men: Reign of Apocalypse.
+The King of Fighters EX2: Howling Blood, X-Men: Reign of Apocalypse,
+Lara Croft Tomb Raider: The Prophecy.
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'GBA: LZ77 без вказівників (Mario Kart SC, GT Advance 3, Mario vs. DK, Mega Man BN, Boktai 1–2, KOF EX2, X-Men RoA)'
+NAME = 'GBA: LZ77 без вказівників (Mario Kart SC, GT Advance 3, Mario vs. DK, Mega Man BN, Boktai 1–2, KOF EX2, X-Men RoA, Tomb Raider: The Prophecy)'
 PLATFORMS = ('gba',)
 ORDER = 80
 FORMATS = {'iplz': 'GBA: LZ77 без вказівника (лише заміна на місці)'}
@@ -24,7 +25,8 @@ FORMATS = {'iplz': 'GBA: LZ77 без вказівника (лише заміна
 #  Mega Man Battle Network — графіка за зсувами у власних таблицях гри (розміри кратні 4);
 #  Boktai 1–2 — дані рівнів і екранів у архівах, де файл шукають за номером (розміри кратні 4);
 #  The King of Fighters EX2 — кадри спрайтів бійців (гра бере їх за зсувами у своїх таблицях);
-#  X-Men: Reign of Apocalypse — фони рівнів, спрайти, інтерфейс (зсуви у таблицях гри).
+#  X-Men: Reign of Apocalypse — фони рівнів, спрайти, інтерфейс (зсуви у таблицях гри);
+#  Lara Croft Tomb Raider: The Prophecy — тайли рівнів у записах [біти][2][к-сть тайлів] + LZ77 та ін.
 #  Після знайденого блоку пошук іде далі одразу за ним, а якщо там не LZ77 — з адреси, кратної 4.
 #  Плагін шукає решту перебором (суворо перевірений LZ77, розмір кратний 32, без вказівника) і
 #  показує як 'iplz': розпакування й пакування — як у LZ77 BIOS, але лише заміна на місці.
@@ -41,6 +43,7 @@ _GAMES = (
     ((b'U32E', b'U32P', b'U32J'), -1, 'гра знаходить блок через свої архіви (за номером), а не за вказівником', True),
     ((b'AEXE', b'AEXP', b'AEXJ'), -1, 'гра знаходить кадр спрайта за зсувом у своїх таблицях, а не за вказівником'),
     ((b'AXME', b'AXMP', b'AXMJ'), -1, 'гра знаходить блок за зсувом у своїх таблицях, а не за вказівником'),
+    ((b'AL9E', b'AL9P', b'AL9J'), -1, 'гра знаходить блок за зсувом у своїх записах, а не за вказівником', True),
 )
 
 
