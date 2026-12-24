@@ -231,6 +231,9 @@
                    Eurocom LZ з кінця (Atlantis: The Lost Empire, GBC: тайли рівнів — лише заміна на місці)
   codemasters.py   Codemasters: стиснення Imploder «IMP!» (Micro Machines 2: Turbo Tournament, MD) — 321 блок
                    графіки, шрифтів і карт; блоки можна переносити (на парну адресу)
+  teenyweeny.py    Teeny Weeny Games: стиснення «FRZ1» (Wolverine: Adamantium Rage, MD) — 190 блоків графіки;
+                   блоки з таблиць і записів скриптів можна переносити, решту (21) — лише на місці;
+                   стискач слабший за оригінальний, тож змінений блок зазвичай доведеться переносити
   piko.py          Piko Interactive: LZSS Duke Nukem 3D (Mega Drive, 2015) — заставки, меню, рамка екрана,
                    картинки епізодів (17 блоків); блоки 'pkls' можна переносити, 'pkla' — лише на місці
   probe.py         Probe, архіви спрайтів (Mortal Kombat II, MD), Probe LZ (Alien 3, SNES),
