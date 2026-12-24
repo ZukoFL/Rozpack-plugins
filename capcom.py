@@ -1397,6 +1397,17 @@ class CapcomBoFFmt(CapcomTableFmt):
     def SLACK(self):
         return {'bofm': 32, 'bof2': 64}[self.kind]
 
+    def pack_for(self, rom, e, data):
+        if self.kind != 'bof2':
+            return Fmt.pack_for(self, rom, e, data)
+        # перевірка блоків записує в таблицю режим 2 (як і вставка без діалогу) — тож і стискаємо режимом 2
+        d = bytes(data) + b'\0' * (-len(data) & 15)
+        hdr = snes_copier_header(rom)
+        b = _bof2_mode2(d, (e[0] - hdr) & 0xFFFF)
+        if len(b) > e[2]:                       # не поміститься — піде в кінець ROM
+            b = _bof2_mode2(d, (((len(rom) + 3) & ~3) - hdr) & 0xFFFF)
+        return b
+
     def blob(self, dlg, d, comp):
         tgt = parse_hex(dlg.v_target.get())
         pos = ((tgt or 0) - snes_copier_header(dlg.app.rom)) & (0x7FFF if self.kind == 'bofm' else 0xFFFF)
