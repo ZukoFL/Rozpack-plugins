@@ -7,13 +7,14 @@ Golden Axe II (RLE клітинок рівня), Shinobi III (LZ групами 
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Sega (Comix Zone, Sonic the Hedgehog 2, Sonic Compilation, Streets of Rage, Golden Axe II, Shinobi III, Batman Returns)'
+NAME = 'Sega (Comix Zone, Sonic the Hedgehog 2, Sonic Compilation, Sonic Crackers, Streets of Rage, Golden Axe II, Shinobi III, Batman Returns)'
 PLATFORMS = ('md',)
 ORDER = 62
 FORMATS = {'czl': 'Sega LZSS (тайли)', 'czm': 'Sega LZSS (карта)', 'czb': 'Sega, словник',
            'kosw': 'Kosinski (16-бітна таблиця)', 'garl': 'Sega RLE клітинок рівня (Golden Axe II)',
            'shr': 'Shinobi III LZ (запис із заголовком)', 'sht': 'Shinobi III LZ (таблиця)', 'shl': 'Shinobi III LZ',
-           'brlz': 'Batman Returns LZ (бітовий)'}
+           'brlz': 'Batman Returns LZ (бітовий)',
+           'shp': 'Shinobi III LZ (Sonic Crackers, блок)', 'shc': 'Shinobi III LZ (Sonic Crackers, запис списку)'}
 
 
 # =====================================================================
@@ -1204,6 +1205,10 @@ class GaRleFmt(MDGameFmt):
 #  перед викликом або в списках записів), таблиці [к-сть тайлів][адреса блоку] і LEA адреса,A0 + виклик.
 # =====================================================================
 _SH_SIG = bytes.fromhex('3e18340702473fffbf42e55a72049242')
+#  Sonic Crackers (прототип): той самий розпаковувач; обробник списку записів (move.w (a0)+,d7 / … /
+#  lea $FF0200,a1 / … / jsr розпаковувач). Записи у списку й окремі блоки (LEA (d16,PC)) — лише на
+#  місці й рівно тієї самої довжини: дописуються групи порожніх елементів (зайве розпаковане гра не бере).
+_SHC_LIST = bytes.fromhex('3e183f0746fc270043f900ff0200200932183418e94a4eb9')
 
 
 def sh_decode(r, o, maxo=0x10000):
@@ -1399,15 +1404,54 @@ def sh_scan(rom):
             x = dcd(a)
             if x and a not in res:
                 res[a] = ['shl', x, (i + 2,)]
+    # 3б) LEA (d16,PC),A0 [+ LEA …,A1] + виклик (Sonic Crackers)
+    for m_ in _re.finditer(rb'\x41\xfa', r):
+        i = m_.start()
+        if i & 1 or i + 4 > n:
+            continue
+        a = i + 2 + int.from_bytes(r[i + 2:i + 4], 'big', signed=True)
+        if a >= n or a & 1 or a < 0x200:
+            continue
+        k = i + 4
+        if r[k:k + 2] == b'\x43\xf9':
+            k += 6
+        if any(r[k:k + len(j)] == j for j in J):
+            x = dcd(a)
+            if x and a not in res:
+                res[a] = ['shp', x, ()]
+    # 4) Sonic Crackers: списки [к-сть − 1] + записи [тайл VRAM][к-сть тайлів] + блок, записи йдуть
+    #    одразу один за одним (LEA список,A0 + виклик обробника списку)
+    lr = r.find(_SHC_LIST)
+    if lr >= 0 and r[lr + len(_SHC_LIST):lr + len(_SHC_LIST) + 4] == dec.to_bytes(4, 'big'):
+        tgt = {lr}
+        for i in range(0, min(n, 0x80000) - 6, 2):
+            if r[i:i + 2] == b'\x60\x00' and i + 2 + int.from_bytes(r[i + 2:i + 4], 'big', signed=True) == lr:
+                tgt.add(i)
+        for c in _calls_to(r, tgt):
+            j = c - 6
+            if j < 0 or r[j:j + 2] != b'\x41\xf9':
+                continue
+            L = lw(j + 2)
+            if not 0x200 <= L < n - 8:
+                continue
+            q = L + 2
+            for _k in range(w(L) + 1):
+                x = dcd(q + 4)
+                if not x or w(q + 2) > 0x800:
+                    break
+                res.setdefault(q, ['shc', x, ()])
+                q += 4 + x[1]
     out = []
     end = 0
     for o in sorted(res):
         kind, x, refs = res[o]
-        hdr = 4 if kind == 'shr' else 0
+        hdr = 4 if kind in ('shr', 'shc') else 0
         if o < end:
             continue
         meta = {'refs': tuple(refs), 'n0': len(x[0])}
-        if kind == 'shr':
+        if kind in ('shp', 'shc'):
+            meta['room'] = x[1] + hdr
+        if kind in ('shr', 'shc'):
             meta['vram'] = w(o)
             meta['cnt'] = w(o + 2)
         elif kind == 'sht':
@@ -1417,8 +1461,25 @@ def sh_scan(rom):
     return out
 
 
+def _sh_pad(st, room):
+    """Доповнює потік групами по 8 порожніх байтів-літер до рівно room байтів."""
+    if room <= 0 or len(st) == room:
+        return st
+    if len(st) > room:
+        raise ValueError('Стиснені дані на %d байт довші за оригінальний блок, а блок можна замінити лише '
+                         'на тому ж місці й тієї самої довжини. Спростіть графіку.' % (len(st) - room))
+    extra = room - len(st)
+    if extra % 9:
+        raise ValueError('Не вдається доповнити стиснений потік точно до розміру оригіналу.')
+    w = st[0] << 8 | st[1]
+    g = (w & 0x3FFF) + extra // 9
+    if g > 0x3FFF:
+        raise ValueError('Забагато груп.')
+    return bytes((((w & 0xC000) | g) >> 8, g & 0xFF)) + st[2:] + bytes(extra)
+
+
 def sh_unpack(rom, e):
-    hdr = 4 if e[3] == 'shr' else 0
+    hdr = 4 if e[3] in ('shr', 'shc') else 0
     x = sh_decode(rom, e[0] + hdr)
     return (x[0], x[1] + hdr) if x else None
 
@@ -1711,6 +1772,33 @@ class BatmanReturnsFmt(ShinobiFmt):
         return [[target, len(x[0]), x[1], 'brlz', entry[4]]] if x else []
 
 
+class CrackersFmt(MDGameFmt):
+    """Sonic Crackers: блоки лежать поспіль у списках (або адреса задана відносно коду), тож лише на місці
+    й рівно тієї самої довжини — пакувальник доповнює потік порожніми групами."""
+    WARN_BIGGER = True
+
+    def in_place(self, dlg):
+        return True
+
+    def in_place_err(self, dlg):
+        return 'записи списку йдуть одразу один за одним, тож місце й довжина мають лишитися ті самі.'
+
+    def go_check(self, dlg, tgt, blob):
+        e = dlg.entry
+        if tgt != e[0]:
+            return ('Не можна перенести', 'Блок можна замінити лише на тому ж місці.')
+        if len(blob) != e[2]:
+            return ('Не та довжина', 'Стиснені дані мають бути рівно %d байтів (зараз %d).' % (e[2], len(blob)))
+        return None
+
+    def reprobe(self, app, e):
+        x = sh_unpack(app.rom, e)
+        return [e[0], len(x[0]), x[1], e[3], e[4]] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        return []
+
+
 def scan_tables(rom, platform):
     return cz_scan(rom) + s2_scan(rom) + ga_scan(rom) + sh_scan(rom) + br_scan(rom) if platform == 'md' else []
 
@@ -1727,7 +1815,7 @@ def unpack(rom, e):
         return kos_decompress(rom, e[0])
     if f == 'garl':
         return ga_rle_decode(rom, e[0])
-    if f in ('shr', 'sht', 'shl'):
+    if f in ('shr', 'sht', 'shl', 'shp', 'shc'):
         return sh_unpack(rom, e)
     if f == 'brlz':
         x = br_decode(rom, e[0])
@@ -1748,6 +1836,12 @@ def pack(data, kind, meta):
         return ga_rle_encode(data)
     if kind == 'brlz':
         return br_encode(data)
+    if kind in ('shp', 'shc'):
+        meta = meta or {}
+        st = _sh_pad(sh_encode(data), meta.get('room', 0) - (4 if kind == 'shc' else 0))
+        if kind == 'shc':
+            return struct.pack('>HH', meta.get('vram', 0), meta.get('cnt', 0)) + st
+        return st
     if kind in ('shr', 'sht', 'shl'):
         st = sh_encode(data)
         if kind == 'shr':
@@ -1769,4 +1863,4 @@ def probe_block(rom, off, kind, max_size, strict):
 
 BEHAVIORS = {'czl': ComixChainFmt, 'czm': ComixChainFmt, 'czb': ComixDictFmt,
              'kosw': KosTabFmt, 'garl': GaRleFmt, 'shr': ShinobiFmt, 'sht': ShinobiFmt, 'shl': ShinobiFmt,
-             'brlz': BatmanReturnsFmt}
+             'brlz': BatmanReturnsFmt, 'shp': CrackersFmt, 'shc': CrackersFmt}
