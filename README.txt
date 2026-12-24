@@ -309,6 +309,8 @@
                    RLE серій із прапорцями (Blaster Master: Enemy Below, GBC: тайли й карти — лише на місці)
                    The Pirates of Dark Water (SNES): LZSS — 63 блоки тайлів; розмір лишається; блоки можна
                    переносити в межах 32-КБ банку
+                   Batman: Revenge of the Joker (Mega Drive): LZSS з бітовим потоком — 110 блоків графіки,
+                   блоки можна переносити (на парну адресу)
   funcom.py        Funcom: стиснення BHC3 (Pocahontas, Mega Drive): ресурси IFF з тайлами й картами
   atod.py          Atod: кадри спрайтів Bugs Bunny in Double Trouble (MD) — потік слів для розпаковувача з
                    таблиці шматків коду; кадр за таблицею зсувів, блок можна переносити

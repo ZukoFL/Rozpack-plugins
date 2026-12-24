@@ -1,17 +1,19 @@
 # -*- coding: utf-8 -*-
 """Плагін Rozpack. Sunsoft: LZ із читанням потоку від кінця (The Pirates of Dark Water, Mega Drive); LZSS (The Pirates of Dark Water, SNES);
-RLE з байтом прапорців (Batman, Trip World, Game Boy); тайли з масками (Batman, Mega Drive); RLE з прапорцями серій (Blaster Master: Enemy Below, GBC).
+RLE з байтом прапорців (Batman, Trip World, Game Boy); тайли з масками (Batman, Mega Drive); RLE з прапорцями серій (Blaster Master: Enemy Below, GBC);
+LZSS з бітовим потоком (Batman: Revenge of the Joker, Mega Drive).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Sunsoft (The Pirates of Dark Water MD і SNES, Batman GB і MD, Trip World, Blaster Master: Enemy Below)'
+NAME = 'Sunsoft (The Pirates of Dark Water MD і SNES, Batman GB і MD, Batman: Revenge of the Joker, Trip World, Blaster Master: Enemy Below)'
 PLATFORMS = ('md', 'gb', 'snes')
 ORDER = 80
 FORMATS = {'snlz': 'Sunsoft LZ (від кінця)', 'snfr': 'Sunsoft RLE прапорців (GB)',
            'snrl': 'Sunsoft RLE серій (Blaster Master: Enemy Below)', 'snbt': 'Sunsoft: тайли з масками (Batman, MD)',
-           'snsz': 'Sunsoft LZSS (The Pirates of Dark Water, SNES)'}
+           'snsz': 'Sunsoft LZSS (The Pirates of Dark Water, SNES)',
+           'snbj': 'Sunsoft LZSS бітовий (Batman: Revenge of the Joker, MD)'}
 
 
 # =====================================================================
@@ -1076,13 +1078,220 @@ class SNSFmt(Fmt):
         return [[target, len(x[0]), x[1], 'snsz', m]]
 
 
+# =====================================================================
+#  Batman: Revenge of the Joker (MD). Блок: [слово W — біти позиції, 4..15], далі бітовий потік
+#  (32-бітні слова, старшим бітом уперед; пакувальник пише 16-бітними словами). Кільце 2^W байтів,
+#  запис починається з комірки 1. Біт 1 — байт (8 бітів); біт 0 — позиція в кільці (W бітів; 0 — кінець)
+#  і 4 біти довжини: копія довжина + (W + 6) // 9 + 1 байтів. Розміру в блоці немає.
+#  Адреси: 32-бітні вказівники (LEA перед викликом, таблиці рівнів) — блок можна переносити.
+#  Справжні потоки ніколи не читають незаписаних комірок кільця — так плагін відкидає випадкові дані.
+# =====================================================================
+_SNBJ_SIG = bytes.fromhex('721f03006700004051c900062018721f7607780003006700000407c451c900062018721f51cbffee')
+
+
+def snbj_decode(r, p, cap=0x10000):
+    """(дані, довжина блоку) або None; блок, що читає незаписані комірки кільця, відкидається."""
+    n = len(r)
+    if p + 6 > n:
+        return None
+    W = r[p] << 8 | r[p + 1]
+    if not 4 <= W <= 15:
+        return None
+    mask = (1 << W) - 1
+    minl = (W + 6) // 9 + 1
+    ring = bytearray(mask + 1)
+    wr = bytearray(mask + 1)
+    w = 1
+    q = p + 2
+    acc = 0
+    nb = 0
+    used = 0
+    out = bytearray()
+
+    def need(k):
+        nonlocal acc, nb, q
+        while nb < k:
+            if q + 2 > n:
+                raise IndexError
+            acc = acc << 16 | r[q] << 8 | r[q + 1]
+            q += 2
+            nb += 16
+
+    try:
+        while True:
+            need(1)
+            nb -= 1
+            used += 1
+            if acc >> nb & 1:
+                need(8)
+                nb -= 8
+                used += 8
+                c = acc >> nb & 0xFF
+                out.append(c)
+                ring[w] = c
+                wr[w] = 1
+                w = (w + 1) & mask
+            else:
+                need(W)
+                nb -= W
+                used += W
+                pos = acc >> nb & mask
+                if not pos:
+                    break
+                need(4)
+                nb -= 4
+                used += 4
+                L = (acc >> nb & 15) + minl
+                for k in range(L):
+                    a = (pos + k) & mask
+                    if not wr[a]:
+                        return None
+                    c = ring[a]
+                    out.append(c)
+                    ring[w] = c
+                    wr[w] = 1
+                    w = (w + 1) & mask
+            acc &= (1 << nb) - 1
+            if len(out) > cap:
+                return None
+    except IndexError:
+        return None
+    return bytes(out), 2 + 2 * ((used + 15) // 16)
+
+
+def snbj_encode(data, W=12):
+    d = bytes(data)
+    n = len(d)
+    size = 1 << W
+    mask = size - 1
+    minl = (W + 6) // 9 + 1
+    maxl = minl + 15
+    maxd = size - maxl - 1
+    heads = {}
+    ml = [0] * n
+    ms = [0] * n
+    for i in range(n):
+        if i + minl <= n:
+            key = d[i:i + minl]
+            lst = heads.get(key)
+            if lst:
+                bl = 0
+                lim = min(maxl, n - i)
+                cnt = 0
+                for s in reversed(lst):
+                    if i - s > maxd:
+                        break
+                    cnt += 1
+                    if cnt > 4096:
+                        break
+                    if not (1 + s) & mask:
+                        continue
+                    if bl and (bl >= lim or d[s + bl] != d[i + bl]):
+                        continue
+                    L = minl
+                    while L < lim and d[s + L] == d[i + L]:
+                        L += 1
+                    if L > bl:
+                        bl = L
+                        ml[i] = L
+                        ms[i] = s
+                        if L == lim:
+                            break
+                lst.append(i)
+            else:
+                heads[key] = [i]
+    mb = 1 + W + 4
+    INF = 1 << 60
+    cost = [INF] * (n + 1)
+    how = [1] * (n + 1)
+    cost[n] = 0
+    for i in range(n - 1, -1, -1):
+        c = 9 + cost[i + 1]
+        h = 1
+        for L in range(minl, ml[i] + 1):
+            v = mb + cost[i + L]
+            if v < c:
+                c, h = v, L
+        cost[i] = c
+        how[i] = h
+    bits = []
+
+    def put(v, k):
+        for b in range(k - 1, -1, -1):
+            bits.append(v >> b & 1)
+    i = 0
+    while i < n:
+        L = how[i]
+        if L == 1:
+            put(1, 1)
+            put(d[i], 8)
+            i += 1
+        else:
+            put(0, 1)
+            put((1 + ms[i]) & mask, W)
+            put(L - minl, 4)
+            i += L
+    put(0, 1)
+    put(0, W)
+    while len(bits) % 16:
+        bits.append(0)
+    out = bytearray(struct.pack('>H', W))
+    for k in range(0, len(bits), 8):
+        v = 0
+        for b in bits[k:k + 8]:
+            v = v << 1 | b
+        out.append(v)
+    return bytes(out)
+
+
+def snbj_scan(rom):
+    r = bytes(rom)
+    if r.find(_SNBJ_SIG, 0, 0x40000) < 0:
+        return []
+    n = len(r)
+    refs = {}
+    cache = {}
+    for i in range(0, n - 4, 2):
+        a = r[i] << 24 | r[i + 1] << 16 | r[i + 2] << 8 | r[i + 3]
+        if a < 0x200 or a >= n - 6 or a & 1 or r[a] or not 4 <= r[a + 1] <= 15:
+            continue
+        if a not in cache:
+            x = snbj_decode(r, a)
+            cache[a] = x if x and len(x[0]) >= 32 else None
+        if cache[a]:
+            refs.setdefault(a, []).append(i)
+    res = []
+    for a in sorted(refs):
+        x = cache[a]
+        res.append([a, len(x[0]), x[1], 'snbj', {'w': r[a + 1], 'refs': tuple(refs[a])}])
+    return res
+
+
+class SNBJFmt(SNFmt):
+    """Revenge of the Joker: адреси блоків — 32-бітні вказівники, блок можна переносити."""
+
+    def pack_for(self, rom, e, data):
+        return snbj_encode(data, e[4].get('w', 12))
+
+    def reprobe(self, app, e):
+        x = snbj_decode(app.rom, e[0])
+        return [e[0], len(x[0]), x[1], 'snbj', e[4]] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        x = snbj_decode(app.rom, target)
+        return [[target, len(x[0]), x[1], 'snbj', entry[4]]] if x else []
+
+
 def detect(rom, platform):
     if platform == 'snes':
         return _SNS_DEC.search(bytes(rom), 0, 0x40200) is not None
     if platform == 'gb':
         r = bytes(rom)
         return r.find(_SNGB_SIG, 0, 0x4000) >= 0 or _SNRL_SIG.search(r, 0, min(len(r), 0x4000)) is not None
-    return platform == 'md' and (bytes(rom).find(_SN_SIG) >= 0 or bytes(rom).find(_SNBT_SIG, 0, 0x40000) >= 0)
+    return platform == 'md' and (bytes(rom).find(_SN_SIG) >= 0 or bytes(rom).find(_SNBT_SIG, 0, 0x40000) >= 0 or
+                                 bytes(rom).find(_SNBJ_SIG, 0, 0x40000) >= 0)
 
 
 def scan_tables(rom, platform):
@@ -1090,7 +1299,7 @@ def scan_tables(rom, platform):
         return sns_scan(rom)
     if platform == 'gb':
         return snfr_scan(rom) + snrl_scan(rom)
-    return sn_scan(rom) + snbt_scan(rom) if platform == 'md' else []
+    return sn_scan(rom) + snbt_scan(rom) + snbj_scan(rom) if platform == 'md' else []
 
 
 def scan_full(rom, platform, opt):
@@ -1098,6 +1307,8 @@ def scan_full(rom, platform, opt):
 
 
 def unpack(rom, e):
+    if e[3] == 'snbj':
+        return snbj_decode(rom, e[0])
     if e[3] == 'snsz':
         x = sns_decode(rom, e[0])
         return (x[0], max(x[1], e[2])) if x else None
@@ -1111,6 +1322,8 @@ def unpack(rom, e):
 
 
 def pack(data, kind, meta):
+    if kind == 'snbj':
+        return snbj_encode(data, (meta or {}).get('w', 12))
     if kind == 'snsz':
         n = (meta or {}).get('n')
         if n is not None and len(data) != n:
@@ -1132,4 +1345,4 @@ def probe_block(rom, off, kind, max_size, strict):
     return None
 
 
-BEHAVIORS = {'snlz': SNFmt, 'snfr': SNFRFmt, 'snrl': SNRLFmt, 'snbt': SNBTFmt, 'snsz': SNSFmt}
+BEHAVIORS = {'snlz': SNFmt, 'snfr': SNFRFmt, 'snrl': SNRLFmt, 'snbt': SNBTFmt, 'snsz': SNSFmt, 'snbj': SNBJFmt}
