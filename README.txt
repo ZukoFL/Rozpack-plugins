@@ -224,6 +224,8 @@
                    Chase H.Q. II (MD: тайли «нулі + XOR рядків»; більшість можна переносити)
   eurocom.py       Virgin LZ (The Jungle Book, RoboCop versus The Terminator, MD);
                    Eurocom LZ з кінця (Atlantis: The Lost Empire, GBC: тайли рівнів — лише заміна на місці)
+  piko.py          Piko Interactive: LZSS Duke Nukem 3D (Mega Drive, 2015) — заставки, меню, рамка екрана,
+                   картинки епізодів (17 блоків); блоки 'pkls' можна переносити, 'pkla' — лише на місці
   probe.py         Probe, архіви спрайтів (Mortal Kombat II, MD), Probe LZ (Alien 3, SNES),
                    пакувальник «FIRE» (Alien 3, MD: тайли й карти з описів рівнів і коду)
                    LZ з гамма-кодами Stargate (SNES): 177 блоків; гра читає їх ланцюжком, тож заміна лише на
