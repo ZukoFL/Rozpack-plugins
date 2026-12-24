@@ -348,6 +348,8 @@
                    кімнати, графіка з коду; лише заміна на місці
   jaleco.py        Jaleco: LZSS Brawl Brothers (SNES): графіка й дані з коду та суміжні блоки; лише заміна на місці
   epoch.py         Epoch LZSS (The Amazing Spider-Man: Lethal Foes, SNES: тайли рівнів — лише заміна на місці)
+                   Donald Duck no Mahou no Boushi (SNES): бітовий LZ — 243 блоки (тайли, карти, тексти); розмір
+                   лишається; блоки з адресою в скриптах, таблицях чи коді можна переносити
   infogrames.py    Infogrames: заміна пар байтів (Asterix, SNES: тайли — лише заміна на місці);
                    RLE з кінця Asterix (GB): тайли й карти рівнів, заставки (57 блоків) — лише заміна на місці
   ncs.py           NCS / Masaya: LZ і маскові тайли (Cybernator, SNES: тайли — лише заміна на місці, довжина потоку зберігається)
