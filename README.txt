@@ -89,7 +89,9 @@
   sfa3_gba.py      Street Fighter Alpha 3 (GBA, Capcom): стиснення LZNP (спрайти бійців, фони, інтерфейс)
   millionaire_jr.py Who Wants to Be a Millionaire Junior (GBA): LZ77 у банках зображень (зсуви від початку банку)
   crash_gba.py     Crash Bandicoot: The Huge Adventure, Crash Bandicoot 2: N-Tranced, Crash Purple (GBA): повноекранні
-                   зображення (палітра + LZ77, вказівник на палітру) і LZ77 із розміром, не кратним 32
+                   зображення (палітра + LZ77, вказівник на палітру) і LZ77 із розміром, не кратним 32;
+                   Crash Nitro Kart (GBA): анімації FLC у LZ77 (юридичний екран, логотипи, заставка з назвою,
+                   ролики — 55 блоків); блок можна переносити
   gba_rle_over.py  F-Zero: Maximum Velocity (GBA): RLE BIOS, у якому остання серія довша за розмір у заголовку
                    (кадри машин та інші спрайти, ~640 блоків); блоки можна переносити
   guilty_gear_kof_gba.py Guilty Gear X: Advance Edition і The King of Fighters EX: NeoBlood (GBA): власне стиснення
