@@ -81,8 +81,10 @@
   ace_attorney_gba.py Gyakuten Saiban 1–3 (GBA): фони сцен шматками LZ77 за таблицею зсувів (1100, 1200 і 1260
                    шматків; 2–10-й можна переносити, перший — лише на місці) і LZ77 карт із розміром, не кратним 32;
                    Gyakuten Saiban 2–3: набори кадрів персонажів (RLE по 16 біт, 140 і 169 наборів, лише на місці)
-  harry_potter_gba.py Harry Potter and the Prisoner of Azkaban (GBA): власні бітовий і байтовий LZ ресурсів
-                   (кадри спрайтів, зображення — можна переносити) і фонів (лише на місці), 2567 блоків
+  harry_potter_gba.py Griptonite (GBA): Harry Potter and the Prisoner of Azkaban — власні бітовий і байтовий LZ
+                   ресурсів (кадри спрайтів, зображення — можна переносити) і фонів (лише на місці);
+                   The Lord of the Rings: The Return of the King — те саме плюс набори кадрів персонажів
+                   (3766 наборів, байтовий LZ/RLE і RLE BIOS; можна переносити)
   nfsu2.py         Need for Speed: Underground 2 (GBA): LZ77 із кільцем 0xFF у таблицях зображень (екрани,
                    спрайти, текстури); блок можна переносити (зсув у таблиці переписується)
   pmd_gba.py       Pokémon Mystery Dungeon: Red Rescue Team (GBA): стиснення AT4PX (929 блоків); ROM має 32 МБ,

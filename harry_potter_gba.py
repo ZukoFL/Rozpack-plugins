@@ -1,15 +1,17 @@
-"""Плагін Rozpack. Griptonite / EA: Harry Potter and the Prisoner of Azkaban (GBA).
+"""Плагін Rozpack. Griptonite / EA: Harry Potter and the Prisoner of Azkaban, The Lord of the Rings:
+The Return of the King (GBA).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Harry Potter and the Prisoner of Azkaban (GBA)'
+NAME = 'Griptonite (GBA): Harry Potter and the Prisoner of Azkaban, LOTR: The Return of the King'
 PLATFORMS = ('gba',)
 ORDER = 80
 FORMATS = {'hpgb': 'Harry Potter GBA: бітовий LZ (гамма-коди, RLE з таблицею байтів)',
            'hpgs': 'Harry Potter GBA: бітовий LZ без заголовка ресурсу (фони; лише заміна на місці)',
-           'hpga': 'Harry Potter GBA: байтовий LZ/RLE (кадри спрайтів)'}
+           'hpga': 'Harry Potter GBA: байтовий LZ/RLE (кадри спрайтів)',
+           'hpfs': 'Griptonite GBA: набір кадрів спрайта (байтовий LZ/RLE, RLE BIOS, сирі)'}
 
 # =====================================================================
 #  Ресурси гри: [байт типу][розмір даних 24] + дані. Старший напівбайт першого байта: 0x80 — після
@@ -29,6 +31,13 @@ FORMATS = {'hpgb': 'Harry Potter GBA: бітовий LZ (гамма-коди, RL
 #  Фони (тайли, карти) — такі самі бітові потоки, але без заголовка ресурсу і без вказівників (їх
 #  знаходять описи фонів за зсувами): 'hpgs', лише заміна на місці, розмір даних той самий.
 #  Ще плагін додає звичайні LZ77/RLE BIOS із вказівником, розмір яких не кратний 32.
+#  The Return of the King: кадри персонажів — набори [вказівник на дані P0][вказівник на опис P1]…;
+#  опис: [8 байтів][u16 к-сть кадрів]…, з +$0C — u16 зсуви записів кадрів (від +$0C); запис кадру:
+#  [прапорці][0][u16 атрибути OBJ][u16 зсув даних від P0][u16 розмір тайлів]…; прапорець $40 — байтовий
+#  LZ/RLE (як 'hpga', без заголовка, розпаковується прямо у VRAM півсловами — тож повтор з відстані 1
+#  заборонено), $20 — RLE BIOS, інакше тайли як є. Плагін показує весь набір одним блоком 'hpfs'
+#  (кадри підряд), при вставці складає дані наново (кожен кадр — з адреси, кратної 4) і переписує
+#  зсуви в записах кадрів; набір можна й переносити (переписується вказівник P0).
 # =====================================================================
 _HP_SIG = bytes.fromhex('f65f2de924d04de204b090e4ff50a0e3')
 
@@ -301,8 +310,8 @@ def encode2(d,b3,esc0,b2,T,M):
     return struct.pack('<BBBB',len(T),esc0,b2,b3)+bytes(T)+w.done()
 
 
-def decA_enc(d):
-    """Оптимальний байтовий LZ/RLE для 'hpga'."""
+def decA_enc(d, mind=1):
+    """Оптимальний байтовий LZ/RLE для 'hpga' (mind — найменша відстань повтору)."""
     d = bytes(d)
     n = len(d)
     M = matches(d, depth=256, win=1023)
@@ -332,7 +341,7 @@ def decA_enc(d):
             if v < best:
                 best, b = v, ('R', cnt)
         for L, dd in (M[i] or ()):
-            if dd > 1023:
+            if dd > 1023 or dd < mind:
                 continue
             for l in range(3, min(L, 33) + 1):
                 v = 2 + cost[i + l]
@@ -525,6 +534,210 @@ def hp_scan(rom):
     return out
 
 
+_FS_CODES = (b'BLRE', b'BLRP', b'BLRJ', b'BLRD', b'BLRF', b'BLRS', b'BLRI')
+
+
+def _fs_frames(r, p0, p1):
+    """Кадри набору: [(поз. запису, тип, зсув, розмір, довжина стисненого)] або None."""
+    n = len(r)
+    if p1 + 16 > n:
+        return None
+    nf = struct.unpack_from('<H', r, p1 + 6)[0]
+    if not 0 < nf <= 256 or p1 + 0xC + 2 * nf > n:
+        return None
+    offs = struct.unpack_from('<%dH' % nf, r, p1 + 0xC)
+    fr = []
+    for k in range(nf):
+        q = p1 + 0xC + offs[k]
+        if q + 8 > n:
+            return None
+        fl, _z, _at, do, sz = struct.unpack_from('<BBHHH', r, q)
+        if not sz or sz % 32 or sz > 0x2000 or do & 3 or p0 + do >= n:
+            return None
+        if fl & 0x40:
+            x = decA(r, p0 + do, sz)
+            if not x or len(x[0]) != sz:
+                return None
+            fr.append((q, 'a', do, sz, x[1]))
+        elif fl & 0x20:
+            b = bios_probe(r, p0 + do, 0x40000, strict=False)
+            if not b or b[2] != 'rle' or b[0] != sz:
+                return None
+            fr.append((q, 'r', do, sz, b[1]))
+        else:
+            fr.append((q, 'w', do, sz, sz))
+    return fr
+
+
+def fs_scan(rom):
+    r = bytes(rom)
+    n = len(r)
+    a = array('I')
+    a.frombytes(r[:n & ~3])
+    if sys.byteorder == 'big':
+        a.byteswap()
+    lo, hi = 0x08000000, 0x08000000 + n
+    found = {}
+    refs = {}
+    prev = 0
+    for i, w in enumerate(a):
+        if lo <= prev < hi and lo <= w < hi:
+            p0, p1 = prev - lo, w - lo
+            key = (p0, p1)
+            if key in found:
+                if found[key]:
+                    refs[key].append(4 * (i - 1))
+            else:
+                fr = _fs_frames(r, p0, p1)
+                found[key] = fr
+                if fr:
+                    refs[key] = [4 * (i - 1)]
+        prev = w
+    out = []
+    for (p0, p1), fr in found.items():
+        if not fr or not any(f[1] in 'ar' for f in fr):
+            continue
+        end = max(f[2] + f[4] for f in fr)
+        room = (end + 3) & ~3
+        if p0 + room > n or (p0 < p1 < p0 + room):
+            continue
+        uniq = []
+        for f in fr:
+            if f[2] not in [u[2] for u in uniq]:
+                uniq.append(f)
+        uniq.sort(key=lambda f: f[2])
+        tot = sum(f[3] for f in uniq)
+        out.append([p0, tot, room, 'hpfs', {'p1': p1, 'refs': tuple(refs[(p0, p1)]),
+                                            'fr': [[f[1], f[3]] for f in uniq]}])
+    out.sort()
+    res = []
+    for e in out:
+        if res and e[0] < res[-1][0] + res[-1][2]:
+            continue
+        res.append(e)
+    return res
+
+
+def fs_unpack(rom, e):
+    r = bytes(rom)
+    m = e[4] or {}
+    fr = _fs_frames(r, e[0], m['p1'])
+    if not fr:
+        return None
+    uniq = {}
+    for f in fr:
+        uniq.setdefault(f[2], f)
+    out = bytearray()
+    end = 0
+    for do in sorted(uniq):
+        q, t, do, sz, cl = uniq[do]
+        if t == 'a':
+            out += decA(r, e[0] + do, sz)[0]
+        elif t == 'r':
+            x = entry_decompress(r, [e[0] + do, sz, cl, 'rle', None])
+            out += bytes(x)
+        else:
+            out += r[e[0] + do:e[0] + do + sz]
+        end = max(end, do + cl)
+    return bytes(out), max(end, e[2])
+
+
+def fs_pack(data, meta):
+    data = bytes(data)
+    fr = meta['fr']
+    if len(data) != sum(f[1] for f in fr):
+        raise ValueError('Розмір має бути рівно %d байтів (усі кадри набору підряд).' % sum(f[1] for f in fr))
+    out = bytearray()
+    p = 0
+    for t, sz in fr:
+        d = data[p:p + sz]
+        p += sz
+        if t == 'a':
+            z = decA_enc(d, 2)
+        elif t == 'r':
+            z = rle_compress(d)
+        else:
+            z = d
+        out += z
+        out += b'\0' * (-len(out) & 3)
+    return bytes(out)
+
+
+def _fs_layout(blob, fr):
+    """Зсуви кадрів у зібраному блоці (той самий порядок, що в fs_pack)."""
+    offs = []
+    p = 0
+    for t, sz in fr:
+        offs.append(p)
+        if t == 'a':
+            x = decA(blob, p, sz)
+            cl = x[1]
+        elif t == 'r':
+            cl = bios_probe(blob, p, 0x40000, strict=False)[1]
+        else:
+            cl = sz
+        p = (p + cl + 3) & ~3
+    return offs
+
+
+class FSFmt(Fmt):
+    """Набір кадрів: зсуви кадрів у записах переписуються; перенесення — зі зміною вказівника на дані."""
+    WARN_BIGGER = True
+
+    def _refs(self, app, e):
+        v = struct.pack('<I', 0x08000000 + e[0])
+        return [q for q in (e[4] or {}).get('refs', ()) if bytes(app.rom[q:q + 4]) == v]
+
+    def pointers(self, app, e):
+        return self._refs(app, e)
+
+    def dialog_pointers(self, dlg):
+        return self._refs(dlg.app, dlg.entry)
+
+    def pack_for(self, rom, e, data):
+        return fs_pack(data, e[4])
+
+    def target_problem(self, dlg, tgt):
+        if tgt & 3:
+            return ('Набір кадрів має починатися з адреси, кратної 4.', True)
+        return None
+
+    def go_check(self, dlg, tgt, blob):
+        if len(blob) > 0xFFFF:
+            return ('Завеликий набір', 'Зсуви кадрів 16-бітні: стиснені дані мають бути коротші за 64 КБ.')
+        p = self.target_problem(dlg, tgt)
+        return ('Невдала адреса', p[0]) if p else None
+
+    def update_tables(self, app, entry, blob, data_len):
+        """Записати нові зсуви кадрів у записи (за старими зсувами — і для спільних кадрів)."""
+        m = entry[4] or {}
+        r = bytes(app.rom)
+        nf = struct.unpack_from('<H', r, m['p1'] + 6)[0]
+        offs = struct.unpack_from('<%dH' % nf, r, m['p1'] + 0xC)
+        olds = sorted({struct.unpack_from('<H', r, m['p1'] + 0xC + o + 4)[0] for o in offs})
+        new = _fs_layout(bytes(blob), m['fr'])
+        mp = dict(zip(olds, new))
+        for o in offs:
+            q = m['p1'] + 0xC + o + 4
+            od = struct.unpack_from('<H', r, q)[0]
+            struct.pack_into('<H', app.rom, q, mp.get(od, od))
+
+    def repoint(self, app, entry, target, ptrs):
+        k = 0
+        for q in self._refs(app, entry):
+            if q in ptrs:
+                struct.pack_into('<I', app.rom, q, 0x08000000 + target)
+                k += 1
+        return k
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        x = fs_unpack(app.rom, [target] + list(entry[1:]))
+        return [[target, len(x[0]), end - target, 'hpfs', entry[4]]] if x else []
+
+
+
 class HPFmt(Fmt):
     WARN_BIGGER = True
 
@@ -540,7 +753,21 @@ def detect(rom, platform):
 
 
 def scan_tables(rom, platform):
-    return hp_scan(rom) if detect(rom, platform) else []
+    if not detect(rom, platform):
+        return []
+    out = hp_scan(rom)
+    if bytes(rom[0xAC:0xB0]) in _FS_CODES:
+        taken = [(e[0], e[0] + e[2]) for e in out]
+        import bisect
+        taken.sort()
+        st = [t[0] for t in taken]
+        for e in fs_scan(rom):
+            k = bisect.bisect_right(st, e[0] + e[2] - 1) - 1
+            if k >= 0 and taken[k][1] > e[0]:
+                continue                      # перекривається з уже знайденим блоком
+            out.append(e)
+        out.sort()
+    return out
 
 
 def scan_full(rom, platform, opt):
@@ -548,6 +775,8 @@ def scan_full(rom, platform, opt):
 
 
 def unpack(rom, e):
+    if e[3] == 'hpfs':
+        return fs_unpack(rom, e)
     if e[3] == 'hpgs':
         x = dec(rom, e[0], 0x20000)
         return (x[0], max(x[1], e[2])) if x else None
@@ -558,6 +787,8 @@ def unpack(rom, e):
 
 
 def pack(data, kind, meta):
+    if kind == 'hpfs':
+        return fs_pack(data, meta)
     n = (meta or {}).get('n')
     if n is not None and len(data) != n:
         raise ValueError('Розмір має бути рівно %d байтів.' % n)
@@ -569,6 +800,8 @@ def pack(data, kind, meta):
 
 
 def probe_block(rom, off, kind, max_size, strict):
+    if kind == 'hpfs':
+        return None
     if kind == 'hpgs':
         x = dec(rom, off, 0x20000)
         return (len(x[0]), x[1]) if x else None
@@ -576,4 +809,4 @@ def probe_block(rom, off, kind, max_size, strict):
     return (len(x[0]), x[1]) if x else None
 
 
-BEHAVIORS = {'hpgb': HPFmt, 'hpgs': HPFmt, 'hpga': HPFmt}
+BEHAVIORS = {'hpgb': HPFmt, 'hpgs': HPFmt, 'hpga': HPFmt, 'hpfs': FSFmt}
