@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
-"""Плагін Rozpack. Quintet: LZ з кільцем 256 байт (ActRaiser 2, SNES).
+"""Плагін Rozpack. Quintet: LZ з кільцем 256 байт (ActRaiser 2, Illusion of Gaia, SNES).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 import bisect as _bisect
 
 API = 1
-NAME = 'Quintet (ActRaiser 2)'
+NAME = 'Quintet (ActRaiser 2, Illusion of Gaia)'
 PLATFORMS = ('snes',)
 ORDER = 76
 FORMATS = {'qnlz': 'Quintet LZ (кільце 256 байт)'}
@@ -23,7 +23,7 @@ FORMATS = {'qnlz': 'Quintet LZ (кільце 256 байт)'}
 #  картинки перед блоком). Rozpack знаходить їх так само.
 #  Блоки з адресою в коді можна переносити (Rozpack перепише код), решту — лише на місце оригіналу.
 # =====================================================================
-_SIG = bytes.fromhex('a920928ce68cd0faa9ef858ca980858a')
+_SIG_RE = _re.compile(rb'\xa9\x20\x92(.)\xe6\1\xd0\xfa\xa9\xef\x85\1\xa9\x80\x85', _re.S)   # заповнення кільця $20, запис з $EF
 _IMM = _re.compile(rb'\xa2(..)\x86\x5a\xa9(.)\x00?\x85\x5c', _re.S)
 
 
@@ -228,7 +228,7 @@ def _imm_refs(r):
 
 def qn_scan(rom):
     r = bytes(rom)
-    if r.find(_SIG) < 0:
+    if not _SIG_RE.search(r):
         return []
     hdr = snes_copier_header(r)
     n = len(r)
@@ -407,7 +407,7 @@ class QNFmt(Fmt):
 
 
 def detect(rom, platform):
-    return platform == 'snes' and bytes(rom).find(_SIG) >= 0
+    return platform == 'snes' and _SIG_RE.search(bytes(rom)) is not None
 
 
 def scan_tables(rom, platform):

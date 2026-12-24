@@ -276,6 +276,7 @@
   blackpearl.py    Black Pearl Software: LZ ресурсів The Mask (SNES), з перестановками бітів для тайлів
   realtime.py      Realtime Associates: LZ графіки й карт AAAHH!!! Real Monsters (SNES); тайли й карти показано вже готовими
   quintet.py       Quintet: LZ з кільцем 256 байт (ActRaiser 2, SNES); блоки з адресою в коді можна переносити, решту — лише на місце
+                   Illusion of Gaia (SNES): той самий формат — 498 блоків (тайли, карти); адреси в скриптах — лише на місце
   jorudan.py       Jorudan: LZSS графіки Alien vs. Predator (SNES), ресурси з таблиць банків — лише на місце оригіналу
   almanic.py       Almanic: LZSS графіки E.V.O.: Search for Eden (SNES) з таблиці ресурсів; блок можна перенести у вільне місце
                    (у межах одного 32-КБ банку), Rozpack перепише банк і адресу в таблиці
