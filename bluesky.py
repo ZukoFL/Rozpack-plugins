@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
-"""Плагін Rozpack. BlueSky Software: LZSS Desert Demolition, Ren & Stimpy: Stimpy's Invention (Mega Drive).
+"""Плагін Rozpack. BlueSky Software: LZSS Desert Demolition, Ren & Stimpy: Stimpy's Invention,
+Ariel – The Little Mermaid (Mega Drive).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
@@ -8,7 +9,7 @@ API = 1
 NAME = 'BlueSky Software (Desert Demolition)'
 PLATFORMS = ('md',)
 ORDER = 80
-FORMATS = {'bslz': 'BlueSky LZSS'}
+FORMATS = {'bslz': 'BlueSky LZSS', 'bsok': 'BlueSky LZSS (Ariel)'}
 
 
 # =====================================================================
@@ -266,15 +267,237 @@ class BSFmt(Fmt):
         return [[target, len(x[0]), x[1], 'bslz', entry[4]]] if x else []
 
 
+# =====================================================================
+#  Ariel – The Little Mermaid (MD): класичний LZSS (кільце 4 КБ із пробілів, запис з $FEE).
+#  Блок: [u32 LE розмір], далі прапорці (байт на 8 кроків, молодшим бітом уперед; 1 — байт як є,
+#  0 — два байти: позиція в кільці b0 | (b1 & $F0) << 4, довжина (b1 & $F) + 3).
+#  Адреси: 32-бітні вказівники на блок (LEA у коді, таблиці рівнів) або на [ширина][висота] + блок
+#  (карти екранів). Справжні потоки ніколи не читають ще не записані комірки кільця — так
+#  плагін відрізняє їх від випадкових даних.
+# =====================================================================
+# (той самий LZSS є в іграх EA — General Chaos тощо, їх обробляють інші плагіни; тут — лише варіант
+#  Ariel із записом пар байтів у VDP)
+_OK_SIG = _re.compile(rb'\x13\xc0....\x67\x1a\x42\x39....\x42\x79....\x30\x09\x4e\xb9....'
+                      rb'\x43\xf9\x00\xc0\x00\x00\x45\xf9....\x20\x4a\x26\x3c\x20\x20\x20\x20\x30\x3c\x03\xff'
+                      rb'\x20\x83\x58\x88\x51\xc8\xff\xfa\x3e\x3c\x0f\xee', _re.S)
+
+
+def ok_decode(r, p, maxo=0x10000, strict=False):
+    """(дані, довжина потоку) або None; strict — майже без читання незаписаних комірок кільця
+    (не більше 16 разів і 0,5 % байтів копій)."""
+    n = len(r)
+    if p + 4 > n:
+        return None
+    size = r[p] | r[p + 1] << 8 | r[p + 2] << 16 | r[p + 3] << 24
+    if not size or size > maxo:
+        return None
+    ring = bytearray(b' ' * 0x1000)
+    wr = bytearray(0x1000) if strict else None
+    w = 0xFEE
+    q = p + 4
+    out = bytearray()
+    fl = nb = 0
+    un = mb = 0
+    while len(out) < size:
+        if not nb:
+            if q >= n:
+                return None
+            fl = r[q]
+            q += 1
+            nb = 8
+        if fl & 1:
+            if q >= n:
+                return None
+            c = r[q]
+            q += 1
+            out.append(c)
+            ring[w] = c
+            if strict:
+                wr[w] = 1
+            w = (w + 1) & 0xFFF
+        else:
+            if q + 2 > n:
+                return None
+            b1 = r[q + 1]
+            off = r[q] | (b1 & 0xF0) << 4
+            q += 2
+            for k in range((b1 & 15) + 3):
+                if len(out) >= size:
+                    break
+                a = (off + k) & 0xFFF
+                if strict:
+                    un += not wr[a]
+                    mb += 1
+                    wr[w] = 1
+                c = ring[a]
+                out.append(c)
+                ring[w] = c
+                w = (w + 1) & 0xFFF
+        fl >>= 1
+        nb -= 1
+    if strict and (un > 16 or un * 200 > mb):
+        return None
+    return bytes(out), q - p
+
+
+def ok_encode(data):
+    d = bytes(data)
+    n = len(d)
+    if not n:
+        raise ValueError('Порожні дані.')
+    MAXD = 0x1000 - 18
+    heads = {}
+    ml = [0] * n
+    md = [0] * n
+    for i in range(n):
+        if i + 3 <= n:
+            key = d[i:i + 3]
+            lst = heads.get(key)
+            if lst:
+                bl = 0
+                lim = min(18, n - i)
+                cnt = 0
+                for s in reversed(lst):
+                    if i - s > MAXD:
+                        break
+                    cnt += 1
+                    if cnt > 4096:
+                        break
+                    if bl and (bl >= lim or d[s + bl] != d[i + bl]):
+                        continue
+                    L = 3
+                    while L < lim and d[s + L] == d[i + L]:
+                        L += 1
+                    if L > bl:
+                        bl = L
+                        ml[i] = L
+                        md[i] = s
+                        if L == lim:
+                            break
+                lst.append(i)
+            else:
+                heads[key] = [i]
+    INF = 1 << 60
+    cost = [INF] * (n + 1)
+    how = [1] * (n + 1)
+    cost[n] = 0
+    for i in range(n - 1, -1, -1):
+        c = 9 + cost[i + 1]
+        h = 1
+        for L in range(3, ml[i] + 1):
+            v = 17 + cost[i + L]
+            if v < c:
+                c, h = v, L
+        cost[i] = c
+        how[i] = h
+    out = bytearray(struct.pack('<I', n))
+    i = 0
+    while i < n:
+        fpos = len(out)
+        out.append(0)
+        f = 0
+        for b in range(8):
+            if i >= n:
+                break
+            L = how[i]
+            if L == 1:
+                f |= 1 << b
+                out.append(d[i])
+                i += 1
+            else:
+                off = (0xFEE + md[i]) & 0xFFF
+                out += bytes((off & 0xFF, (off >> 4) & 0xF0 | (L - 3)))
+                i += L
+        out[fpos] = f
+    return bytes(out)
+
+
+def ok_scan(rom):
+    r = bytes(rom)
+    if not _OK_SIG.search(r, 0, 0x40000):
+        return []
+    n = len(r)
+    blocks = {}
+    cache = {}
+
+    def good(p):
+        if p not in cache:
+            x = None
+            if r[p + 2] == 0 and r[p + 3] == 0 and (r[p] | r[p + 1] << 8) >= 0x20:
+                x = ok_decode(r, p, 0x10000, True)
+                if x and x[1] >= len(x[0]):
+                    x = None
+            cache[p] = x
+        return cache[p]
+    for i in range(0, n - 4, 2):
+        p = _u32(r, i)
+        if p < 0x200 or p >= n - 12 or p & 1:
+            continue
+        if good(p):
+            blocks.setdefault(p, [0, []])[1].append(i)
+        elif r[p] == 0 and r[p + 2] == 0 and r[p + 1] and r[p + 3]:
+            x = good(p + 4)
+            if x and len(x[0]) == r[p + 1] * r[p + 3] * 2:
+                blocks.setdefault(p, [4, []])[1].append(i)
+    res = []
+    end = 0
+    for o in sorted(blocks):
+        pre, refs = blocks[o]
+        if o < end:
+            continue
+        x = cache[o + pre]
+        c = x[1] + pre
+        m = {'pre': pre, 'refs': tuple(sorted(refs))}
+        if pre:
+            m['dim'] = r[o:o + 4].hex()
+        res.append([o, len(x[0]), c, 'bsok', m])
+        end = o + c
+    return res
+
+
+def ok_unpack(rom, e):
+    pre = e[4].get('pre', 0) if len(e) > 4 and isinstance(e[4], dict) else 0
+    x = ok_decode(rom, e[0] + pre)
+    return (x[0], x[1] + pre) if x else None
+
+
+def ok_pack(data, meta):
+    meta = meta or {}
+    if meta.get('pre'):
+        dim = bytes.fromhex(meta['dim'])
+        if len(data) != dim[1] * dim[3] * 2:
+            raise ValueError('Розмір карти має лишитися тим самим (%d байтів).' % (dim[1] * dim[3] * 2))
+        return dim + ok_encode(data)
+    return ok_encode(data)
+
+
+class BSOkFmt(BSFmt):
+    """Ariel: адреси блоків — 32-бітні вказівники, блок можна переносити."""
+
+    def pack_for(self, rom, e, data):
+        return ok_pack(data, e[4])
+
+    def reprobe(self, app, e):
+        x = ok_unpack(app.rom, e)
+        return [e[0], len(x[0]), x[1], 'bsok', e[4]] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        x = ok_unpack(app.rom, [target] + list(entry[1:]))
+        return [[target, len(x[0]), x[1], 'bsok', entry[4]]] if x else []
+
+
 def detect(rom, platform):
     if platform != 'md':
         return False
     r = bytes(rom)
-    return _DEC_VRAM.search(r, 0, 0x100000) is not None or _DEC_RAM.search(r, 0, 0x100000) is not None
+    return (_DEC_VRAM.search(r, 0, 0x100000) is not None or _DEC_RAM.search(r, 0, 0x100000) is not None or
+            _OK_SIG.search(r, 0, 0x40000) is not None)
 
 
 def scan_tables(rom, platform):
-    return bs_scan(rom) if platform == 'md' else []
+    return (bs_scan(rom) + ok_scan(rom)) if platform == 'md' else []
 
 
 def scan_full(rom, platform, opt):
@@ -282,10 +505,14 @@ def scan_full(rom, platform, opt):
 
 
 def unpack(rom, e):
+    if e[3] == 'bsok':
+        return ok_unpack(rom, e)
     return bs_unpack(rom, e)
 
 
 def pack(data, kind, meta):
+    if kind == 'bsok':
+        return ok_pack(data, meta)
     s = bs_encode(data)
     if (meta or {}).get('h'):
         if len(data) % 32:
@@ -298,4 +525,4 @@ def probe_block(rom, off, kind, max_size, strict):
     return None
 
 
-BEHAVIORS = {'bslz': BSFmt}
+BEHAVIORS = {'bslz': BSFmt, 'bsok': BSOkFmt}

@@ -296,6 +296,8 @@
                    Pitfall: The Mayan Adventure (SNES)
   bluesky.py       BlueSky Software: LZSS із RLE Desert Demolition (Mega Drive): графіка й карти зі скриптів і списків
                    Ren & Stimpy: Stimpy's Invention (Mega Drive): графіка з таблиць вказівників
+                   Ariel – The Little Mermaid (Mega Drive): класичний LZSS (48 блоків: графіка, карти екранів і рівнів),
+                   блоки можна переносити; розмір карти екрана лишається
   arcadezone.py    Arcade Zone: LZ з окремими потоками літер і бітів (Legend, SNES);
                    Iron Commando (SNES): такий самий LZ з короткими відстанями і банки спрайтів (128 шматків
                    по 4 тайли, пословне стиснення); блоки можна переносити в межах 32-КБ банку
