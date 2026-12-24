@@ -1,14 +1,14 @@
 # -*- coding: utf-8 -*-
-"""Плагін Rozpack. Technos Japan: словник + повтори (Super Double Dragon, SNES).
+"""Плагін Rozpack. Technos Japan: словник + повтори (Super Double Dragon, SNES); LZ77 (Kunio-tachi no Banka, SNES).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Technos Japan (Super Double Dragon)'
+NAME = 'Technos Japan (Super Double Dragon, Kunio-tachi no Banka)'
 PLATFORMS = ('snes',)
 ORDER = 75
-FORMATS = {'tcdd': 'Technos dictionary + repeats (SNES)'}
+FORMATS = {'tcdd': 'Technos dictionary + repeats (SNES)', 'tckn': 'Technos LZ77 (Kunio-tachi no Banka)'}
 
 
 # =====================================================================
@@ -242,22 +242,243 @@ class TechnosFmt(Fmt):
         return []
 
 
+# =====================================================================
+#  Shin Nekketsu Kouha: Kunio-tachi no Banka (SNES, LoROM): 'tckn'. Блок: [$80 | мін. довжина копії (3)]
+#  [розмір u16] + LZ77: прапорці молодшим бітом першим, 1 — байт як є; 0 — слово w (молодший байт першим):
+#  відстань (w & $FFF) + 1, довжина (w >> 12) + мін.; якщо старший півбайт = 15 — ще байт довжини.
+#  Копіює з уже розпакованого (вікно 4 КБ). Розпаковувач $80FC75 читає блок через X у банку DB —
+#  блок не перетинає межу 32-КБ банку. Адреси — 3-байтові вказівники в таблицях гри.
+# =====================================================================
+_KN_DEC = bytes.fromhex('640ac220bd0000297f00850ebd01008506e8e8e8')
+
+
+def kn_decode(r, p, maxout=0x10000):
+    try:
+        base = r[p] & 0x7F
+        size = r[p + 1] | r[p + 2] << 8
+        if not size or size > maxout or not base:
+            return None
+        q = p + 3
+        out = bytearray()
+        fc = fl = 0
+        while len(out) < size:
+            if not fc:
+                fl = r[q]
+                q += 1
+                fc = 8
+            fc -= 1
+            b = fl & 1
+            fl >>= 1
+            if b:
+                out.append(r[q])
+                q += 1
+            else:
+                w = r[q] | r[q + 1] << 8
+                q += 2
+                L = (w >> 12) + base
+                if w >> 12 == 15:
+                    L += r[q]
+                    q += 1
+                s = len(out) - (w & 0xFFF) - 1
+                if s < 0:
+                    return None
+                for i in range(min(L, size - len(out))):
+                    out.append(out[s + i])
+        return bytes(out), q - p
+    except IndexError:
+        return None
+
+
+def kn_encode(data, base=3):
+    d = bytes(data)
+    n = len(d)
+    if not 1 <= n <= 0xFFFF:
+        raise ValueError('Розмір має бути від 1 до 65535 байтів.')
+    MAXL = base + 14 + 255
+    head = {}
+    prev = [-1] * n
+    best = [None] * n
+    for i in range(n):
+        bl = 0
+        bd = 0
+        maxl = min(MAXL, n - i)
+        if maxl >= base and i + 2 < n:
+            j = head.get(d[i:i + 3], -1)
+            tries = 1024
+            while j >= 0 and i - j <= 4096 and tries:
+                tries -= 1
+                if bl < maxl and d[j + bl] == d[i + bl]:
+                    l = 0
+                    while l < maxl and d[j + l] == d[i + l]:
+                        l += 1
+                    if l > bl:
+                        bl, bd = l, i - j
+                        if l == maxl:
+                            break
+                j = prev[j]
+        best[i] = (bl, bd) if bl >= base else None
+        if i + 2 < n:
+            k = d[i:i + 3]
+            prev[i] = head.get(k, -1)
+            head[k] = i
+    cost = [0] * (n + 1)
+    ch = [0] * (n + 1)
+    for i in range(n - 1, -1, -1):
+        c = cost[i + 1] + 9
+        k = 0
+        if best[i]:
+            for l in range(base, best[i][0] + 1):
+                v = cost[i + l] + (17 if l - base < 15 else 25)
+                if v < c:
+                    c = v
+                    k = l
+        cost[i] = c
+        ch[i] = k
+    body = bytearray()
+    i = 0
+    fpos = -1
+    fc = 8
+    while i < n:
+        if fc == 8:
+            fpos = len(body)
+            body.append(0)
+            fc = 0
+        l = ch[i]
+        if l:
+            dd = best[i][1] - 1
+            nib = min(l - base, 15)
+            w = nib << 12 | dd
+            body.append(w & 0xFF)
+            body.append(w >> 8)
+            if nib == 15:
+                body.append(l - base - 15)
+            i += l
+        else:
+            body[fpos] |= 1 << fc
+            body.append(d[i])
+            i += 1
+        fc += 1
+    return bytes((0x80 | base, n & 0xFF, n >> 8)) + bytes(body)
+
+
+def kn_scan(rom):
+    r = bytes(rom)
+    if snes_is_hirom(r):
+        return []
+    hdr = snes_copier_header(r)
+    b = r[hdr:] if hdr else r
+    if b.find(_KN_DEC, 0, min(len(b), 0x20000)) < 0:
+        return []
+    n = len(b)
+    hits = []
+    p = 0
+    while p < n - 3:
+        if b[p] == 0x83:
+            sz = b[p + 1] | b[p + 2] << 8
+            if sz >= 32:
+                x = kn_decode(b, p)
+                if x and x[1] < len(x[0]) and (p >> 15) == ((p + x[1] - 1) >> 15):
+                    hits.append([p, len(x[0]), x[1]])
+                    p += x[1]
+                    continue
+        p += 1
+    keys = {}
+    for o, _s, _c in hits:
+        a = 0x8000 | (o & 0x7FFF)
+        keys[bytes((a & 0xFF, a >> 8, o >> 15))] = o
+        keys[bytes((a & 0xFF, a >> 8, 0x80 | o >> 15))] = o
+    spans = sorted((o, o + c) for o, _s, c in hits)
+    import bisect
+    s0 = [a for a, _ in spans]
+    refs = {}
+    for i in range(n - 2):
+        if b[i + 1] < 0x80:
+            continue
+        o = keys.get(b[i:i + 3])
+        if o is None:
+            continue
+        k = bisect.bisect_right(s0, i) - 1
+        if k >= 0 and spans[k][0] <= i < spans[k][1]:
+            continue
+        refs.setdefault(o, []).append(hdr + i)
+    return [[hdr + o, s, c, 'tckn', {'n': s, 'base': b[o] & 0x7F, 'refs': tuple(refs.get(o, ()))}] for o, s, c in hits]
+
+
+class KunioFmt(Fmt):
+    """Kunio: блок з вказівником у таблицях гри можна переносити в межах 32-КБ банку."""
+    SNES_POINTERS = True
+    WARN_BIGGER = True
+
+    def _m(self, e):
+        return e[4] if len(e) > 4 and isinstance(e[4], dict) else {}
+
+    def pointers(self, app, e):
+        return list(self._m(e).get('refs', ()))
+
+    def dialog_pointers(self, dlg):
+        return self.pointers(dlg.app, dlg.entry)
+
+    def bank_size(self, dlg):
+        return 0x8000
+
+    def target_problem(self, dlg, tgt):
+        if tgt != dlg.entry[0] and not self.pointers(dlg.app, dlg.entry):
+            return ('Вказівника на блок не знайдено: замінити можна лише на тому ж місці.', True)
+        if tgt - snes_copier_header(dlg.app.rom) >= 0x200000:
+            return ('Гра читає блоки лише з перших 2 МБ ROM (банки $80–$BF): у розширену частину переносити не можна.', True)
+        return None
+
+    def repoint(self, app, entry, target, ptrs):
+        o = target - snes_copier_header(app.rom)
+        a = 0x8000 | (o & 0x7FFF)
+        k = 0
+        for q in self._m(entry).get('refs', ()):
+            if q in ptrs:
+                app.rom[q] = a & 0xFF
+                app.rom[q + 1] = a >> 8
+                app.rom[q + 2] = (app.rom[q + 2] & 0x80) | (o >> 15)
+                k += 1
+        return k
+
+    def reprobe(self, app, e):
+        x = kn_decode(app.rom, e[0])
+        return [e[0], len(x[0]), x[1], 'tckn', e[4]] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        x = kn_decode(app.rom, target)
+        if not x:
+            return []
+        m = dict(self._m(entry))
+        if target != entry[0]:
+            m['refs'] = tuple(q for q in m.get('refs', ()) if q in ptrs)
+        return [[target, len(x[0]), x[1], 'tckn', m]]
+
+
 def detect(rom, platform):
-    return platform == 'snes' and _TC_SIG.search(bytes(rom)) is not None
+    return platform == 'snes' and (_TC_SIG.search(bytes(rom)) is not None or bytes(rom).find(_KN_DEC, 0, 0x20200) >= 0)
 
 
 def scan_tables(rom, platform):
     if platform != 'snes':
         return []
-    return tc_scan(rom)
+    return tc_scan(rom) + kn_scan(rom)
 
 
 def unpack(rom, e):
+    if e[3] == 'tckn':
+        return kn_decode(rom, e[0])
     m = e[4]
     return tc_decode(rom, m['bank'], (e[0] - snes_copier_header(rom)) & 0x7FFF | 0x8000, m['base'])
 
 
 def pack(data, kind, meta):
+    if kind == 'tckn':
+        nn = (meta or {}).get('n')
+        if nn is not None and len(data) != nn:
+            raise ValueError('Розмір має бути рівно %d байтів (стільки чекає гра).' % nn)
+        return kn_encode(data, (meta or {}).get('base', 3))
     return tc_encode(data, (meta or {}).get('dict', b''))
 
 
@@ -265,4 +486,4 @@ def probe_block(rom, off, kind, max_size, strict):
     return None
 
 
-BEHAVIORS = {'tcdd': TechnosFmt}
+BEHAVIORS = {'tcdd': TechnosFmt, 'tckn': KunioFmt}
