@@ -6,7 +6,7 @@
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Hudson Soft (Pokémon Trading Card Game 1–2, Felix the Cat, Bomberman GB 3, Super Bomberman, Super Bomberman 3, Super Bomberman 5, Super Adventure Island II, Bonk\'s Adventure, Bonk\'s Revenge)'
+NAME = 'Hudson Soft (Pokémon Trading Card Game 1–2, Felix the Cat, Bomberman GB 3, Super Bomberman, Super Bomberman 3, Super Bomberman 5, Super Adventure Island II, Bonk\'s Adventure, Bonk\'s Revenge, DoReMi Fantasy)'
 PLATFORMS = ('gb', 'snes')
 ORDER = 82
 FORMATS = {'tcgmap': 'Hudson LZ: карта тайлів',
@@ -19,7 +19,8 @@ FORMATS = {'tcgmap': 'Hudson LZ: карта тайлів',
            'hslz': 'Hudson LZSS (Super Adventure Island II, Bonk\'s Adventure)',
            'sbtu': 'Hudson: тайли групами з масками (Super Bomberman)',
            'sbtm': 'Hudson: тайли групами з масками, з маркером (Super Bomberman)',
-           'sbch': 'Hudson: карти екранів (Super Bomberman 3)'}
+           'sbch': 'Hudson: карти екранів (Super Bomberman 3)',
+           'hdrm': 'Hudson LZSS, кільце 256 байт (DoReMi Fantasy)'}
 
 
 # =====================================================================
@@ -2018,17 +2019,323 @@ class BmFmt(BkFmt):
         return [[target, len(x[0]), x[1], 'bkmk', m]]
 
 
+# =====================================================================
+#  DoReMi Fantasy (SNES, HiROM): 'hdrm'. [кількість слів (u16)] + LZSS з кільцем 256 байт (спершу нулі,
+#  запис з $EF). Прапорці — старший біт першим, 1 — байт як є; 0 — копія: [позиція в кільці] і півбайта
+#  довжини (2–17): дві копії поспіль ділять один байт (молодший півбайт — перша, старший — друга),
+#  байт стоїть одразу після позиції першої. Розпаковувач $808F8C/$808FB5. Будь-які байти розпаковуються
+#  «успішно», тож блоки шукаємо лише за посиланнями: LDA #/STA $C3–$C5 перед викликом розпаковувача,
+#  блоки впритул за знайденими і таблиці 3-байтових адрес поруч зі знайденими.
+# =====================================================================
+_DM_GET = bytes.fromhex('a52df00bc62db227e6279225e6256bc62a1012a7228529a907852ae622d006e623d002e6240629a722e622d006e623d002e624b0d5')
+_DM_CALL = (b'\x22\xfb\xa8\x80', b'\x22\x62\xa9\x80', b'\x22\xa3\xa4\x85')
+_DM_INL = bytes.fromhex('a7c385c9e6c3d006e6c4d002e6c5a7c385cae6c3d006e6c4d002e6c5228c8f80')
+
+
+def dm_decode(r, p, maxout=0x10000):
+    n = len(r)
+    if p + 2 > n:
+        return None
+    size = (r[p] | r[p + 1] << 8) * 2
+    if not size or size > maxout:
+        return None
+    q = p + 2
+    ring = bytearray(256)
+    wp = 0xEF
+    out = bytearray()
+    fl = fc = half = nb = 0
+    try:
+        while len(out) < size:
+            if not fc:
+                fl = r[q]
+                q += 1
+                fc = 8
+            fc -= 1
+            bit = fl & 0x80
+            fl = (fl << 1) & 0xFF
+            b = r[q]
+            q += 1
+            if bit:
+                out.append(b)
+                ring[wp] = b
+                wp = (wp + 1) & 255
+                continue
+            pos = b
+            if not half:
+                nb = r[q]
+                q += 1
+                c = (nb & 15) + 2
+                half = 1
+            else:
+                c = (nb >> 4) + 2
+                half = 0
+            for _ in range(c):
+                if len(out) >= size:
+                    break
+                v = ring[pos]
+                pos = (pos + 1) & 255
+                out.append(v)
+                ring[wp] = v
+                wp = (wp + 1) & 255
+    except IndexError:
+        return None
+    return bytes(out), q - p
+
+
+def dm_encode(data):
+    d = bytes(data)
+    if len(d) & 1:
+        d += b'\0'
+    n = len(d)
+    if not 2 <= n <= 0x1FFFE:
+        raise ValueError('Розмір має бути від 2 до 131070 байтів.')
+    h = bytes(256) + d                 # історія: кільце спершу заповнене нулями
+    B = 256
+    # найдовша копія для кожної позиції (відстань 1…256, довжина 2…17); копія може перекриватися
+    best = [None] * n
+    pos2 = {}
+    for k in range(0, B):
+        pos2.setdefault(h[k:k + 2], []).append(k)
+    for i in range(n):
+        a = B + i
+        if i:                                         # пара на a−1 (для відстані 1) — до пошуку
+            lst2 = pos2.setdefault(h[a - 1:a + 1], [])
+            lst2.append(a - 1)
+            if len(lst2) > 64 and a - 1 - lst2[0] > 256:
+                k = 0
+                while a - 1 - lst2[k] > 256:
+                    k += 1
+                del lst2[:k]
+        lst = pos2.get(h[a:a + 2])
+        res = None
+        if lst and i + 1 < n:
+            maxl = min(17, n - i)
+            bl = 1
+            for j in reversed(lst):
+                if a - j > 256:
+                    break
+                l = 2
+                while l < maxl and h[j + l] == h[a + l]:
+                    l += 1
+                if l > bl:
+                    bl = l
+                    res = (l, a - j)
+                    if l == maxl:
+                        break
+        best[i] = res
+    # оптимальний розбір: байт як є — 9 біт, копія — 13 біт
+    cost = [0] * (n + 1)
+    ch = [0] * (n + 1)
+    for i in range(n - 1, -1, -1):
+        c = cost[i + 1] + 9
+        k = 0
+        if best[i]:
+            for l in range(2, best[i][0] + 1):
+                v = cost[i + l] + 13
+                if v < c:
+                    c = v
+                    k = l
+        cost[i] = c
+        ch[i] = k
+    out = bytearray((n // 2) & 0xFF for _ in range(1))
+    out.append((n // 2) >> 8)
+    toks = []
+    i = 0
+    while i < n:
+        l = ch[i]
+        if l:
+            toks.append((l, best[i][1], i))
+            i += l
+        else:
+            toks.append((0, d[i], i))
+            i += 1
+    flpos = -1
+    fc = 0
+    nbpos = -1
+    wp0 = 0xEF
+    for l, v, i in toks:
+        if not fc:
+            flpos = len(out)
+            out.append(0)
+            fc = 8
+        fc -= 1
+        if not l:
+            out[flpos] |= 1 << fc
+            out.append(v)
+            continue
+        out.append((wp0 + i - v) & 0xFF)
+        if nbpos < 0:
+            nbpos = len(out)
+            out.append(l - 2)
+        else:
+            out[nbpos] |= (l - 2) << 4
+            nbpos = -1
+    return bytes(out)
+
+
+def dm_scan(rom):
+    r = bytes(rom)
+    if not snes_is_hirom(r):
+        return []
+    hdr = snes_copier_header(r)
+    b = r[hdr:] if hdr else r
+    if b.find(_DM_GET, 0, min(len(b), 0x20000)) < 0:
+        return []
+    n = len(b)
+    cache = {}
+
+    def D(o):
+        if o not in cache:
+            cache[o] = dm_decode(b, o) if 0 <= o < n - 2 else None
+        return cache[o]
+
+    def P(q):
+        return (b[q + 2] & 0x3F) << 16 | b[q + 1] << 8 | b[q]
+
+    refs = {}
+    for m in _re.finditer(rb'\xa9(.)\x85\xc3\xa9(.)\x85\xc4\xa9([\xc0-\xff])\x85\xc5', b, _re.S):
+        o = (m.group(3)[0] & 0x3F) << 16 | m.group(2)[0] << 8 | m.group(1)[0]
+        w = b[m.end():m.end() + 48]
+        cut = w.find(b'\x85\xc3')
+        if cut >= 0:
+            w = w[:cut]
+        if (any(w.find(c) >= 0 for c in _DM_CALL) or w.find(_DM_INL) >= 0) and D(o):
+            refs.setdefault(o, set()).add(('imm', m.start() + 1))
+
+    def good(x):
+        return x and 64 <= len(x[0]) <= 0x2000 and not len(x[0]) % 32 and x[1] < len(x[0])
+    blocks = set(refs)
+    for _round in range(3):
+        todo = sorted(blocks)
+        while todo:                                    # блоки впритул
+            o = todo.pop()
+            e = o + D(o)[1]
+            if e not in blocks and good(D(e)):
+                blocks.add(e)
+                todo.append(e)
+        # таблиці 3-байтових адрес: щонайменше половина вказує на відомі блоки
+        added = False
+        for st in range(3):
+            j = st
+            run = []
+            while j < n - 3:
+                ok = b[j + 2] >= 0xC0 and P(j) < n
+                if ok:
+                    run.append(j)
+                if not ok or j + 3 >= n - 3:
+                    if len(run) >= 3:
+                        kn = [q for q in run if P(q) in blocks]
+                        if len(kn) * 2 >= len(run):
+                            for q in run:
+                                o = P(q)
+                                if o not in blocks and good(D(o)):
+                                    blocks.add(o)
+                                    added = True
+                    run = []
+                j += 3
+        if not added:
+            break
+    # перекриття: лишаємо блоки з LDA #-посиланнями
+    res = []
+    for o in sorted(blocks):
+        x = D(o)
+        if res and res[-1][0] + res[-1][2] > o:
+            if o in refs and res[-1][0] not in refs:
+                res[-1] = [o, len(x[0]), x[1]]
+            continue
+        res.append([o, len(x[0]), x[1]])
+    starts = {e[0] for e in res}
+    spans = [(e[0], e[0] + e[2]) for e in res]
+    # адреси блоків: LDA # і точні 3-байтові вказівники поза стиснутими даними
+    lo3 = {}
+    for o in starts:
+        lo3[bytes((o & 0xFF, o >> 8 & 0xFF, 0xC0 | o >> 16))] = o
+    ptrs = {}
+    import bisect
+    sp0 = [a for a, _ in spans]
+    for i in range(n - 2):
+        o = lo3.get(b[i:i + 3])
+        if o is None:
+            continue
+        k = bisect.bisect_right(sp0, i) - 1
+        if k >= 0 and spans[k][0] <= i < spans[k][1]:
+            continue
+        ptrs.setdefault(o, set()).add(hdr + i)
+    out = []
+    for o, ln, cl in res:
+        imm = sorted(hdr + q for _k, q in refs.get(o, ()))
+        p3 = sorted(q for q in ptrs.get(o, ()) if not any(q - 1 <= t <= q + 8 for t in imm))
+        out.append([hdr + o, ln, cl, 'hdrm', {'n': ln, 'imm': tuple(imm), 'refs': tuple(p3)}])
+    return out
+
+
+class DmFmt(Fmt):
+    """DoReMi Fantasy: блок з відомою адресою (LDA # або таблиця) можна переносити."""
+    SNES_POINTERS = True
+    WARN_BIGGER = True
+
+    def _m(self, e):
+        return e[4] if len(e) > 4 and isinstance(e[4], dict) else {}
+
+    def pointers(self, app, e):
+        m = self._m(e)
+        return list(m.get('imm', ())) + list(m.get('refs', ()))
+
+    def dialog_pointers(self, dlg):
+        return self.pointers(dlg.app, dlg.entry)
+
+    def target_problem(self, dlg, tgt):
+        if tgt != dlg.entry[0] and not self.pointers(dlg.app, dlg.entry):
+            return ('Вказівника на блок не знайдено: замінити можна лише на тому ж місці.', True)
+        if tgt - snes_copier_header(dlg.app.rom) >= 0x400000:
+            return ('Блок має лежати в перших 4 МБ ROM.', True)
+        return None
+
+    def repoint(self, app, entry, target, ptrs):
+        o = target - snes_copier_header(app.rom)
+        m = self._m(entry)
+        cnt = 0
+        for q in m.get('imm', ()):             # LDA #lo / STA $C3 / LDA #hi / STA $C4 / LDA #банк / STA $C5
+            if q in ptrs:
+                app.rom[q] = o & 0xFF
+                app.rom[q + 4] = o >> 8 & 0xFF
+                app.rom[q + 8] = 0xC0 | o >> 16
+                cnt += 1
+        for q in m.get('refs', ()):
+            if q in ptrs:
+                app.rom[q:q + 3] = bytes((o & 0xFF, o >> 8 & 0xFF, 0xC0 | o >> 16))
+                cnt += 1
+        return cnt
+
+    def reprobe(self, app, e):
+        x = dm_decode(app.rom, e[0])
+        return [e[0], len(x[0]), x[1], 'hdrm', e[4]] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        x = dm_decode(app.rom, target)
+        if not x:
+            return []
+        m = dict(self._m(entry))
+        if target != entry[0]:
+            m['imm'] = tuple(q for q in m.get('imm', ()) if q in ptrs)
+            m['refs'] = tuple(q for q in m.get('refs', ()) if q in ptrs)
+        return [[target, len(x[0]), x[1], 'hdrm', m]]
+
+
 def detect(rom, platform):
     r = bytes(rom)
     if platform == 'snes':
-        return _SB_GET.search(r, 0, 0x10000) is not None or _HS_DEC.search(r) is not None or _SBT_DEC.search(r) is not None
+        return (_SB_GET.search(r, 0, 0x10000) is not None or _HS_DEC.search(r) is not None or _SBT_DEC.search(r) is not None
+                or r.find(_DM_GET, 0, 0x20200) >= 0)
     return platform == 'gb' and (_map_table(r) is not None or r.find(_SGB_SIG) >= 0 or r.find(_FX_SIG) >= 0
                                  or _BK_TAB.search(r, 0, 0x4000) is not None or r.find(_BM_DEC, 0, 0x4000) >= 0)
 
 
 def scan_tables(rom, platform):
     if platform == 'snes':
-        return (sb_scan(rom) or sb3_scan(rom)) + hs_scan(rom) + sbt_scan(rom)
+        return (sb_scan(rom) or sb3_scan(rom)) + hs_scan(rom) + sbt_scan(rom) + dm_scan(rom)
     if platform != 'gb':
         return []
     fx = fx_scan(rom)
@@ -2046,6 +2353,8 @@ def _size_of(rom, e):
 
 
 def unpack(rom, e):
+    if e[3] == 'hdrm':
+        return dm_decode(rom, e[0])
     if e[3] == 'bkrl':
         return bk_decode(rom, e[0], e[1] // 256)
     if e[3] == 'bkmk':
@@ -2068,6 +2377,11 @@ def unpack(rom, e):
 
 
 def pack(data, kind, meta):
+    if kind == 'hdrm':
+        nn = (meta or {}).get('n')
+        if nn is not None and len(data) != nn:
+            raise ValueError('Розмір має бути рівно %d байтів (стільки чекає гра).' % nn)
+        return dm_encode(data)
     if kind == 'hslz':
         return hs_encode(data)
     if kind == 'sbtu':
@@ -2092,6 +2406,8 @@ def pack(data, kind, meta):
 
 
 def probe_block(rom, off, kind, max_size, strict):
+    if kind == 'hdrm':
+        return None
     if kind in ('sbtu', 'sbtm'):
         x = (sbt_unit_decode if kind == 'sbtu' else sbt_mark_decode)(rom, off)
         return (len(x[0]), x[1]) if x else None
@@ -2113,4 +2429,4 @@ def probe_block(rom, off, kind, max_size, strict):
     return (n, r[1] - off) if r else None
 
 
-BEHAVIORS = {'tcgmap': TcgFmt, 'tcgprm': TcgFmt, 'tcgsgb': TcgFmt, 'fxtl': FxFmt, 'sbrl': SbFmt, 'hslz': HsFmt, 'sbtu': SbtFmt, 'sbtm': SbtFmt, 'sbch': SbchFmt, 'bkrl': BkFmt, 'bkmk': BmFmt}
+BEHAVIORS = {'tcgmap': TcgFmt, 'tcgprm': TcgFmt, 'tcgsgb': TcgFmt, 'fxtl': FxFmt, 'sbrl': SbFmt, 'hslz': HsFmt, 'sbtu': SbtFmt, 'sbtm': SbtFmt, 'sbch': SbchFmt, 'bkrl': BkFmt, 'bkmk': BmFmt, 'hdrm': DmFmt}

@@ -264,6 +264,8 @@
                    Bonk's Adventure (GB): RLE площин тайлів (32 набори; можна переносити — Rozpack перепише
                    банк і адресу в таблиці наборів);
                    Bonk's Revenge (GB): тайли з масками рядків зі списків завантаження (39 блоків; можна переносити)
+                   DoReMi Fantasy (SNES): LZSS з кільцем 256 байт — 268 блоків тайлів; розмір лишається; блоки з
+                   адресою в коді чи таблицях (228) можна переносити
   prince_of_persia.py  Prince of Persia (GB і GBC): тайли й спрайти (повтор рядків), розкладки рівнів (RLE)
                    Prince of Persia (SNES): кадри спрайтів (маски рядків) і тайли рівнів (команди тайлів)
   vicarious.py     Vicarious Visions: LZ/RLE з байтом-маркером (Spider-Man, SpongeBob: Legend of the Lost Spatula, GBC)
