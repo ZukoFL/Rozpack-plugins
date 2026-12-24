@@ -1,16 +1,23 @@
 # -*- coding: utf-8 -*-
-"""Плагін Rozpack. Vicarious Visions: LZ/RLE з байтом-маркером (Spider-Man, SpongeBob: Legend of the Lost Spatula, GBC).
+"""Плагін Rozpack. Vicarious Visions (колишні spiderman_gba.py і crash_gba.py):
+GBC — LZ/RLE з байтом-маркером (Spider-Man, SpongeBob: Legend of the Lost Spatula);
+GBA — LZ77 із заголовком перед потоком (Spider-Man, Spider-Man: Mysterio's Menace); повноекранні
+зображення з палітрою і LZ77 з довільним розміром (Crash Bandicoot: The Huge Adventure, 2: N-Tranced,
+Purple: Ripto's Rampage); анімації FLC у LZ77 (Crash Nitro Kart, Ultimate Spider-Man).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Vicarious Visions (Spider-Man, SpongeBob)'
-PLATFORMS = ('gb',)
+NAME = 'Vicarious Visions (GBC: Spider-Man, SpongeBob; GBA: Spider-Man 1–MM, Crash 1–2, Purple, Nitro Kart, Ultimate Spider-Man)'
+PLATFORMS = ('gb', 'gba')
 ORDER = 84
-FORMATS = {'vvlz': 'Vicarious LZ'}
+FORMATS = {'vvlz': 'Vicarious LZ',
+           'smhdr': 'Spider-Man: нестиснений заголовок (палітра або розміри карти) + LZ77',
+           'crpl': 'Crash GBA: палітра 512 байт + LZ77 (повноекранні зображення)',
+           'cnflc': 'Vicarious Visions: анімація FLC у LZ77 (заставки, меню, фони)'}
 
-
+# ============================== GBC ==============================
 # =====================================================================
 #  Блок: $50, мітка, маска. Байт, у якого біти маски не дорівнюють мітці, — як є. Інакше це команда,
 #  p = біти поза маскою: біт 0 і біт 1 — вид, p >> 2 = n.
@@ -327,27 +334,24 @@ class VvFmt(Fmt):
         return 'його адреса записана в коді та в записах сцен гри, а вільного місця в банках немає.'
 
 
-# =====================================================================
-#  Підключення до Rozpack
-# =====================================================================
-def detect(rom, platform):
+def vv_detect(rom, platform):
     return platform == 'gb' and 0 <= bytes(rom).find(_DEC_SIG) < 0x4000
 
 
-def scan_tables(rom, platform):
+def vv_scan_tables(rom, platform):
     return vv_scan(rom) if platform == 'gb' else []
 
 
-def scan_full(rom, platform, opt):
+def vv_scan_full(rom, platform, opt):
     return []
 
 
-def unpack(rom, e):
+def vv_unpack(rom, e):
     r = vv_decode(rom, e[0])
     return (r[0], r[1] - e[0]) if r else None
 
 
-def pack(data, kind, meta):
+def vv_pack(data, kind, meta):
     d = bytes(data)
     n = meta.get('n') if isinstance(meta, dict) else None
     if n:
@@ -355,9 +359,303 @@ def pack(data, kind, meta):
     return vv_encode(d)
 
 
-def probe_block(rom, off, kind, max_size, strict):
+def vv_probe_block(rom, off, kind, max_size, strict):
     r = vv_decode(rom, off, max_size)
     return (len(r[0]), r[1] - off) if r else None
 
 
-BEHAVIORS = {'vvlz': VvFmt}
+# ============================== GBA: Spider-Man, Mysterio's Menace ==============================
+# =====================================================================
+#  В обох іграх (Vicarious Visions / Activision) вказівник веде не на потік LZ77 BIOS, а на
+#  нестиснений заголовок перед ним, тому ядро таких блоків не бачить.
+#  Spider-Man: Mysterio's Menace — повноекранні картинки 240×160 8bpp (заставки, комікс-вставки, меню):
+#    [палітра 256 кольорів, 512 байтів][LZ77 на 38 400 байтів]; гра розпаковує прямо у VRAM.
+#  Spider-Man (2002) — карти рівнів: [u16 ширина][u16 висота][LZ77]; розпаковано ширина×висота×2
+#    (карта тайлів) або ширина×висота (карта зіткнень); гра розпаковує у WRAM.
+#  Плагін показує розпаковані дані. При вставці заголовок береться з ROM як є (палітру чи розміри можна
+#  правити окремо як нестиснені дані) і ставиться перед новим потоком; блок можна переносити —
+#  вказівник на заголовок переписується.
+# =====================================================================
+
+_MM = (b'ASEE', b'ASEP', b'ASEJ')       # Mysterio's Menace
+_SM = (b'AKXE', b'AKXP', b'AKXJ', b'AKXD', b'AKXF', b'AKXS', b'AKXI')   # Spider-Man (2002)
+
+
+def _game(rom):
+    c = bytes(rom[0xAC:0xB0])
+    return 'mm' if c in _MM else 'sm' if c in _SM else None
+
+
+def sm_scan(rom):
+    g = _game(rom)
+    r = bytes(rom)
+    n = len(r)
+    a = array('I')
+    a.frombytes(r[:n & ~3])
+    if sys.byteorder == 'big':
+        a.byteswap()
+    hl = 0x200 if g == 'mm' else 4
+    out = []
+    for t in sorted({w - 0x08000000 for w in a if 0x08000000 <= w < 0x08000000 + n and not w & 3}):
+        if t + hl + 4 > n or r[t + hl] != 0x10:
+            continue
+        p = bios_probe(r, t + hl, 0x40000, g == 'mm')
+        if not p or p[2] != 'lz77':
+            continue
+        if g == 'mm':
+            if p[0] != 240 * 160:
+                continue
+        else:
+            w, h = struct.unpack_from('<HH', r, t)
+            if not w or not h or p[0] not in (w * h, w * h * 2):
+                continue
+        cl = hl + p[1]
+        e = (cl + 3) & ~3
+        if t + e <= n and not any(r[t + cl:t + e]):
+            cl = e
+        out.append([t, p[0], cl, 'smhdr', {'hl': hl, 'vs': g == 'mm', 'hdr': r[t:t + hl].hex()}])
+    return out
+
+
+def _blob(hdr, data, meta):
+    return bytes(hdr) + compress(bytes(data), (meta or {}).get('vs', True))
+
+
+class SMFmt(Fmt):
+
+    def _hdr(self, rom, e):
+        return bytes(rom[e[0]:e[0] + (e[4] or {}).get('hl', 4)])
+
+    def blob(self, dlg, d, comp):
+        return _blob(self._hdr(dlg.app.rom, dlg.entry), d, dlg.entry[4])
+
+    def pack_for(self, rom, e, data):
+        return _blob(self._hdr(rom, e), data, e[4])
+
+
+def sm_detect(rom, platform):
+    return platform == 'gba' and _game(rom) is not None
+
+
+def sm_scan_tables(rom, platform):
+    return sm_scan(rom) if sm_detect(rom, platform) else []
+
+
+def sm_scan_full(rom, platform, opt):
+    return []
+
+
+def sm_unpack(rom, e):
+    hl = (e[4] or {}).get('hl', 0x200 if _game(rom) == 'mm' else 4)
+    r = bytes(rom[e[0]:e[0] + hl + 0x48000])
+    p = bios_probe(r, hl, 0x40000, False)
+    if not p or p[2] != 'lz77':
+        return None
+    d = decompress(r, hl)
+    d = d[0] if isinstance(d, tuple) else d
+    return bytes(d[:p[0]]), max(hl + p[1], e[2])
+
+
+def sm_pack(data, kind, meta):
+    # у вікні вставки заголовок бере SMFmt.blob із поточного ROM; тут — збережений під час пошуку
+    return _blob(bytes.fromhex((meta or {}).get('hdr', '')), data, meta)
+
+
+def sm_probe_block(rom, off, kind, max_size, strict):
+    x = unpack(rom, [off, 0, 0, kind, None])
+    return (len(x[0]), x[1]) if x else None
+
+
+# ============================== GBA: Crash, Ultimate Spider-Man ==============================
+# =====================================================================
+#  Графіка — LZ77 BIOS. Стандартний пошук пропускає два види блоків:
+#  1) повноекранні зображення (240×160, 8 біт): вказівник веде не на LZ77, а на палітру з 256 кольорів,
+#     за якою одразу йде LZ77. Плагін показує їх як 'crpl' (дані LZ77; палітра зберігається
+#     й пишеться перед блоком), тож вставка й перенесення переписують вказівник на палітру;
+#  2) карти й палітри з розміром, не кратним 32 (напр. 48, 1200) — звичайні 'lz77' з вказівником.
+#  У Crash 2 так само стиснені й рівні, екрани та меню (розмір буває й непарним: 8923, 20933…);
+#  гра розпаковує їх власним кодом потоком (формат той самий, що в BIOS). Crash Purple — так само.
+#  Crash Nitro Kart: повноекранні заставки, меню й портрети — анімації Autodesk FLC (підпис $AF12 на +4;
+#  перший кадр — рядки PackBits, далі — зміни щодо попереднього кадру), стиснені LZ77 у форматі BIOS
+#  і розпаковувані власним потоковим кодом гри у WRAM. Тож стискаємо без обмеження «VRAM» (відстань 1
+#  дозволена) — так блок не довший за оригінальний. Розміри довільні, тому ядро їх пропускає ('cnflc').
+#  Тайли й текстури гри — звичайні блоки, їх знаходить ядро.
+#  Ultimate Spider-Man — так само: фони рівнів і екранів, заставки (кадри 240×160) — FLC у LZ77.
+# =====================================================================
+_CR_CODES = (b'ACQE', b'ACQP', b'ACQJ', b'AC8E', b'AC8P', b'AC8J', b'BD4E', b'BD4P', b'BD4J')
+_CN_CODES = (b'BCNE', b'BCNP', b'BCNJ',                         # Crash Nitro Kart
+             b'BULE', b'BULP')                                  # Ultimate Spider-Man
+_CR_ODD = (b'AC8E', b'AC8P', b'AC8J', b'BD4E', b'BD4P', b'BD4J')   # Crash 2, Purple: розміри бувають непарні
+
+
+def cr_scan(rom):
+    r = bytes(rom)
+    odd = r[0xAC:0xB0] in _CR_ODD
+    n = len(r)
+    a = array('I')
+    a.frombytes(r[:n & ~3])
+    if sys.byteorder == 'big':
+        a.byteswap()
+    offs = sorted({w - 0x08000000 for w in a if 0x08000000 <= w < 0x08000000 + n and not w & 3})
+    ptrs = set(offs)
+    out = []
+    for o in offs:
+        if r[o] == 0x10:
+            sz = r[o + 1] | r[o + 2] << 8 | r[o + 3] << 16
+            if sz % 32 and (odd or not sz % 2) and sz >= 16:
+                b = bios_probe(r, o, 0x40000, strict=True)
+                if b and b[2] == 'lz77':
+                    out.append([o, b[0], b[1], 'lz77', None])
+        q = o + 512
+        if q + 4 < n and r[q] == 0x10 and q not in ptrs and r[o] != 0x10:
+            sz = r[q + 1] | r[q + 2] << 8 | r[q + 3] << 16
+            if sz == 240 * 160 or (sz >= 0x1000 and sz % 32 == 0):
+                b = bios_probe(r, q, 0x40000, strict=True)
+                if b and b[2] == 'lz77':
+                    cl = 512 + b[1]
+                    e = (cl + 3) & ~3
+                    if o + e <= n and not any(r[o + cl:o + e]):
+                        cl = e
+                    out.append([o, b[0], cl, 'crpl', {'pal': r[o:o + 512].hex(), 'n': b[0]}])
+    return out
+
+
+def cn_scan(rom):
+    """Crash Nitro Kart: LZ77 з вказівником, розпаковані дані — файл FLC."""
+    r = bytes(rom)
+    n = len(r)
+    a = array('I')
+    a.frombytes(r[:n & ~3])
+    if sys.byteorder == 'big':
+        a.byteswap()
+    offs = sorted({w - 0x08000000 for w in a if 0x08000000 <= w < 0x08000000 + n and not w & 3})
+    out = []
+    for o in offs:
+        if o + 16 > n or r[o] != 0x10:
+            continue
+        sz = r[o + 1] | r[o + 2] << 8 | r[o + 3] << 16
+        if sz < 128:
+            continue
+        b = bios_probe(r, o, 0x80000, strict=True)
+        if not b or b[2] != 'lz77' or b[0] != sz:
+            continue
+        d = decompress(r, o)
+        if isinstance(d, tuple):
+            d = d[0]
+        if d[4:6] != b'\x12\xaf' or int.from_bytes(d[:4], 'little') != sz:
+            continue
+        cl = b[1]
+        e = (cl + 3) & ~3
+        if o + e <= n and not any(r[o + cl:o + e]):
+            cl = e
+        out.append([o, sz, cl, 'cnflc', None])
+    return out
+
+
+class CRFmt(Fmt):
+    WARN_BIGGER = True
+
+
+def cr_detect(rom, platform):
+    return platform == 'gba' and bytes(rom[0xAC:0xB0]) in _CR_CODES + _CN_CODES
+
+
+def cr_scan_tables(rom, platform):
+    if not cr_detect(rom, platform):
+        return []
+    return cn_scan(rom) if bytes(rom[0xAC:0xB0]) in _CN_CODES else cr_scan(rom)
+
+
+def cr_scan_full(rom, platform, opt):
+    return []
+
+
+def cr_unpack(rom, e):
+    if e[3] == 'cnflc':
+        b = bios_probe(bytes(rom[e[0]:e[0] + 0x80010]), 0, 0x80000, strict=False)
+        if not b or b[2] != 'lz77':
+            return None
+        d = decompress(rom, e[0])
+        if isinstance(d, tuple):
+            d = d[0]
+        return bytes(d[:b[0]]), max(b[1], e[2] if len(e) > 2 and e[2] else 0)
+    q = e[0] + 512
+    b = bios_probe(bytes(rom[q:q + 0x40010]), 0, 0x40000, strict=False)
+    if not b or b[2] != 'lz77':
+        return None
+    d = decompress(rom, q)
+    if isinstance(d, tuple):
+        d = d[0]
+    return bytes(d[:b[0]]), max(512 + b[1], e[2] if len(e) > 2 and e[2] else 0)
+
+
+def cr_pack(data, kind, meta):
+    if kind == 'cnflc':
+        if len(data) >= 1 << 24:
+            raise ValueError('Забагато даних для заголовка LZ77 (максимум 16 МБ).')
+        z = compress(bytes(data), False)
+        return z + b'\0' * (-len(z) & 3)
+    pal = bytes.fromhex((meta or {}).get('pal', '00' * 512))
+    return pal + compress(bytes(data), True)
+
+
+def cr_probe_block(rom, off, kind, max_size, strict):
+    if kind == 'cnflc':
+        b = bios_probe(bytes(rom[off:off + 0x80010]), 0, 0x80000, strict=False)
+        return (b[0], b[1]) if b and b[2] == 'lz77' else None
+    q = off + 512
+    b = bios_probe(bytes(rom[q:q + 0x40010]), 0, 0x40000, strict=False)
+    return (b[0], 512 + b[1]) if b and b[2] == 'lz77' else None
+
+
+# =====================================================================
+#  Підключення до Rozpack
+# =====================================================================
+_PARTS = (('vv', vv_detect, vv_scan_tables), ('sm', sm_detect, sm_scan_tables), ('cr', cr_detect, cr_scan_tables))
+_KIND = {'vvlz': 'vv', 'smhdr': 'sm', 'crpl': 'cr', 'cnflc': 'cr'}
+
+
+def detect(rom, platform):
+    return any(d(rom, platform) for _p, d, _s in _PARTS)
+
+
+def scan_tables(rom, platform):
+    out = []
+    for _p, d, s in _PARTS:
+        if d(rom, platform):
+            out += s(rom, platform)
+    return out
+
+
+def scan_full(rom, platform, opt):
+    return vv_scan_full(rom, platform, opt) if platform == 'gb' else []
+
+
+def unpack(rom, e):
+    k = _KIND.get(e[3])
+    if k == 'vv':
+        return vv_unpack(rom, e)
+    if k == 'sm':
+        return sm_unpack(rom, e)
+    return cr_unpack(rom, e)
+
+
+def pack(data, kind, meta):
+    k = _KIND.get(kind)
+    if k == 'vv':
+        return vv_pack(data, kind, meta)
+    if k == 'sm':
+        return sm_pack(data, kind, meta)
+    return cr_pack(data, kind, meta)
+
+
+def probe_block(rom, off, kind, max_size, strict):
+    k = _KIND.get(kind)
+    if k == 'vv':
+        return vv_probe_block(rom, off, kind, max_size, strict)
+    if k == 'sm':
+        return sm_probe_block(rom, off, kind, max_size, strict)
+    return cr_probe_block(rom, off, kind, max_size, strict)
+
+
+BEHAVIORS = {'vvlz': VvFmt, 'smhdr': SMFmt, 'crpl': CRFmt, 'cnflc': CRFmt}

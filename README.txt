@@ -87,11 +87,6 @@
                    тож перенесені блоки йдуть у прогалини з FF усередині ROM
   sfa3_gba.py      Street Fighter Alpha 3 (GBA, Capcom): стиснення LZNP (спрайти бійців, фони, інтерфейс)
   millionaire_jr.py Who Wants to Be a Millionaire Junior (GBA): LZ77 у банках зображень (зсуви від початку банку)
-  crash_gba.py     Crash Bandicoot: The Huge Adventure, Crash Bandicoot 2: N-Tranced, Crash Purple (GBA): повноекранні
-                   зображення (палітра + LZ77, вказівник на палітру) і LZ77 із розміром, не кратним 32;
-                   Crash Nitro Kart (GBA): анімації FLC у LZ77 (юридичний екран, логотипи, заставка з назвою,
-                   ролики — 55 блоків); Ultimate Spider-Man (GBA): так само FLC у LZ77 (фони меню, заставки,
-                   ролики — 115 блоків); блок можна переносити
   gba_rle_over.py  F-Zero: Maximum Velocity (GBA): RLE BIOS, у якому остання серія довша за розмір у заголовку
                    (кадри машин та інші спрайти, ~640 блоків); блоки можна переносити
   guilty_gear_kof_gba.py Guilty Gear X: Advance Edition і The King of Fighters EX: NeoBlood (GBA): власне стиснення
@@ -104,9 +99,6 @@
   sabafs_gba.py    Mazes of Fate (GBA): файлова система SABAfs!! — файли *.blz (анімації чарів) і *.sfz (обличчя
                    в діалогах), стиснені LZ77 (624); файл можна переносити, зсув і розмір у каталозі
                    оновлюються, ім'я файлу видно в описі блоку
-  spiderman_gba.py Spider-Man (2002) і Spider-Man: Mysterio's Menace (GBA): LZ77 із нестисненим заголовком, на який
-                   веде вказівник — карти рівнів [ширина][висота] (54) і повноекранні картинки 240×160 з палітрою
-                   (58); при вставці заголовок береться з ROM, блок можна переносити
   fire_emblem_gba.py Fire Emblem: The Sacred Stones і Fire Emblem (Blazing Sword) (GBA): LZ77 карт (розмір не кратний 32) і аркуші кадрів
                    бойових анімацій (лише заміна на місці)
   mlss_gba.py      Mario & Luigi: Superstar Saga (GBA, AlphaDream): власне стиснення в архівах (лише заміна на
@@ -304,7 +296,13 @@
                    адресою в коді чи таблицях (228) можна переносити
   prince_of_persia.py  Prince of Persia (GB і GBC): тайли й спрайти (повтор рядків), розкладки рівнів (RLE)
                    Prince of Persia (SNES): кадри спрайтів (маски рядків) і тайли рівнів (команди тайлів)
-  vicarious.py     Vicarious Visions: LZ/RLE з байтом-маркером (Spider-Man, SpongeBob: Legend of the Lost Spatula, GBC)
+  vicarious.py     Vicarious Visions (раніше ще spiderman_gba.py і crash_gba.py — старі файли видаліть):
+                   GBC — LZ/RLE з байтом-маркером (Spider-Man, SpongeBob: Legend of the Lost Spatula);
+                   GBA — Spider-Man (2002) і Mysterio's Menace: LZ77 із нестисненим заголовком (карти рівнів
+                   і картинки 240×160 з палітрою, блок можна переносити); Crash Bandicoot: The Huge Adventure,
+                   2: N-Tranced, Purple: повноекранні зображення (палітра + LZ77) і LZ77 із розміром, не кратним 32;
+                   Crash Nitro Kart і Ultimate Spider-Man: анімації FLC у LZ77 (заставки, меню, фони — 55 і 115
+                   блоків; можна переносити)
   factor5.py       Factor 5: LZ з копіями від початку виводу (Contra: The Alien Wars, Animaniacs, GB);
                    Super Turrican 2 (SNES): LZ «PH» і LZ з розміром (лише на місці, рівно тієї ж довжини)
                    Mega Turrican (MD): LZ «PH» — 21 блок графіки (заставки, рівні), блоки можна переносити
