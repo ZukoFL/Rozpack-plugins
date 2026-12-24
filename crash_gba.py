@@ -1,15 +1,15 @@
 """Плагін Rozpack. Vicarious Visions: Crash Bandicoot: The Huge Adventure, Crash Bandicoot 2: N-Tranced,
-Crash Bandicoot Purple: Ripto's Rampage, Crash Nitro Kart (GBA).
+Crash Bandicoot Purple: Ripto's Rampage, Crash Nitro Kart, Ultimate Spider-Man (GBA).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Crash Bandicoot: The Huge Adventure, 2: N-Tranced, Purple, Crash Nitro Kart (GBA)'
+NAME = 'Vicarious Visions (GBA): Crash Bandicoot 1–2, Purple, Crash Nitro Kart, Ultimate Spider-Man'
 PLATFORMS = ('gba',)
 ORDER = 80
 FORMATS = {'crpl': 'Crash GBA: палітра 512 байт + LZ77 (повноекранні зображення)',
-           'cnflc': 'Crash Nitro Kart: анімація FLC у LZ77 (заставки, меню)'}
+           'cnflc': 'Vicarious Visions: анімація FLC у LZ77 (заставки, меню, фони)'}
 
 # =====================================================================
 #  Графіка — LZ77 BIOS. Стандартний пошук пропускає два види блоків:
@@ -24,9 +24,11 @@ FORMATS = {'crpl': 'Crash GBA: палітра 512 байт + LZ77 (повное�
 #  і розпаковувані власним потоковим кодом гри у WRAM. Тож стискаємо без обмеження «VRAM» (відстань 1
 #  дозволена) — так блок не довший за оригінальний. Розміри довільні, тому ядро їх пропускає ('cnflc').
 #  Тайли й текстури гри — звичайні блоки, їх знаходить ядро.
+#  Ultimate Spider-Man — так само: фони рівнів і екранів, заставки (кадри 240×160) — FLC у LZ77.
 # =====================================================================
 _CR_CODES = (b'ACQE', b'ACQP', b'ACQJ', b'AC8E', b'AC8P', b'AC8J', b'BD4E', b'BD4P', b'BD4J')
-_CN_CODES = (b'BCNE', b'BCNP', b'BCNJ')                         # Crash Nitro Kart
+_CN_CODES = (b'BCNE', b'BCNP', b'BCNJ',                         # Crash Nitro Kart
+             b'BULE', b'BULP')                                  # Ultimate Spider-Man
 _CR_ODD = (b'AC8E', b'AC8P', b'AC8J', b'BD4E', b'BD4P', b'BD4J')   # Crash 2, Purple: розміри бувають непарні
 
 

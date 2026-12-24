@@ -90,7 +90,8 @@
   crash_gba.py     Crash Bandicoot: The Huge Adventure, Crash Bandicoot 2: N-Tranced, Crash Purple (GBA): повноекранні
                    зображення (палітра + LZ77, вказівник на палітру) і LZ77 із розміром, не кратним 32;
                    Crash Nitro Kart (GBA): анімації FLC у LZ77 (юридичний екран, логотипи, заставка з назвою,
-                   ролики — 55 блоків); блок можна переносити
+                   ролики — 55 блоків); Ultimate Spider-Man (GBA): так само FLC у LZ77 (фони меню, заставки,
+                   ролики — 115 блоків); блок можна переносити
   gba_rle_over.py  F-Zero: Maximum Velocity (GBA): RLE BIOS, у якому остання серія довша за розмір у заголовку
                    (кадри машин та інші спрайти, ~640 блоків); блоки можна переносити
   guilty_gear_kof_gba.py Guilty Gear X: Advance Edition і The King of Fighters EX: NeoBlood (GBA): власне стиснення
