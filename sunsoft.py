@@ -1,16 +1,17 @@
 # -*- coding: utf-8 -*-
-"""Плагін Rozpack. Sunsoft: LZ із читанням потоку від кінця (The Pirates of Dark Water, Mega Drive);
+"""Плагін Rozpack. Sunsoft: LZ із читанням потоку від кінця (The Pirates of Dark Water, Mega Drive); LZSS (The Pirates of Dark Water, SNES);
 RLE з байтом прапорців (Batman, Trip World, Game Boy); тайли з масками (Batman, Mega Drive); RLE з прапорцями серій (Blaster Master: Enemy Below, GBC).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Sunsoft (The Pirates of Dark Water, Batman GB і MD, Trip World, Blaster Master: Enemy Below)'
-PLATFORMS = ('md', 'gb')
+NAME = 'Sunsoft (The Pirates of Dark Water MD і SNES, Batman GB і MD, Trip World, Blaster Master: Enemy Below)'
+PLATFORMS = ('md', 'gb', 'snes')
 ORDER = 80
 FORMATS = {'snlz': 'Sunsoft LZ (від кінця)', 'snfr': 'Sunsoft RLE прапорців (GB)',
-           'snrl': 'Sunsoft RLE серій (Blaster Master: Enemy Below)', 'snbt': 'Sunsoft: тайли з масками (Batman, MD)'}
+           'snrl': 'Sunsoft RLE серій (Blaster Master: Enemy Below)', 'snbt': 'Sunsoft: тайли з масками (Batman, MD)',
+           'snsz': 'Sunsoft LZSS (The Pirates of Dark Water, SNES)'}
 
 
 # =====================================================================
@@ -800,7 +801,284 @@ class SNBTFmt(SNFmt):
         return ', оновлено вказівників: %d (з них вкладених — %d)' % (k + len(subs), len(subs))
 
 
+# =====================================================================
+#  The Pirates of Dark Water (SNES, LoROM): 'snsz'. Блок: [розмір u16][0 0] + LZSS Окумури (прапорці
+#  молодшим бітом першим, 1 — байт як є; копія — 2 байти: позиція 12 біт, довжина 3–18), кільце 4 КБ
+#  з нулів, запис з $FEE. Розпаковувач $82E59E читає через [$23] і не міняє банк — блок не може
+#  перетинати межу 32-КБ банку LoROM. Адреси: LDX #адреса / STX $23 / LDA #банк / STA $25 у коді й
+#  4-байтові записи [адреса][банк][0] у таблицях. Будь-які байти «розпаковуються», тож блоки без адреси
+#  в коді беремо лише тоді, коли копії майже не читають ще не записане кільце.
+# =====================================================================
+_SNS_DEC = _re.compile(rb'\xa9\x80\x8d\x15\x21\xc2\x20\xa5(.)\x8d\x16\x21\xa7(.)\x8d..\xa5\2\x18\x69\x04\x00\x85\2', _re.S)
+
+
+def sns_decode(r, p, maxout=0x10000):
+    try:
+        if r[p + 2] or r[p + 3]:
+            return None
+        size = r[p] | r[p + 1] << 8
+        if not size or size > maxout:
+            return None
+        ring = bytearray(4096)
+        w = 0xFEE
+        q = p + 4
+        out = bytearray()
+        fl = 0
+        while len(out) < size:
+            fl >>= 1
+            if not fl & 0x100:
+                fl = r[q] | 0xFF00
+                q += 1
+            if fl & 1:
+                v = r[q]
+                q += 1
+                out.append(v)
+                ring[w] = v
+                w = (w + 1) & 0xFFF
+            else:
+                lo = r[q]
+                hi = r[q + 1]
+                q += 2
+                pos = lo | (hi & 0xF0) << 4
+                for i in range((hi & 15) + 3):
+                    if len(out) >= size:
+                        break
+                    v = ring[(pos + i) & 0xFFF]
+                    out.append(v)
+                    ring[w] = v
+                    w = (w + 1) & 0xFFF
+        return bytes(out), q - p
+    except IndexError:
+        return None
+
+
+def _sns_quality(r, p, lim=4096):
+    """(копій, копій з ще не записаного кільця) у перших lim байтах."""
+    size = r[p] | r[p + 1] << 8
+    q = p + 4
+    wr = bytearray(4096)
+    w = 0xFEE
+    out = fl = m = un = 0
+    try:
+        while out < min(size, lim):
+            fl >>= 1
+            if not fl & 0x100:
+                fl = r[q] | 0xFF00
+                q += 1
+            if fl & 1:
+                q += 1
+                wr[w] = 1
+                w = (w + 1) & 0xFFF
+                out += 1
+            else:
+                lo = r[q]
+                hi = r[q + 1]
+                q += 2
+                m += 1
+                if not wr[lo | (hi & 0xF0) << 4]:
+                    un += 1
+                for _ in range((hi & 15) + 3):
+                    wr[w] = 1
+                    w = (w + 1) & 0xFFF
+                    out += 1
+    except IndexError:
+        return 0, 1
+    return m, un
+
+
+def sns_encode(data):
+    d = bytes(data)
+    n = len(d)
+    if not 1 <= n <= 0xFFFF:
+        raise ValueError('Розмір має бути від 1 до 65535 байтів.')
+    B = 4096
+    V = bytes(B) + d                    # кільце з нулів «перед» даними
+    head = {}
+    prev = [-1] * len(V)
+    for j in range(B):
+        k = V[j:j + 3]
+        prev[j] = head.get(k, -1)
+        head[k] = j
+    best = [None] * n
+    for i in range(n):
+        a = B + i
+        bl = 0
+        bj = -1
+        if i + 2 < n:
+            maxl = min(18, n - i)
+            j = head.get(V[a:a + 3], -1)
+            tries = 2048
+            while j >= 0 and a - j <= 4096 and tries:
+                tries -= 1
+                if bl < maxl and V[j + bl] == V[a + bl]:
+                    l = 0
+                    while l < maxl and V[j + l] == V[a + l]:
+                        l += 1
+                    if l > bl:
+                        bl, bj = l, j
+                        if l == maxl:
+                            break
+                j = prev[j]
+        best[i] = (bl, bj) if bl >= 3 else None
+        k = V[a:a + 3]
+        if len(k) == 3:
+            prev[a] = head.get(k, -1)
+            head[k] = a
+    cost = [0] * (n + 1)
+    ch = [0] * (n + 1)
+    for i in range(n - 1, -1, -1):
+        c = cost[i + 1] + 9
+        k = 0
+        if best[i]:
+            for l in range(3, best[i][0] + 1):
+                v = cost[i + l] + 17
+                if v < c:
+                    c = v
+                    k = l
+        cost[i] = c
+        ch[i] = k
+    body = bytearray()
+    i = 0
+    fpos = -1
+    fc = 8
+    while i < n:
+        if fc == 8:
+            fpos = len(body)
+            body.append(0)
+            fc = 0
+        l = ch[i]
+        if l:
+            pos = (best[i][1] + 0xFEE) & 0xFFF
+            body.append(pos & 0xFF)
+            body.append((pos >> 4) & 0xF0 | (l - 3))
+            i += l
+        else:
+            body[fpos] |= 1 << fc
+            body.append(d[i])
+            i += 1
+        fc += 1
+    return struct.pack('<HH', n, 0) + bytes(body)
+
+
+def sns_scan(rom):
+    r = bytes(rom)
+    if snes_is_hirom(r):
+        return []
+    hdr = snes_copier_header(r)
+    b = r[hdr:] if hdr else r
+    if not _SNS_DEC.search(b, 0, min(len(b), 0x40000)):
+        return []
+    n = len(b)
+
+    def lo2(a, bk):
+        if a < 0x8000 or (bk & 0x7F) >= 0x7E:
+            return -1
+        o = (bk & 0x7F) << 15 | (a & 0x7FFF)
+        return o if o < n - 4 else -1
+    imm = {}
+    for m in _re.finditer(rb'\xa2(..)\x86\x23(?:\xa2(.)\x00\x86\x25|\xa9(.)\x85\x25)', b, _re.S):
+        o = lo2(m.group(1)[0] | m.group(1)[1] << 8, (m.group(2) or m.group(3))[0])
+        if o >= 0:
+            imm.setdefault(o, set()).add((hdr + m.start() + 1, hdr + m.start() + 6))
+    p4 = {}
+    for m in _re.finditer(rb'(?=(..)([\x80-\xff])\x00)', b, _re.S):
+        o = lo2(m.group(1)[0] | m.group(1)[1] << 8, m.group(2)[0])
+        if o >= 0 and not (b[o + 2] | b[o + 3]):
+            p4.setdefault(o, set()).add(hdr + m.start())
+    cand = {}
+    for o in set(imm) | set(p4):
+        x = sns_decode(b, o)
+        if not x or x[1] >= len(x[0]) or len(x[0]) < 64 or (o >> 15) != ((o + x[1] - 1) >> 15):
+            continue
+        if o not in imm:
+            if len(x[0]) > 0xC000 or len(x[0]) % 32:
+                continue
+            m, un = _sns_quality(b, o)
+            if un * 4 >= m:
+                continue
+        cand[o] = x
+    res = []
+    for o in sorted(cand):
+        x = cand[o]
+        if res and res[-1][0] + res[-1][2] > hdr + o + 2:
+            if o in imm and res[-1][0] - hdr not in imm:
+                res.pop()
+            else:
+                continue
+        res.append([hdr + o, len(x[0]), x[1], 'snsz', {'n': len(x[0]), 'imm': tuple(sorted(imm.get(o, ()))),
+                                                         'refs': tuple(sorted(p4.get(o, ())))}])
+    # спільні байти на стику (кінець одного блоку читається «наперед»): місткість — до наступного блоку
+    for a, c in zip(res, res[1:]):
+        if a[0] + a[2] > c[0]:
+            a[2] = c[0] - a[0]
+    return res
+
+
+class SNSFmt(Fmt):
+    """Dark Water (SNES): блок з адресою в коді чи таблиці можна переносити в межах 32-КБ банку."""
+    SNES_POINTERS = True
+    WARN_BIGGER = True
+
+    def _m(self, e):
+        return e[4] if len(e) > 4 and isinstance(e[4], dict) else {}
+
+    def pointers(self, app, e):
+        m = self._m(e)
+        return [q for q, _c in m.get('imm', ())] + list(m.get('refs', ()))
+
+    def dialog_pointers(self, dlg):
+        return self.pointers(dlg.app, dlg.entry)
+
+    def bank_size(self, dlg):
+        return 0x8000
+
+    def target_problem(self, dlg, tgt):
+        if tgt != dlg.entry[0] and not self.pointers(dlg.app, dlg.entry):
+            return ('Вказівника на блок не знайдено: замінити можна лише на тому ж місці.', True)
+        if tgt - snes_copier_header(dlg.app.rom) >= 0x3F0000:
+            return ('Блок має лежати в перших 4 МБ ROM.', True)
+        return None
+
+    def repoint(self, app, entry, target, ptrs):
+        o = target - snes_copier_header(app.rom)
+        a = 0x8000 | (o & 0x7FFF)
+        bk = o >> 15
+        m = self._m(entry)
+        k = 0
+        for q, c in m.get('imm', ()):
+            if q in ptrs:
+                app.rom[q] = a & 0xFF
+                app.rom[q + 1] = a >> 8
+                app.rom[c] = (app.rom[c] & 0x80) | bk
+                k += 1
+        for q in m.get('refs', ()):
+            if q in ptrs:
+                app.rom[q] = a & 0xFF
+                app.rom[q + 1] = a >> 8
+                app.rom[q + 2] = (app.rom[q + 2] & 0x80) | bk
+                k += 1
+        return k
+
+    def reprobe(self, app, e):
+        x = sns_decode(app.rom, e[0])
+        return [e[0], len(x[0]), x[1], 'snsz', e[4]] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        x = sns_decode(app.rom, target)
+        if not x:
+            return []
+        m = dict(self._m(entry))
+        if target != entry[0]:
+            m['imm'] = tuple(qc for qc in m.get('imm', ()) if qc[0] in ptrs)
+            m['refs'] = tuple(q for q in m.get('refs', ()) if q in ptrs)
+        return [[target, len(x[0]), x[1], 'snsz', m]]
+
+
 def detect(rom, platform):
+    if platform == 'snes':
+        return _SNS_DEC.search(bytes(rom), 0, 0x40200) is not None
     if platform == 'gb':
         r = bytes(rom)
         return r.find(_SNGB_SIG, 0, 0x4000) >= 0 or _SNRL_SIG.search(r, 0, min(len(r), 0x4000)) is not None
@@ -808,6 +1086,8 @@ def detect(rom, platform):
 
 
 def scan_tables(rom, platform):
+    if platform == 'snes':
+        return sns_scan(rom)
     if platform == 'gb':
         return snfr_scan(rom) + snrl_scan(rom)
     return sn_scan(rom) + snbt_scan(rom) if platform == 'md' else []
@@ -818,6 +1098,9 @@ def scan_full(rom, platform, opt):
 
 
 def unpack(rom, e):
+    if e[3] == 'snsz':
+        x = sns_decode(rom, e[0])
+        return (x[0], max(x[1], e[2])) if x else None
     if e[3] == 'snbt':
         return snbt_decode(rom, e[0], strict=False)
     if e[3] == 'snfr':
@@ -828,6 +1111,11 @@ def unpack(rom, e):
 
 
 def pack(data, kind, meta):
+    if kind == 'snsz':
+        n = (meta or {}).get('n')
+        if n is not None and len(data) != n:
+            raise ValueError('Розмір даних має лишитися %d байтів.' % n)
+        return sns_encode(data)
     if kind == 'snbt':
         return snbt_encode(data)
     if kind == 'snrl':
@@ -844,4 +1132,4 @@ def probe_block(rom, off, kind, max_size, strict):
     return None
 
 
-BEHAVIORS = {'snlz': SNFmt, 'snfr': SNFRFmt, 'snrl': SNRLFmt, 'snbt': SNBTFmt}
+BEHAVIORS = {'snlz': SNFmt, 'snfr': SNFRFmt, 'snrl': SNRLFmt, 'snbt': SNBTFmt, 'snsz': SNSFmt}
