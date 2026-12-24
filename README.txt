@@ -15,6 +15,8 @@
                    Knights of the Round (SNES: LZSS з кільцем 4 КБ, окремим потоком прапорців і 4 частими байтами)
                    Marvel Super Heroes: War of the Gems (SNES: LZ ресурсів, LZSS 2 КБ і тайли з масками),
                    Mickey to Donald: Magical Adventure 3 (SNES: ті самі формати, виклики через JML і скрипти)
+                   Bonkers (SNES): ті самі тайли з масками (224 блоки: спрайти, фони, екрани); блоки з
+                   вказівником можна переносити в межах 32-КБ банку
   kemco.py         Kemco: LZSS ресурсів тайлів і карт (Batman Beyond: Return of the Joker, GBC);
                    LZSS і RLE тайлів, карт екранів і рівнів (Bugs Bunny Crazy Castle 3 і 4, GBC);
                    RLE екранів 20×18 (Bugs Bunny Crazy Castle II, GB)

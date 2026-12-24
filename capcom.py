@@ -9,7 +9,7 @@ API = 1
 NAME = 'Capcom'
 PLATFORMS = ('gba', 'nds', 'snes', 'gb')
 ORDER = 10
-FORMATS = {'capcom': 'Capcom LZ', 'mmx': 'Capcom MMX', 'bofm': 'Capcom BoF', 'bof2': 'Capcom BoF2', 'cap8': 'Capcom 8', 'gbcap': 'Capcom GB', 'oosz': 'Capcom GBC', 'dwrl': 'Capcom RLE з маркером', 'cff3': 'Capcom LZ (Final Fight 3)', 'dcbg': "Capcom, тайли фонів (Demon's Crest)", 'dcsp': "Capcom, спрайти (Demon's Crest)", 'cff2': 'Capcom LZ (Final Fight 2)', 'wglz': 'Capcom LZ (War of the Gems)', 'wgtl': 'Capcom, тайли з масками (War of the Gems)', 'wgsz': 'Capcom LZSS 2 КБ (War of the Gems)', 'ssf2': 'Capcom, групи з масками (Super Street Fighter II)', 'krlz': 'Capcom LZSS (Knights of the Round)', 'sgng': "Capcom LZ (Super Ghouls'n Ghosts, GBA)"}
+FORMATS = {'capcom': 'Capcom LZ', 'mmx': 'Capcom MMX', 'bofm': 'Capcom BoF', 'bof2': 'Capcom BoF2', 'cap8': 'Capcom 8', 'gbcap': 'Capcom GB', 'oosz': 'Capcom GBC', 'dwrl': 'Capcom RLE з маркером', 'cff3': 'Capcom LZ (Final Fight 3)', 'dcbg': "Capcom, тайли фонів (Demon's Crest)", 'dcsp': "Capcom, спрайти (Demon's Crest)", 'cff2': 'Capcom LZ (Final Fight 2)', 'wglz': 'Capcom LZ (War of the Gems)', 'wgtl': 'Capcom, тайли з масками (War of the Gems, Bonkers)', 'wgsz': 'Capcom LZSS 2 КБ (War of the Gems)', 'ssf2': 'Capcom, групи з масками (Super Street Fighter II)', 'krlz': 'Capcom LZSS (Knights of the Round)', 'sgng': "Capcom LZ (Super Ghouls'n Ghosts, GBA)"}
 
 
 _CAPCOM_SIG = _re.compile(
@@ -2814,6 +2814,99 @@ def wg_scan(rom):
     return out
 
 
+# =====================================================================
+#  Bonkers (SNES, LoROM): той самий формат тайлів із масками, що й 'wgtl' (War of the Gems).
+#  Розпаковувач $86F862 (виклик через JSL $80FF14). Адреси блоків: списки завантаження
+#  [кількість][адреса (3)][куди (3): банк $00 — VRAM, $7E/$7F — WRAM]… та безпосередні
+#  значення LDA #lo / STA $00 / LDA #hi / STA $01 / LDA #банк / STA $02. Блок не може
+#  перетинати межу 32-КБ банку LoROM.
+# =====================================================================
+_BK_SIG = bytes.fromhex('a50248aba400b900008509c220b90100850ab903001865008506')
+
+
+def _bk_lo(off):
+    return 0x800000 | (off >> 15) << 16 | 0x8000 | (off & 0x7FFF)
+
+
+def bk_scan(rom):
+    r = bytes(rom)
+    if snes_is_hirom(r):
+        return []
+    hdr = snes_copier_header(r)
+    b = r[hdr:] if hdr else r
+    if b.find(_BK_SIG, 0, min(len(b), 0x100000)) < 0:
+        return []
+    cache = {}
+
+    def blk(o):
+        if o not in cache:
+            x = None
+            if 0 <= o < len(b) - 5 and b[o] in (0x00, 0x01, 0x02, 0x10, 0x11, 0x12):
+                x = wg_tl_decode(b, o)
+                if x and (not x[0] or (o + x[1] - 1) >> 15 != o >> 15):
+                    x = None
+            cache[o] = x
+        return cache[o]
+
+    def lo2off(lo, hi, bk):
+        if hi < 0x80 or (bk & 0x7F) >= 0x7E:
+            return -1
+        return (bk & 0x7F) << 15 | (hi & 0x7F) << 8 | lo
+
+    refs = {}
+    imm = set()
+    for m in _re.finditer(rb'(?=..[\x80-\xff]...)', b, _re.S):
+        i = m.start()
+        bk = b[i + 2]
+        if bk & 0x7F >= 0x7E or b[i + 5] not in (0x00, 0x7E, 0x7F):
+            continue
+        if b[i + 5] == 0 and b[i + 4] >= 0x80:
+            continue                              # VRAM: лише слова $0000–$7FFF
+        o = lo2off(b[i], b[i + 1], bk)
+        if o >= 0 and blk(o):
+            refs.setdefault(o, []).append(hdr + i)
+    for m in _re.finditer(rb'\xa9(.)\x85\x00\xa9([\x80-\xff])\x85\x01\xa9(.)\x85\x02', b, _re.S):
+        o = lo2off(m.group(1)[0], m.group(2)[0], m.group(3)[0])
+        if o >= 0 and blk(o):
+            refs.setdefault(o, []).append(hdr + m.start() + 1)
+            imm.add(hdr + m.start() + 1)
+    blocks = {o: ps for o, ps in refs.items()}
+    if not blocks:
+        return []
+    # блоки без знайденого посилання: щільно за відомими блоками й між ними (лише на місці)
+    todo = sorted(blocks)
+    seen = set(todo)
+    for g in range(0, len(b) - 5, 0x8000):          # банк, що починається з блоку
+        if g not in seen:
+            x = blk(g)
+            if x and len(x[0]) >= 1024 and sum(1 for v in x[0] if v) * 8 > len(x[0]):
+                blocks[g] = []
+                seen.add(g)
+                todo.append(g)
+    while todo:
+        o = todo.pop()
+        e = o + blk(o)[1]
+        for g in range(e, min(e + 0x40, len(b) - 5)):
+            if g in seen:
+                break
+            x = blk(g)
+            if x and len(x[0]) >= 256 and sum(1 for v in x[0] if v) * 8 > len(x[0]):
+                blocks[g] = []
+                seen.add(g)
+                todo.append(g)
+                break
+    res = []
+    end = -1
+    for o in sorted(blocks):
+        if o < end:
+            continue
+        x = blk(o)
+        res.append([hdr + o, len(x[0]), x[1], 'wgtl', {'refs': tuple(sorted(set(blocks[o]))), 'mode': b[o], 'lorom': 1,
+                    'imm': tuple(p for p in sorted(set(blocks[o])) if p in imm)}])
+        end = o + x[1]
+    return res
+
+
 def wg_unpack(rom, e):
     f = {'wglz': wg_lz_decode, 'wgsz': wg_sz_decode, 'wgtl': wg_tl_decode}[e[3]]
     return f(rom, e[0])
@@ -2831,6 +2924,9 @@ class CapcomWGFmt(Fmt):
         m = self._m(e)
         return list(m.get('tab', ())) + list(m.get('refs', ()))
 
+    def bank_size(self, dlg):
+        return 0x8000 if self._m(dlg.entry).get('lorom') else 0
+
     def target_problem(self, dlg, tgt):
         if tgt != dlg.entry[0] and not self.pointers(None, dlg.entry):
             return ('Вказівника на блок не знайдено: замінити можна лише на тому ж місці.', True)
@@ -2844,8 +2940,11 @@ class CapcomWGFmt(Fmt):
                 struct.pack_into('<H', app.rom, p, data_len & 0xFFFF)
 
     def repoint(self, app, entry, target, ptrs):
-        a = _wg_hi(target - snes_copier_header(app.rom))
         m = self._m(entry)
+        if m.get('lorom'):
+            a = _bk_lo(target - snes_copier_header(app.rom))
+        else:
+            a = _wg_hi(target - snes_copier_header(app.rom))
         n = 0
         for p in m.get('tab', ()):
             if p in ptrs:
@@ -2853,7 +2952,15 @@ class CapcomWGFmt(Fmt):
                 n += 1
         for p in m.get('refs', ()):
             if p in ptrs:
-                app.rom[p:p + 3] = bytes((a & 0xFF, a >> 8 & 0xFF, a >> 16))
+                if m.get('lorom'):
+                    if p in m.get('imm', ()):          # LDA #lo / STA $00 / LDA #hi / STA $01 / LDA #банк
+                        app.rom[p] = a & 0xFF
+                        app.rom[p + 4] = a >> 8 & 0xFF
+                        app.rom[p + 8] = (a >> 16 & 0x7F) | (app.rom[p + 8] & 0x80)
+                    else:
+                        app.rom[p:p + 3] = bytes((a & 0xFF, a >> 8 & 0xFF, (a >> 16 & 0x7F) | (app.rom[p + 2] & 0x80)))
+                else:
+                    app.rom[p:p + 3] = bytes((a & 0xFF, a >> 8 & 0xFF, a >> 16))
                 n += 1
         if target != entry[0] and n == len(self.pointers(app, entry)):
             # старий блок більше ніхто не читає — затираємо, щоб сканер не показував його вдруге
@@ -3579,7 +3686,7 @@ def scan_full(rom, platform, opt):
 
 def scan_tables(rom, platform):
     if platform == 'snes':
-        return mmx_scan(rom) + capsnes_scan(rom) + bofm_scan(rom) + bof2_scan(rom) + dc_scan(rom) + ff2_scan(rom) + wg_scan(rom) + sf_scan(rom) + kr_scan(rom)
+        return mmx_scan(rom) + capsnes_scan(rom) + bofm_scan(rom) + bof2_scan(rom) + dc_scan(rom) + ff2_scan(rom) + wg_scan(rom) + sf_scan(rom) + kr_scan(rom) + bk_scan(rom)
     if platform == 'gb':
         return oosz_scan(rom) + dwrl_scan(rom)
     if platform in ('gba', 'nds'):
