@@ -1,18 +1,19 @@
 # -*- coding: utf-8 -*-
 """Плагін Rozpack. Sega: Comix Zone (LZSS тайлів і карт, словниковий формат), Sonic the Hedgehog 2
 (Kosinski з таблиці 16-бітних зсувів і з коду гри), Streets of Rage (Kosinski і Enigma з таблиць рівнів),
-Golden Axe II (RLE клітинок рівня), Shinobi III (LZ групами по 8 елементів).
+Golden Axe II (RLE клітинок рівня), Shinobi III (LZ групами по 8 елементів), Batman Returns (LZ бітовим потоком).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Sega (Comix Zone, Sonic the Hedgehog 2, Streets of Rage, Golden Axe II, Shinobi III)'
+NAME = 'Sega (Comix Zone, Sonic the Hedgehog 2, Streets of Rage, Golden Axe II, Shinobi III, Batman Returns)'
 PLATFORMS = ('md',)
 ORDER = 62
 FORMATS = {'czl': 'Sega LZSS (тайли)', 'czm': 'Sega LZSS (карта)', 'czb': 'Sega, словник',
            'kosw': 'Kosinski (16-бітна таблиця)', 'garl': 'Sega RLE клітинок рівня (Golden Axe II)',
-           'shr': 'Shinobi III LZ (запис із заголовком)', 'sht': 'Shinobi III LZ (таблиця)', 'shl': 'Shinobi III LZ'}
+           'shr': 'Shinobi III LZ (запис із заголовком)', 'sht': 'Shinobi III LZ (таблиця)', 'shl': 'Shinobi III LZ',
+           'brlz': 'Batman Returns LZ (бітовий)'}
 
 
 # =====================================================================
@@ -1468,8 +1469,235 @@ class ShinobiFmt(MDGameFmt):
         return [[target, len(x[0]), x[1], entry[3], meta]]
 
 
+# =====================================================================
+#  Batman Returns (MD). Розпаковувач $1E56A (a0 — потік, a1 — куди). Біти — 16-бітними словами,
+#  старшим уперед. 0 + 8 бітів — байт як є. 1 — копія: довжина [0 → 2 | 1 + 2 біти v≠0 → 2+v |
+#  1 00 + 4 біти v≠0 → 5+v | 1 00 0000 + 8 бітів v≠0 → 20+v | усе нулі — кінець]; далі 2 біти класу
+#  відстані: 5 бітів +1, 7 бітів +$21, 9 бітів +$A1, 10 бітів +$2A1 (до 1696 байтів назад).
+#  Розміру в блоці немає. Адреси — 32-бітні вказівники (таблиці рівнів, LEA перед викликом).
+# =====================================================================
+_BR_SIG = bytes.fromhex('7e0060087c086100008e12c151cf0008321848417e0f4241e3994a4167e67402')
+_BR_DC = ((5, 1), (7, 0x21), (9, 0xA1), (10, 0x2A1))
+
+
+def br_decode(r, p, cap=0x10000):
+    """(дані, довжина потоку, к-сть невикористаних бітів, їх значення) або None."""
+    n = len(r)
+    st = [p, 0, 0]
+
+    def bits(k):
+        v = 0
+        for _ in range(k):
+            if not st[2]:
+                if st[0] + 2 > n:
+                    raise IndexError
+                st[1] = r[st[0]] << 8 | r[st[0] + 1]
+                st[0] += 2
+                st[2] = 16
+            st[2] -= 1
+            v = v << 1 | (st[1] >> st[2] & 1)
+        return v
+    out = bytearray()
+    try:
+        while True:
+            if not bits(1):
+                out.append(bits(8))
+                if len(out) > cap:
+                    return None
+                continue
+            L = 2
+            if bits(1):
+                v = bits(2)
+                if v:
+                    L = 2 + v
+                else:
+                    v = bits(4)
+                    if v:
+                        L = 5 + v
+                    else:
+                        v = bits(8)
+                        if not v:
+                            break
+                        L = 20 + v
+            b, base = _BR_DC[bits(2)]
+            d = bits(b) + base
+            o = len(out)
+            if d > o or o + L > cap:
+                return None
+            for k in range(L):
+                out.append(out[o - d + k])
+    except IndexError:
+        return None
+    return bytes(out), st[0] - p, st[2], st[1] & ((1 << st[2]) - 1)
+
+
+def _br_lbits(L):
+    return 1 if L == 2 else 3 if L <= 5 else 7 if L <= 20 else 15
+
+
+def br_encode(data):
+    d = bytes(data)
+    n = len(d)
+    if not n:
+        raise ValueError('Порожні дані.')
+    lims = (32, 0xA0, 0x2A0, 0x6A0)
+    heads = {}
+    best = [None] * n          # для кожного класу відстані: (найбільша довжина, відстань)
+    for i in range(n):
+        if i + 2 <= n:
+            key = d[i:i + 2]
+            lst = heads.get(key)
+            if lst:
+                lim = min(275, n - i)
+                res = [(0, 0)] * 4
+                bl = 0
+                cnt = 0
+                for s in reversed(lst):
+                    dist = i - s
+                    if dist > 0x6A0:
+                        break
+                    cnt += 1
+                    if cnt > 2048:
+                        break
+                    c = 0 if dist <= 32 else 1 if dist <= 0xA0 else 2 if dist <= 0x2A0 else 3
+                    if bl >= lim:
+                        break
+                    if bl and d[s + bl] != d[i + bl]:
+                        continue
+                    L = 2
+                    while L < lim and d[s + L] == d[i + L]:
+                        L += 1
+                    if L > bl:
+                        bl = L
+                        res[c] = (L, dist)
+                best[i] = res
+                lst.append(i)
+            else:
+                heads[key] = [i]
+    INF = 1 << 60
+    cost = [INF] * (n + 1)
+    how = [None] * (n + 1)
+    cost[n] = 0
+    for i in range(n - 1, -1, -1):
+        c = 9 + cost[i + 1]
+        h = None
+        res = best[i]
+        if res:
+            prev = 1
+            for k in range(4):
+                L, dist = res[k]
+                if L > prev:
+                    db = 3 + _BR_DC[k][0]
+                    for l in range(prev + 1, L + 1):
+                        v = db + _br_lbits(l) + cost[i + l]
+                        if v < c:
+                            c, h = v, (l, dist)
+                    prev = L
+        cost[i] = c
+        how[i] = h
+    bits = []
+
+    def put(v, k):
+        for b in range(k - 1, -1, -1):
+            bits.append(v >> b & 1)
+    i = 0
+    while i < n:
+        h = how[i]
+        if h is None:
+            put(0, 1)
+            put(d[i], 8)
+            i += 1
+            continue
+        L, dist = h
+        put(1, 1)
+        if L == 2:
+            put(0, 1)
+        elif L <= 5:
+            put(1, 1)
+            put(L - 2, 2)
+        elif L <= 20:
+            put(1, 1)
+            put(0, 2)
+            put(L - 5, 4)
+        else:
+            put(1, 1)
+            put(0, 2)
+            put(0, 4)
+            put(L - 20, 8)
+        k = 0 if dist <= 32 else 1 if dist <= 0xA0 else 2 if dist <= 0x2A0 else 3
+        put(k, 2)
+        put(dist - _BR_DC[k][1], _BR_DC[k][0])
+        i += L
+    put(1, 1)
+    put(1, 1)
+    put(0, 2 + 4 + 8)
+    while len(bits) % 16:
+        bits.append(0)
+    out = bytearray()
+    for k in range(0, len(bits), 8):
+        v = 0
+        for b in bits[k:k + 8]:
+            v = v << 1 | b
+        out.append(v)
+    return bytes(out)
+
+
+def br_scan(rom):
+    r = bytes(rom)
+    if r.find(_BR_SIG, 0, 0x80000) < 0:
+        return []
+    n = len(r)
+    refs = {}
+    cache = {}
+    for i in range(0, n - 4, 2):
+        a = r[i] << 24 | r[i + 1] << 16 | r[i + 2] << 8 | r[i + 3]
+        if a < 0x200 or a >= n - 2 or a & 1:
+            continue
+        if a not in cache:
+            x = br_decode(r, a)
+            # справжні блоки: щонайменше 256 байтів, добре стиснені, вирівнювальні біти в кінці — нулі
+            cache[a] = x if (x and len(x[0]) >= 0x100 and x[1] * 10 < len(x[0]) * 9 and
+                             (x[3] == 0 or x[2] >= 13)) else None
+        if cache[a]:
+            refs.setdefault(a, []).append(i)
+    out = []
+    end = 0
+    for a in sorted(refs):
+        if a < end:
+            continue
+        x = cache[a]
+        out.append([a, len(x[0]), x[1], 'brlz', {'refs': tuple(refs[a])}])
+        end = a + x[1]
+    return out
+
+
+class BatmanReturnsFmt(ShinobiFmt):
+    """Batman Returns: адреси блоків — 32-бітні вказівники, блок можна переносити."""
+
+    def update_tables(self, app, entry, blob, data_len):
+        return None
+
+    def repoint(self, app, entry, target, ptrs):
+        k = 0
+        for p in entry[4]['refs']:
+            if p in ptrs:
+                struct.pack_into('>I', app.rom, p, target)
+                k += 1
+        return k
+
+    def reprobe(self, app, e):
+        x = br_decode(app.rom, e[0])
+        return [e[0], len(x[0]), x[1], 'brlz', e[4]] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        x = br_decode(app.rom, target)
+        return [[target, len(x[0]), x[1], 'brlz', entry[4]]] if x else []
+
+
 def scan_tables(rom, platform):
-    return cz_scan(rom) + s2_scan(rom) + ga_scan(rom) + sh_scan(rom) if platform == 'md' else []
+    return cz_scan(rom) + s2_scan(rom) + ga_scan(rom) + sh_scan(rom) + br_scan(rom) if platform == 'md' else []
 
 
 def unpack(rom, e):
@@ -1486,6 +1714,9 @@ def unpack(rom, e):
         return ga_rle_decode(rom, e[0])
     if f in ('shr', 'sht', 'shl'):
         return sh_unpack(rom, e)
+    if f == 'brlz':
+        x = br_decode(rom, e[0])
+        return (x[0], x[1]) if x else None
     return None
 
 
@@ -1500,6 +1731,8 @@ def pack(data, kind, meta):
         if len(data) != 560:
             raise ValueError('Гра бере з клітинки рівно 560 байтів (20 × 28).')
         return ga_rle_encode(data)
+    if kind == 'brlz':
+        return br_encode(data)
     if kind in ('shr', 'sht', 'shl'):
         st = sh_encode(data)
         if kind == 'shr':
@@ -1520,4 +1753,5 @@ def probe_block(rom, off, kind, max_size, strict):
 
 
 BEHAVIORS = {'czl': ComixChainFmt, 'czm': ComixChainFmt, 'czb': ComixDictFmt,
-             'kosw': KosTabFmt, 'garl': GaRleFmt, 'shr': ShinobiFmt, 'sht': ShinobiFmt, 'shl': ShinobiFmt}
+             'kosw': KosTabFmt, 'garl': GaRleFmt, 'shr': ShinobiFmt, 'sht': ShinobiFmt, 'shl': ShinobiFmt,
+             'brlz': BatmanReturnsFmt}
