@@ -192,6 +192,8 @@
                    Golden Axe II (MD): RLE клітинок розкладки рівнів;
                    Shinobi III (MD): LZ групами по 8 елементів (записи з заголовком, таблиці, код)
   digital_eclipse.py Digital Eclipse: RNC ProPack 2 із заголовком і без (Alice in Wonderland, Mortal Kombat 4, Ghosts'n Goblins, GBC)
+                   Rayman Advance (GBA): картинки PCX (24 повноекранні зображення меню й заставок) — показуються як
+                   тайли 8bpp; блоки можна переносити
   gta2.py          Grand Theft Auto 2 (GBC)
   harry_potter.py  Harry Potter 1/2, Heroes of Might and Magic I–II (GBC)
   gamefreak.py     Pokémon Gen 1 і Gen 2

@@ -1,15 +1,16 @@
 # -*- coding: utf-8 -*-
 """Плагін Rozpack. Digital Eclipse: RNC ProPack (метод 2) на Game Boy Color (Alice in Wonderland) —
-блоки із заголовком RNC і без нього (байт-префікс + потік).
+блоки із заголовком RNC і без нього (байт-префікс + потік); картинки PCX у Rayman Advance (GBA).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Digital Eclipse (RNC на GBC)'
-PLATFORMS = ('gb',)
+NAME = 'Digital Eclipse (RNC на GBC; PCX у Rayman Advance, GBA)'
+PLATFORMS = ('gb', 'gba')
 ORDER = 80
-FORMATS = {'dern': 'RNC ProPack 2 (GBC)', 'derb': 'RNC ProPack 2 без заголовка (GBC)'}
+FORMATS = {'dern': 'RNC ProPack 2 (GBC)', 'derb': 'RNC ProPack 2 без заголовка (GBC)',
+           'depcx': 'Digital Eclipse: картинка PCX (8 біт, RLE) — тайли 8bpp (GBA)'}
 
 
 # =====================================================================
@@ -248,11 +249,146 @@ class DEFmt(Fmt):
         return []
 
 
+
+# =====================================================================
+#  Rayman Advance (GBA): повноекранні картинки меню й заставок — звичайні файли PCX (8 біт на піксель,
+#  RLE по рядках: байт ≥ $C0 — повтор (байт & $3F) разів наступного байта, інакше сам байт), у кінці —
+#  $0C і палітра на 768 байтів. Гра розпаковує картинку одразу в тайли 8bpp (по ширині/8 тайлів у ряду),
+#  тож плагін показує саме тайли (рядки нижче висоти картинки — нулі, при вставці не беруться).
+#  На файли вказують звичайні вказівники — блок можна переносити.
+# =====================================================================
+def pcx_hdr(r, p):
+    if bytes(r[p:p + 4]) != b'\x0a\x05\x01\x08' or p + 128 > len(r):
+        return None
+    xmin, ymin, xmax, ymax = struct.unpack_from('<4H', r, p + 4)
+    planes = r[p + 0x41]
+    bpl = struct.unpack_from('<H', r, p + 0x42)[0]
+    w, h = xmax - xmin + 1, ymax - ymin + 1
+    if xmin or ymin or planes != 1 or not 8 <= w <= 1024 or not 1 <= h <= 1024 or w % 8 or bpl < w:
+        return None
+    return w, h, bpl
+
+
+def pcx_dec(r, p):
+    hd = pcx_hdr(r, p)
+    if not hd:
+        return None
+    w, h, bpl = hd
+    q = p + 128
+    lin = bytearray()
+    try:
+        for _y in range(h):
+            row = bytearray()
+            while len(row) < bpl:
+                b = r[q]
+                q += 1
+                if b >= 0xC0:
+                    row += bytes((r[q],)) * (b & 0x3F)
+                    q += 1
+                else:
+                    row.append(b)
+            if len(row) != bpl:
+                return None
+            lin += row[:w]
+        if r[q] != 0x0C or q + 769 > len(r):
+            return None
+    except IndexError:
+        return None
+    tw, th = w // 8, (h + 7) // 8
+    out = bytearray(tw * th * 64)
+    for y in range(h):
+        base = ((y >> 3) * tw) * 64 + (y & 7) * 8
+        for tx in range(tw):
+            o = base + tx * 64
+            out[o:o + 8] = lin[y * w + tx * 8:y * w + tx * 8 + 8]
+    return bytes(out), q + 769 - p
+
+
+def pcx_enc(data, head, tail):
+    w, h, bpl = pcx_hdr(head + bytes(128), 0)
+    tw = w // 8
+    out = bytearray(head[:128])
+    for y in range(h):
+        base = ((y >> 3) * tw) * 64 + (y & 7) * 8
+        row = bytearray()
+        for tx in range(tw):
+            o = base + tx * 64
+            row += data[o:o + 8]
+        row += bytes(bpl - w)
+        i = 0
+        while i < bpl:
+            v = row[i]
+            k = 1
+            while i + k < bpl and k < 63 and row[i + k] == v:
+                k += 1
+            if k > 1 or v >= 0xC0:
+                out += bytes((0xC0 | k, v))
+            else:
+                out.append(v)
+            i += k
+    return bytes(out) + bytes(tail)
+
+
+def pcx_scan(rom):
+    r = bytes(rom)
+    n = len(r)
+    a = array('I')
+    a.frombytes(r[:n & ~3])
+    if sys.byteorder == 'big':
+        a.byteswap()
+    refs = {}
+    for i, w in enumerate(a):
+        t = w - 0x08000000
+        if 0 <= t < n - 4 and r[t] == 0x0A and r[t + 1] == 0x05:
+            refs.setdefault(t, []).append(i * 4)
+    out = []
+    for t in sorted(refs):
+        x = pcx_dec(r, t)
+        if x:
+            q = t + x[1] - 769
+            out.append([t, len(x[0]), x[1], 'depcx', {'n': len(x[0]), 'head': r[t:t + 128].hex(),
+                                                      'tail': r[q:q + 769].hex(), 'slots': refs[t]}])
+    return out
+
+
+class PCXFmt(Fmt):
+    WARN_BIGGER = True
+
+    def pointers(self, app, e):
+        return list((e[4] or {}).get('slots', []))
+
+    def dialog_pointers(self, dlg):
+        return self.pointers(dlg.app, dlg.entry)
+
+    def repoint(self, app, entry, target, ptrs):
+        for p in ptrs:
+            struct.pack_into('<I', app.rom, p, 0x08000000 + target)
+        return len(ptrs)
+
+    def reprobe(self, app, e):
+        x = pcx_dec(app.rom, e[0])
+        return [e[0], len(x[0]), x[1], 'depcx', e[4]] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        x = pcx_dec(app.rom, target)
+        if not x:
+            return []
+        m = dict(entry[4] or {})
+        m['slots'] = tuple(ptrs) if ptrs else (m.get('slots', ()) if target == entry[0] else ())
+        return [[target, len(x[0]), x[1], 'depcx', m]]
+
+
 def detect(rom, platform):
+    if platform == 'gba':
+        return bytes(rom).find(b'\x0a\x05\x01\x08') >= 0
     return platform == 'gb' and _DE_SIG.search(bytes(rom)) is not None
 
 
 def scan_tables(rom, platform):
+    if platform == 'gba':
+        return pcx_scan(rom)
     return de_scan(rom) if platform == 'gb' else []
 
 
@@ -261,10 +397,18 @@ def scan_full(rom, platform, opt):
 
 
 def unpack(rom, e):
+    if e[3] == 'depcx':
+        x = pcx_dec(rom, e[0])
+        return (x[0], max(x[1], e[2])) if x else None
     return de_unpack(rom, e)
 
 
 def pack(data, kind, meta):
+    if kind == 'depcx':
+        m = meta or {}
+        if m.get('n') is not None and len(data) != m['n']:
+            raise ValueError('Розмір має бути рівно %d байтів.' % m['n'])
+        return pcx_enc(bytes(data), bytes.fromhex(m['head']), bytes.fromhex(m['tail']))
     return de_pack(data, kind, meta)
 
 
@@ -272,4 +416,4 @@ def probe_block(rom, off, kind, max_size, strict):
     return None
 
 
-BEHAVIORS = {'dern': DEFmt, 'derb': DEFmt}
+BEHAVIORS = {'dern': DEFmt, 'derb': DEFmt, 'depcx': PCXFmt}
