@@ -16,7 +16,7 @@ FORMATS = {'ealz': 'EA LZSS', 'shlz': 'WayForward LZSS (GBC)', 'eads': 'EA LZSS 
            'eabm': 'EA карта (словник)', 'easn': 'EA LZSS (SNES)',
            'mjlz': 'EA LZ (Michael Jordan: Chaos in the Windy City)', 'mjhf': 'EA Гаффман, тайлсети (Michael Jordan)',
            'eahf': 'EA Гаффман (Haunting)', 'ealg': 'Логотип EA (LZSS)',
-           'ealw': 'EA LZSS у молодших байтах слів (Road Rash)'}
+           'ealw': 'EA LZSS у молодших байтах слів (Road Rash)', 'easy': 'EA LZSS з довжиною потоку (Syndicate)'}
 
 
 # =====================================================================
@@ -2035,9 +2035,281 @@ def scan_full(rom, platform, opt):
     return ealz_scan(rom) if platform == 'md' else []
 
 
+# =====================================================================
+#  Syndicate (MD): [u16 BE довжина потоку] + класичний LZSS (кільце 4 КБ із нулів, запис з $FEE;
+#  прапорці молодшим бітом уперед, 1 — байт як є; копія: позиція b0 | (b1 & $F0) << 4, довжина
+#  (b1 & $F) + 3). Розмір розпакованого не записано — потік читається до кінця.
+#  Адреси: LEA/PEA/MOVE.L #блок у коді та таблиці. Справжні потоки майже не читають ще не записаних
+#  комірок кільця — так плагін відкидає випадкові збіги.
+#  (Заставка-мультфільм — інший формат: різницеві кадри XOR, які накладаються на попередній кадр.)
+# =====================================================================
+_SY_SIG = bytes.fromhex('47f9ffff0a12d089284041d3323c03fb700020c051c9fffc363c0fee')
+_SY_OPS = {b'\x41\xf9', b'\x43\xf9', b'\x45\xf9', b'\x47\xf9', b'\x49\xf9', b'\x4b\xf9', b'\x4d\xf9',
+           b'\x48\x79', b'\x2e\xbc', b'\x2f\x3c', b'\x20\x3c', b'\x22\x3c', b'\x24\x3c'}
+
+
+def easy_decode(r, p, maxo=0x20000, maxun=None):
+    """(дані, довжина блоку, к-сть читань незаписаних комірок) або None (maxun — відкинути одразу,
+    щойно незаписаних читань більше)."""
+    n = len(r)
+    if p + 3 > n:
+        return None
+    L = r[p] << 8 | r[p + 1]
+    q = p + 2
+    end = q + L
+    if L < 4 or end > n:
+        return None
+    ring = bytearray(0x1000)
+    wr = bytearray(0x1000)
+    w = 0xFEE
+    out = bytearray()
+    f = 0
+    un = 0
+    while True:
+        f >>= 1
+        if not f & 0x100:
+            if q >= end:
+                break
+            f = 0xFF00 | r[q]
+            q += 1
+        if f & 1:
+            if q >= end:
+                break
+            c = r[q]
+            q += 1
+            out.append(c)
+            ring[w] = c
+            wr[w] = 1
+            w = (w + 1) & 0xFFF
+        else:
+            if q + 1 >= end:
+                break
+            b1 = r[q + 1]
+            off = r[q] | (b1 & 0xF0) << 4
+            q += 2
+            for k in range((b1 & 15) + 3):
+                a = (off + k) & 0xFFF
+                if not wr[a]:
+                    un += 1
+                c = ring[a]
+                out.append(c)
+                ring[w] = c
+                wr[w] = 1
+                w = (w + 1) & 0xFFF
+            if maxun is not None and un > maxun:
+                return None
+        if len(out) > maxo:
+            return None
+    return bytes(out), L + 2, un
+
+
+def _sy_parse(d, pre):
+    """Оптимальний розбір для LZSS із кільцем 4 КБ; перед даними — pre нулів (порожнє кільце).
+    Повертає список (довжина, джерело) — джерело як позиція у віртуальному рядку нулі + дані."""
+    z = bytes(pre) + bytes(d)
+    n = len(z)
+    MAXD = 0x1000 - 18
+    heads = {}
+    ml = [0] * n
+    ms = [0] * n
+    for i in range(n):
+        if i + 3 <= n:
+            key = z[i:i + 3]
+            lst = heads.get(key)
+            if lst is not None:
+                if i >= pre:
+                    bl = 0
+                    lim = min(18, n - i)
+                    cnt = 0
+                    for s in reversed(lst):
+                        if i - s > MAXD:
+                            break
+                        cnt += 1
+                        if cnt > 2048:
+                            break
+                        if bl and (bl >= lim or z[s + bl] != z[i + bl]):
+                            continue
+                        L = 3
+                        while L < lim and z[s + L] == z[i + L]:
+                            L += 1
+                        if L > bl:
+                            bl = L
+                            ml[i] = L
+                            ms[i] = s
+                            if L == lim:
+                                break
+                if len(lst) < 4096 or i >= pre:
+                    lst.append(i)
+            else:
+                heads[key] = [i]
+    INF = 1 << 60
+    cost = [INF] * (n + 1)
+    how = [1] * (n + 1)
+    cost[n] = 0
+    for i in range(n - 1, pre - 1, -1):
+        c = 9 + cost[i + 1]
+        h = 1
+        for L in range(3, ml[i] + 1):
+            v = 17 + cost[i + L]
+            if v < c:
+                c, h = v, L
+        cost[i] = c
+        how[i] = h
+    toks = []
+    i = pre
+    while i < n:
+        L = how[i]
+        if L == 1:
+            toks.append((1, z[i]))
+            i += 1
+        else:
+            toks.append((L, ms[i] - pre))
+            i += L
+    return toks
+
+
+def _sy_emit(toks, enc):
+    out = bytearray()
+    for k in range(0, len(toks), 8):
+        grp = toks[k:k + 8]
+        f = 0
+        body = bytearray()
+        for b, t in enumerate(grp):
+            if t[0] == 1:
+                f |= 1 << b
+                body.append(t[1])
+            else:
+                body += enc(t[0], t[1])
+        out.append(f)
+        out += body
+    return out
+
+
+def easy_pack(data):
+    d = bytes(data)
+    if not d:
+        raise ValueError('Порожні дані.')
+
+    def enc(L, src):
+        off = (0xFEE + src) & 0xFFF
+        return bytes((off & 0xFF, (off >> 4) & 0xF0 | (L - 3)))
+    s = bytes(_sy_emit(_sy_parse(d, 0xFEE), enc))
+    if len(s) > 0xFFFF:
+        raise ValueError('Стиснений потік довший за 64 КБ.')
+    return struct.pack('>H', len(s)) + s
+
+
+def easy_scan(rom):
+    r = bytes(rom)
+    if r.find(_SY_SIG) < 0:
+        return []
+    n = len(r)
+    cache = {}
+
+    def ok(a):
+        if a not in cache:
+            x = easy_decode(r, a, 0x20000, 40) if 0x200 <= a < n - 4 and not a & 1 else None
+            cache[a] = x if x and len(x[0]) >= 0x100 and x[2] <= 40 and x[1] < len(x[0]) else None
+        return cache[a]
+    refs = {}
+    code = set()
+    for i in range(2, n - 4, 2):
+        a = r[i] << 24 | r[i + 1] << 16 | r[i + 2] << 8 | r[i + 3]
+        if a < 0x200 or a >= n or a & 1:
+            continue
+        x = ok(a)
+        if not x:
+            continue
+        refs.setdefault(a, []).append(i)
+        if r[i - 2:i] in _SY_OPS:
+            code.add(a)
+    res = []
+    end = 0
+    for a in sorted(refs):
+        x = cache[a]
+        if a < end or (a not in code and x[2]):
+            continue
+        # блоки з таблиць (не з коду) гра може брати й іншим шляхом — їх лише на місці
+        res.append([a, len(x[0]), x[1], 'easy', {'refs': tuple(refs[a]) if a in code else ()}])
+        end = a + x[1]
+    return res
+
+
+_SY_CHK = _re.compile(rb'\x22\x3c(....)\xb0\xfc\x01\x8c\x66\x04\x58\x48\x60\x02\xd0\x98\x53\x81\x6e\xf0'
+                     rb'\x0c\x80(....)', _re.S)
+
+
+def sy_fix_checksum(rom):
+    """Гра при старті рахує суму довгих слів від 0 (без слова за $18C) і порівнює з константою в коді;
+    після змін записуємо нову суму в цю константу (вона лежить за межами підсумовуваної ділянки)."""
+    m = _SY_CHK.search(bytes(rom))
+    if not m:
+        return False
+    cnt = int.from_bytes(m.group(1), 'big')
+    if cnt * 4 > m.start(2) or cnt * 4 > len(rom):
+        return False
+    a = array('I')
+    a.frombytes(bytes(rom[:cnt * 4]))
+    if sys.byteorder == 'little':
+        a.byteswap()
+    s = (sum(a) - a[0x18C // 4]) & 0xFFFFFFFF
+    rom[m.start(2):m.start(2) + 4] = s.to_bytes(4, 'big')
+    return True
+
+
+class EASyFmt(Fmt):
+    """Syndicate: адреси блоків — 32-бітні (код, таблиці), блок можна переносити. Після кожної вставки
+    оновлюється контрольна сума, яку гра перевіряє при запуску."""
+    WARN_BIGGER = True
+
+    def after_refs(self, app, entry, target, ptrs, data_len, state):
+        return ', оновлено контрольну суму гри' if sy_fix_checksum(app.rom) else ''
+
+    def pointers(self, app, e):
+        return list(e[4]['refs'])
+
+    def pack_for(self, rom, e, data):
+        return easy_pack(data)
+
+    def go_check(self, dlg, tgt, blob):
+        e = dlg.entry
+        if not e[4]['refs']:
+            if tgt != e[0]:
+                return ('Не можна перенести', 'Цей блок гра бере з таблиці, тож його можна замінити лише на тому ж місці.')
+            if len(blob) > e[2]:
+                return ('Не поміщається', 'Стиснені дані на %d байт довші за оригінальний блок, а перенести його '
+                        'не можна. Спростіть графіку.' % (len(blob) - e[2]))
+        return None
+
+    def target_problem(self, dlg, tgt):
+        if tgt & 1:
+            return ('Блок має починатися з парної адреси (гра читає довжину словом).', True)
+        if tgt != dlg.entry[0] and not dlg.entry[4]['refs']:
+            return ('Цей блок можна замінити лише на тому ж місці.', True)
+        return None
+
+    def repoint(self, app, entry, target, ptrs):
+        k = 0
+        for p in entry[4]['refs']:
+            if p in ptrs:
+                struct.pack_into('>I', app.rom, p, target)
+                k += 1
+        return k
+
+    def reprobe(self, app, e):
+        x = easy_decode(app.rom, e[0])
+        return [e[0], len(x[0]), x[1], 'easy', e[4]] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        x = easy_decode(app.rom, target)
+        return [[target, len(x[0]), x[1], 'easy', entry[4]]] if x else []
+
+
 def scan_tables(rom, platform):
     if platform == 'md':
-        return eads_scan(rom) + ea_us_scan(rom) + eahf_scan(rom) + ealg_scan(rom) + ealw_scan(rom)
+        return eads_scan(rom) + ea_us_scan(rom) + eahf_scan(rom) + ealg_scan(rom) + ealw_scan(rom) + easy_scan(rom)
     if platform == 'snes':
         return easn_scan(rom) + mj_scan(rom)
     return shlz_scan(rom) if platform == 'gb' else []
@@ -2045,6 +2317,9 @@ def scan_tables(rom, platform):
 
 def unpack(rom, e):
     k = e[3]
+    if k == 'easy':
+        x = easy_decode(rom, e[0])
+        return (x[0], x[1]) if x else None
     if k == 'eahf':
         return eahf_decode(rom, e[0])
     if k == 'ealw':
@@ -2081,6 +2356,8 @@ def unpack(rom, e):
 
 
 def pack(data, kind, meta):
+    if kind == 'easy':
+        return easy_pack(data)
     if kind == 'ealw':
         return ealw_compress(data)
     if kind == 'eahf':
@@ -2130,4 +2407,4 @@ def probe_block(rom, off, kind, max_size, strict):
 
 BEHAVIORS = {'ealz': EALZFmt, 'shlz': ShantaeFmt, 'eads': EADSFmt, 'eazm': EADSFmt, 'eadt': EADSFmt,
              'eapb': EAMapFmt, 'eabm': EAMapFmt, 'easn': EASnesFmt, 'mjlz': MJFmt, 'mjhf': MJHFFmt,
-             'eahf': EAHFFmt, 'ealg': EALogoFmt, 'ealw': EALWFmt}
+             'eahf': EAHFFmt, 'ealg': EALogoFmt, 'ealw': EALWFmt, 'easy': EASyFmt}
