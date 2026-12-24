@@ -10,6 +10,7 @@
                    Adventure Island, Duck Tales (GB, той самий RLE з маркером; у Duck Tales ще й карти рівнів)
                    Demon's Crest (SNES: тайли фонів і спрайти, блоки по 16 байт з байтом заповнення)
                    Final Fight 2 (SNES: Capcom LZ з лічильником байтів потоку)
+                   Super Ghouls'n Ghosts (GBA): власне LZ (24 блоки: заставки, екрани, тайли рівнів); блоки можна переносити
                    Super Street Fighter II (SNES: групи по 16 байт з байтом заповнення й маскою; лише на місці)
                    Knights of the Round (SNES: LZSS з кільцем 4 КБ, окремим потоком прапорців і 4 частими байтами)
                    Marvel Super Heroes: War of the Gems (SNES: LZ ресурсів, LZSS 2 КБ і тайли з масками),

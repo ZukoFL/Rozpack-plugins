@@ -9,7 +9,7 @@ API = 1
 NAME = 'Capcom'
 PLATFORMS = ('gba', 'nds', 'snes', 'gb')
 ORDER = 10
-FORMATS = {'capcom': 'Capcom LZ', 'mmx': 'Capcom MMX', 'bofm': 'Capcom BoF', 'bof2': 'Capcom BoF2', 'cap8': 'Capcom 8', 'gbcap': 'Capcom GB', 'oosz': 'Capcom GBC', 'dwrl': 'Capcom RLE з маркером', 'cff3': 'Capcom LZ (Final Fight 3)', 'dcbg': "Capcom, тайли фонів (Demon's Crest)", 'dcsp': "Capcom, спрайти (Demon's Crest)", 'cff2': 'Capcom LZ (Final Fight 2)', 'wglz': 'Capcom LZ (War of the Gems)', 'wgtl': 'Capcom, тайли з масками (War of the Gems)', 'wgsz': 'Capcom LZSS 2 КБ (War of the Gems)', 'ssf2': 'Capcom, групи з масками (Super Street Fighter II)', 'krlz': 'Capcom LZSS (Knights of the Round)'}
+FORMATS = {'capcom': 'Capcom LZ', 'mmx': 'Capcom MMX', 'bofm': 'Capcom BoF', 'bof2': 'Capcom BoF2', 'cap8': 'Capcom 8', 'gbcap': 'Capcom GB', 'oosz': 'Capcom GBC', 'dwrl': 'Capcom RLE з маркером', 'cff3': 'Capcom LZ (Final Fight 3)', 'dcbg': "Capcom, тайли фонів (Demon's Crest)", 'dcsp': "Capcom, спрайти (Demon's Crest)", 'cff2': 'Capcom LZ (Final Fight 2)', 'wglz': 'Capcom LZ (War of the Gems)', 'wgtl': 'Capcom, тайли з масками (War of the Gems)', 'wgsz': 'Capcom LZSS 2 КБ (War of the Gems)', 'ssf2': 'Capcom, групи з масками (Super Street Fighter II)', 'krlz': 'Capcom LZSS (Knights of the Round)', 'sgng': "Capcom LZ (Super Ghouls'n Ghosts, GBA)"}
 
 
 _CAPCOM_SIG = _re.compile(
@@ -3399,6 +3399,176 @@ class CapcomKRFmt(Fmt):
         return [[target, len(x[0]), x[1] - target, 'krlz', entry[4]]] if x else []
 
 
+
+# =====================================================================
+#  Super Ghouls'n Ghosts (GBA). Блок: [розмір даних, 24 біти від старшого байта], далі команди:
+#    0nnnnnnn — n+1 байтів як є; 1lllllDD dd — l+3 байтів з відстані (DDdd)+1 (до 1024).
+#  Розпаковувач гри 0x08001D6C (Thumb). На блоки вказують звичайні вказівники (таблиці рівнів, екранів),
+#  тож блок можна переносити. Карти рівнів гра складає сама з метатайлів — їх тут немає.
+# =====================================================================
+_SG_DEC = bytes.fromhex('f0b5041c0d1c00270021')     # початок розпаковувача
+_SG_CODES = (b'AG5E', b'AG5P', b'AG5J')
+
+
+def sg_decode(r, o, maxn=0x40000):
+    if o + 3 > len(r):
+        return None
+    n = (r[o] << 16) | (r[o + 1] << 8) | r[o + 2]
+    if not 16 <= n <= maxn:
+        return None
+    p = o + 3
+    out = bytearray()
+    try:
+        while len(out) < n:
+            b = r[p]
+            p += 1
+            if not b & 0x80:
+                k = b + 1
+                if p + k > len(r):
+                    return None
+                out += r[p:p + k]
+                p += k
+            else:
+                L = ((b >> 2) & 0x1F) + 3
+                d = (((b & 3) << 8) | r[p]) + 1
+                p += 1
+                if d > len(out):
+                    return None
+                for _ in range(L):
+                    out.append(out[-d])
+    except IndexError:
+        return None
+    return (bytes(out), p - o) if len(out) == n else None
+
+
+def sg_encode(data, tries=1024):
+    data = bytes(data)
+    n = len(data)
+    INF = 1 << 60
+    head = {}
+    prev = [-1] * n
+    M = [None] * n
+    for i in range(n):
+        best = []
+        if i + 3 <= n:
+            key = data[i:i + 3]
+            j = head.get(key, -1)
+            t = tries
+            bl = 2
+            lim = min(34, n - i)
+            while j >= 0 and t:
+                d = i - j
+                if d > 1024:
+                    break
+                l = 3
+                while l < lim and data[j + l] == data[i + l]:
+                    l += 1
+                if l > bl:
+                    best.append((l, d))
+                    bl = l
+                if l == lim:
+                    break
+                j = prev[j]
+                t -= 1
+            prev[i] = head.get(key, -1)
+            head[key] = i
+        M[i] = best
+    cost = [INF] * (n + 1)
+    cost[n] = 0
+    how = [None] * (n + 1)
+    for i in range(n - 1, -1, -1):
+        c = INF
+        h = None
+        for k in range(1, min(128, n - i) + 1):
+            cc = 1 + k + cost[i + k]
+            if cc < c:
+                c = cc
+                h = (0, k, 0)
+        lo = 3
+        for l, d in M[i]:
+            for L in range(lo, l + 1):
+                cc = 2 + cost[i + L]
+                if cc < c:
+                    c = cc
+                    h = (1, L, d)
+            lo = l + 1
+        cost[i] = c
+        how[i] = h
+    out = bytearray(((n >> 16) & 255, (n >> 8) & 255, n & 255))
+    i = 0
+    while i < n:
+        kind, L, d = how[i]
+        if kind == 0:
+            out.append(L - 1)
+            out += data[i:i + L]
+        else:
+            d1 = d - 1
+            out.append(0x80 | ((L - 3) << 2) | (d1 >> 8))
+            out.append(d1 & 255)
+        i += L
+    return bytes(out)
+
+
+def sg_scan(rom):
+    r = bytes(rom)
+    if bytes(r[0xAC:0xB0]) not in _SG_CODES or r.find(_SG_DEC, 0, 0x10000) < 0:
+        return []
+    n = len(r)
+    a = array('I')
+    a.frombytes(r[:n & ~3])
+    if sys.byteorder == 'big':
+        a.byteswap()
+    refs = {}
+    for i, w in enumerate(a):
+        t = w - 0x08000000
+        if 0 <= t < n - 3:
+            refs.setdefault(t, []).append(i * 4)
+    out = []
+    for t in sorted(refs):
+        x = sg_decode(r, t)
+        if not x:
+            continue
+        dn, cl = len(x[0]), x[1]
+        if cl >= dn or dn % 32 or t & 3:
+            continue
+        out.append([t, dn, cl, 'sgng', {'n': dn, 'slots': refs[t]}])
+    res = []
+    for e in out:
+        if res and res[-1][0] + res[-1][2] > e[0]:
+            continue
+        res.append(e)
+    return res
+
+
+class CapcomSGFmt(Fmt):
+    WARN_BIGGER = True
+
+    def pointers(self, app, e):
+        return list((e[4] or {}).get('slots', []))
+
+    def dialog_pointers(self, dlg):
+        return self.pointers(dlg.app, dlg.entry)
+
+    def repoint(self, app, entry, target, ptrs):
+        for p in ptrs:
+            struct.pack_into('<I', app.rom, p, 0x08000000 + target)
+        return len(ptrs)
+
+    def reprobe(self, app, e):
+        x = sg_decode(app.rom, e[0])
+        return [e[0], len(x[0]), x[1], 'sgng', e[4]] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        x = sg_decode(app.rom, target)
+        if not x:
+            return []
+        m = dict(entry[4] or {})
+        m['slots'] = tuple(ptrs) if ptrs else (m.get('slots', ()) if target == entry[0] else ())
+        return [[target, len(x[0]), x[1], 'sgng', m]]
+
+
 def scan_full(rom, platform, opt):
     if platform == 'snes':
         return cap8_scan(rom) + cff3_scan(rom)
@@ -3413,7 +3583,7 @@ def scan_tables(rom, platform):
     if platform == 'gb':
         return oosz_scan(rom) + dwrl_scan(rom)
     if platform in ('gba', 'nds'):
-        return capcom_scan(rom)
+        return capcom_scan(rom) + (sg_scan(rom) if platform == 'gba' else [])
     return []
 
 
@@ -3449,6 +3619,9 @@ def unpack(rom, e):
     if f == 'krlz':
         x = kr_decode(rom, e[0])
         return (x[0], x[1] - e[0]) if x else None
+    if f == 'sgng':
+        x = sg_decode(rom, e[0])
+        return (x[0], max(x[1], e[2])) if x else None
     return None
 
 
@@ -3485,6 +3658,11 @@ def pack(data, kind, meta):
         return sf_encode(data, meta)
     if kind == 'krlz':
         return kr_encode(data)
+    if kind == 'sgng':
+        n = (meta or {}).get('n')
+        if n is not None and len(data) != n:
+            raise ValueError('Розмір має бути рівно %d байтів.' % n)
+        return sg_encode(data)
     raise ValueError(kind)
 
 
@@ -3501,4 +3679,4 @@ def probe_block(rom, off, kind, max_size, strict):
 BEHAVIORS = {'capcom': CapcomTableFmt, 'mmx': CapcomTableFmt, 'bofm': CapcomBoFFmt, 'bof2': CapcomBoFFmt,
              'cap8': Capcom8Fmt, 'gbcap': CapcomGBFmt, 'oosz': CapcomOraFmt, 'dwrl': CapcomDWFmt,
              'cff3': CapcomFF3Fmt, 'dcbg': CapcomDCFmt, 'dcsp': CapcomDCFmt, 'cff2': CapcomFF2Fmt,
-             'wglz': CapcomWGFmt, 'wgsz': CapcomWGFmt, 'wgtl': CapcomWGFmt, 'ssf2': CapcomSFFmt, 'krlz': CapcomKRFmt}
+             'wglz': CapcomWGFmt, 'wgsz': CapcomWGFmt, 'wgtl': CapcomWGFmt, 'ssf2': CapcomSFFmt, 'krlz': CapcomKRFmt, 'sgng': CapcomSGFmt}
