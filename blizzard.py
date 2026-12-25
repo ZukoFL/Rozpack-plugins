@@ -1,14 +1,16 @@
 # -*- coding: utf-8 -*-
-"""Плагін Rozpack. Blizzard Entertainment: LZSS ресурсів Blackthorne (SNES).
+"""Плагін Rozpack. Blizzard Entertainment: LZSS ресурсів Blackthorne (SNES); RLE кадрів героїв
+The Death and Return of Superman (Mega Drive).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
 NAME = 'Blizzard Entertainment (Blackthorne, Lost Vikings II, RoboCop vs The Terminator, The Death and Return of Superman)'
-PLATFORMS = ('snes',)
+PLATFORMS = ('snes', 'md')
 ORDER = 78
-FORMATS = {'bzlz': 'Blizzard LZSS (Blackthorne, Lost Vikings II, RoboCop vs The Terminator)'}
+FORMATS = {'bzlz': 'Blizzard LZSS (Blackthorne, Lost Vikings II, RoboCop vs The Terminator)',
+           'bzsp': 'Blizzard RLE кадрів спрайтів (The Death and Return of Superman, MD)'}
 
 
 # =====================================================================
@@ -248,11 +250,204 @@ class BZFmt(Fmt):
         return [[target, len(x[0]), x[1], 'bzlz', entry[4]]] if x else []
 
 
+
+# =====================================================================
+#  The Death and Return of Superman (Mega Drive): кадри анімації героїв. Таблиця довгих зсувів від
+#  власного початку (перший зсув = розмір таблиці); біт 31 — кадр стиснений RLE.
+#  Кадр: [довжина потоку (слово)] + RLE: байт c < $80 — наступний байт c разів; c >= $80 — далі
+#  256 - c байтів як є. Розпакований кадр: [кількість спрайтів (слово, молодший байт першим)][2 байти]
+#  [по 4 байти на спрайт] + тайли. У Rozpack показуємо лише тайли, заголовок зберігаємо як є.
+#  Гра розпаковує кадр у RAM і шле в VRAM; Rozpack переписує зсув у таблиці — кадр можна переносити.
+# =====================================================================
+_BZSP_SIG = bytes.fromhex('3e1853476b000024101848806b0e534012d051c8fffc5248534760e6')
+
+
+def bzsp_decode(r, p):
+    if p + 2 > len(r):
+        return None
+    n = r[p] << 8 | r[p + 1]
+    q = p + 2
+    end = q + n
+    if end > len(r):
+        return None
+    out = bytearray()
+    while q < end:
+        c = r[q]
+        q += 1
+        if c < 0x80:
+            if not c or q >= end:
+                return None
+            out += bytes((r[q],)) * c
+            q += 1
+        else:
+            k = 256 - c
+            if q + k > end:
+                return None
+            out += r[q:q + k]
+            q += k
+    return bytes(out), n + 2
+
+
+def bzsp_encode(data):
+    d = bytes(data)
+    n = len(d)
+    run = [1] * n
+    for i in range(n - 2, -1, -1):
+        if d[i] == d[i + 1]:
+            run[i] = min(run[i + 1] + 1, 127)
+    INF = 1 << 30
+    cost = [INF] * (n + 1)
+    how = [None] * (n + 1)
+    cost[n] = 0
+    for i in range(n - 1, -1, -1):
+        if run[i] >= 2:
+            for L in (run[i], 2) if run[i] > 2 else (2,):
+                c = 2 + cost[i + L]
+                if c < cost[i]:
+                    cost[i] = c
+                    how[i] = ('r', L)
+        for L in range(1, min(128, n - i) + 1):
+            c = 1 + L + cost[i + L]
+            if c < cost[i]:
+                cost[i] = c
+                how[i] = ('l', L)
+            if L >= 2 and d[i + L - 1] == d[i + L - 2] and L < 128 and i + L < n and d[i + L] == d[i + L - 1]:
+                break           # далі вигідніше почати повтор
+    out = bytearray()
+    i = 0
+    while i < n:
+        t, L = how[i]
+        if t == 'r':
+            out += bytes((L, d[i]))
+        else:
+            out += bytes((256 - L,)) + d[i:i + L]
+        i += L
+    return len(out).to_bytes(2, 'big') + bytes(out)
+
+
+def _bzsp_frame_ok(x):
+    if len(x) < 4:
+        return False
+    k = x[0] | (x[1] & 0x7F) << 8
+    h = 4 + 4 * k
+    return 0 < k < 128 and h < len(x) and (len(x) - h) % 32 == 0
+
+
+def bzsp_scan(rom):
+    r = bytes(rom)
+    if r.find(_BZSP_SIG, 0, min(len(r), 0x80000)) < 0:
+        return []
+    frames = {}
+    B = 0
+    lim = len(r) - 8
+    while B < lim:
+        v0 = int.from_bytes(r[B:B + 4], 'big')
+        o0 = v0 & 0x7FFFFFFF
+        if o0 & 3 or not 12 <= o0 <= 0x4000 or B + o0 >= len(r):
+            B += 2
+            continue
+        n = o0 // 4
+        ok = 0
+        prev = 0
+        got = []
+        for i in range(n):
+            v = int.from_bytes(r[B + 4 * i:B + 4 * i + 4], 'big')
+            o = v & 0x7FFFFFFF
+            if o < prev or B + o >= len(r):
+                ok = -1
+                break
+            prev = o
+            if v & 0x80000000:
+                x = frames.get(B + o) or bzsp_decode(r, B + o)
+                if not x or not _bzsp_frame_ok(x[0]):
+                    ok = -1
+                    break
+                got.append((B + o, x, B + 4 * i))
+                ok += 1
+        if ok < 2:
+            B += 2
+            continue
+        for o, x, pp in got:
+            if o not in frames:
+                frames[o] = [x, B, []]
+            if frames[o][1] == B:
+                frames[o][2].append(pp)
+        B += o0
+    res = []
+    for o in sorted(frames):
+        (d, cl), base, refs = frames[o]
+        k = d[0] | (d[1] & 0x7F) << 8
+        h = 4 + 4 * k
+        res.append([o, len(d) - h, cl, 'bzsp', {'refs': tuple(refs), 'base': base, 'head': d[:h].hex()}])
+    return res
+
+
+def bzsp_unpack(rom, e):
+    x = bzsp_decode(bytes(rom), e[0])
+    if not x:
+        return None
+    h = len(e[4]['head']) // 2
+    return x[0][h:], x[1]
+
+
+class BZSPFmt(Fmt):
+    """Superman (MD): кадр героя — за зсувом у таблиці кадрів; кадр можна переносити."""
+    MD_LIMIT = True
+    WARN_BIGGER = True
+
+    def pointers(self, app, e):
+        return list(e[4]['refs'])
+
+    def pack_for(self, rom, e, data):
+        return bzsp_encode(bytes.fromhex(e[4]['head']) + bytes(data))
+
+    def extra_warnings(self, dlg, d):
+        if len(d) != dlg.entry[1]:
+            return [('Розмір тайлів (%d) не такий, як в оригіналу (%d): кількість тайлів кадру задана в його '
+                     'заголовку, тож гра чекає стільки ж.' % (len(d), dlg.entry[1]), True)]
+        return []
+
+    def target_problem(self, dlg, tgt):
+        if tgt <= dlg.entry[4]['base']:
+            return ('Кадр має лежати після початку своєї таблиці кадрів (%s).' % hx(dlg.entry[4]['base']), True)
+        return None
+
+    def repoint(self, app, entry, target, ptrs):
+        v = 0x80000000 | (target - entry[4]['base'])
+        n = 0
+        for p in ptrs:
+            app.rom[p:p + 4] = v.to_bytes(4, 'big')
+            n += 1
+        return n
+
+    def _probe(self, rom, e, off):
+        x = bzsp_decode(bytes(rom), off)
+        if not x:
+            return None
+        h = len(e[4]['head']) // 2
+        if x[0][:h].hex() != e[4]['head']:
+            return None
+        return [off, len(x[0]) - h, x[1], 'bzsp', e[4]]
+
+    def reprobe(self, app, e):
+        return self._probe(app.rom, e, e[0])
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        x = self._probe(app.rom, entry, target)
+        return [x] if x else []
+
+
 def detect(rom, platform):
+    if platform == 'md':
+        return bytes(rom).find(_BZSP_SIG, 0, min(len(rom), 0x80000)) >= 0
     return platform == 'snes' and _params(bytes(rom)) is not None
 
 
 def scan_tables(rom, platform):
+    if platform == 'md':
+        return bzsp_scan(rom)
     return bz_scan(rom) if platform == 'snes' else []
 
 
@@ -261,11 +456,15 @@ def scan_full(rom, platform, opt):
 
 
 def unpack(rom, e):
+    if e[3] == 'bzsp':
+        return bzsp_unpack(rom, e)
     x = bz_decode(rom, e[0], (e[4] or {}).get('fill', 0))
     return (x[0], x[1]) if x else None
 
 
 def pack(data, kind, meta):
+    if kind == 'bzsp':
+        return bzsp_encode(bytes.fromhex(meta['head']) + bytes(data))
     return bz_encode(data, (meta or {}).get('fill', 0), (meta or {}).get('pre', 4096))
 
 
@@ -273,4 +472,4 @@ def probe_block(rom, off, kind, max_size, strict):
     return None
 
 
-BEHAVIORS = {'bzlz': BZFmt}
+BEHAVIORS = {'bzlz': BZFmt, 'bzsp': BZSPFmt}

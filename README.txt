@@ -344,7 +344,9 @@
   triace.py        tri-Ace: стиснення чипа S-DD1 у Star Ocean (SNES): спрайти, тайлсети, анімації тайлів
                    і Street Fighter Alpha 2 (SNES): графіка персонажів (записи DMA) і потоки з коду
   blizzard.py      Blizzard Entertainment: LZSS ресурсів Blackthorne, The Lost Vikings, Lost Vikings II, RoboCop vs The Terminator,
-                   Pitfall: The Mayan Adventure, The Death and Return of Superman (SNES, 237 блоків; можна переносити)
+                   Pitfall: The Mayan Adventure, The Death and Return of Superman (SNES, 237 блоків; можна переносити);
+                   The Death and Return of Superman (Mega Drive): RLE кадрів анімації героїв (288 кадрів, показано
+                   лише тайли; можна переносити)
   bluesky.py       BlueSky Software: LZSS із RLE Desert Demolition (Mega Drive): графіка й карти зі скриптів і списків
                    Ren & Stimpy: Stimpy's Invention (Mega Drive): графіка з таблиць вказівників
                    Ariel – The Little Mermaid (Mega Drive): класичний LZSS (48 блоків: графіка, карти екранів і рівнів),
