@@ -1,14 +1,16 @@
 # -*- coding: utf-8 -*-
-"""Плагін Rozpack. Beam Software: бітовий LZ Shadowrun (SNES); RLE кадрів спрайтів True Lies (Mega Drive).
+"""Плагін Rozpack. Beam Software: бітовий LZ Shadowrun (SNES); LZSS MechWarrior 3050 (SNES); RLE кадрів спрайтів
+True Lies (Mega Drive).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Beam Software (Shadowrun, SNES; True Lies, MD)'
+NAME = 'Beam Software (Shadowrun, MechWarrior 3050, SNES; True Lies, MD)'
 PLATFORMS = ('snes', 'md')
 ORDER = 72
-FORMATS = {'bmlz': 'Beam LZ (Shadowrun)', 'bmlt': 'Beam LZ, 128 байтів (Shadowrun)', 'tlsp': 'Beam RLE: банк кадрів спрайтів (True Lies)'}
+FORMATS = {'bmlz': 'Beam LZ (Shadowrun)', 'bmlt': 'Beam LZ, 128 байтів (Shadowrun)', 'tlsp': 'Beam RLE: банк кадрів спрайтів (True Lies)',
+           'bmmw': 'Beam LZSS (MechWarrior 3050; лише на місці)'}
 
 
 # =====================================================================
@@ -616,36 +618,240 @@ class TLFmt(MDGameFmt):
         return [[target, len(x[0]), x[1], entry[3], entry[4]]] if x else []
 
 
+# =====================================================================
+#  MechWarrior 3050 (SNES, HiROM). 'bmmw': [u16 розмір][тип] + байти прапорців (молодший біт першим,
+#  1 — байт як є) і пари байтів b0 b1 посилань; молодший ніббл типу задає їх будову:
+#    0 — довжина b0 + 2 (b0 = 0 — кінець), відстань b1 + 1;
+#    1 — довжина (b1 >> 4) + 2 (0 — кінець), відстань (b0 | (b1 & 15) << 8) + 1;
+#    2 — довжина (b0 | (b1 & 15) << 8) + 2 (0 — кінець), відстань (b1 >> 4) + 1.
+#  Копіює MVN (на байт більше, зайвий байт перекриває наступна команда). Блок читається в межах банку
+#  64 КБ. Адреси блоків гра бере через номери ресурсів — прямих вказівників не знайдено, тож лише на місці.
+# =====================================================================
+_MW_SIG = bytes.fromhex('bd0000857ae8e8e220bd0000290f8578e8a908857c')
+_MW_PAR = {0: (256, 257, 3), 1: (4096, 17, 3), 2: (16, 4097, 3)}
+
+
+def mw_decode(r, p, maxo=0x10000):
+    try:
+        size = r[p] | r[p + 1] << 8
+        t = r[p + 2] & 15
+        if t > 2 or not size:
+            return None
+        q = p + 3
+        out = bytearray()
+        while True:
+            f = r[q]
+            q += 1
+            for _ in range(8):
+                if f & 1:
+                    out.append(r[q])
+                    q += 1
+                else:
+                    b0, b1 = r[q], r[q + 1]
+                    q += 2
+                    if t == 0:
+                        ln, d = b0, b1 + 1
+                    elif t == 1:
+                        ln, d = b1 >> 4, (b0 | (b1 & 15) << 8) + 1
+                    else:
+                        ln, d = b0 | (b1 & 15) << 8, (b1 >> 4) + 1
+                    if not ln:
+                        return (bytes(out), q - p) if len(out) == size else None
+                    if d > len(out):
+                        return None
+                    s = len(out) - d
+                    for i in range(ln + 2):
+                        out.append(out[s + i])
+                if len(out) > maxo or len(out) > size:
+                    return None
+                f >>= 1
+    except IndexError:
+        return None
+
+
+def mw_encode(data, typ):
+    d = bytes(data)
+    n = len(d)
+    t = typ & 15
+    W, M, mn = _MW_PAR[t]
+    ML = [0] * n
+    MD = [0] * n
+    if t == 2:
+        for i in range(1, n):
+            best = bd = 0
+            lim = min(M, n - i)
+            for dist in range(1, min(16, i) + 1):
+                j = i - dist
+                ln = 0
+                while ln < lim and d[j + ln] == d[i + ln]:
+                    ln += 1
+                if ln > best:
+                    best, bd = ln, dist
+                    if ln == lim:
+                        break
+            if best >= mn:
+                ML[i], MD[i] = best, bd
+    else:
+        head = {}
+        for i in range(n - 2):
+            k = d[i:i + 3]
+            lst = head.get(k)
+            if lst is None:
+                head[k] = [i]
+                continue
+            lim = min(M, n - i)
+            best = bd = 0
+            for x in range(len(lst) - 1, max(-1, len(lst) - 2049), -1):
+                j = lst[x]
+                if i - j > W:
+                    break
+                ln = 3
+                while ln < lim and d[j + ln] == d[i + ln]:
+                    ln += 1
+                if ln > best:
+                    best, bd = ln, i - j
+                    if ln == lim:
+                        break
+            ML[i], MD[i] = best, bd
+            lst.append(i)
+    INF = 1 << 60
+    cost = [INF] * (n + 1)
+    ch = [1] * (n + 1)
+    cost[n] = 0
+    for i in range(n - 1, -1, -1):
+        c, b = 9 + cost[i + 1], 1
+        if ML[i] >= mn:
+            if t == 2:
+                rng = (ML[i],) if ML[i] > 64 else range(mn, ML[i] + 1)
+            else:
+                rng = range(mn, ML[i] + 1)
+            for ln in rng:
+                v = 17 + cost[i + ln]
+                if v < c:
+                    c, b = v, ln
+        cost[i], ch[i] = c, b
+    out = bytearray((n & 0xFF, n >> 8, typ))
+    fpos = -1
+    nb = 8
+
+    def item(bit, payload):
+        nonlocal fpos, nb
+        if nb == 8:
+            fpos = len(out)
+            out.append(0)
+            nb = 0
+        if bit:
+            out[fpos] |= 1 << nb
+        nb += 1
+        out.extend(payload)
+
+    i = 0
+    while i < n:
+        ln = ch[i]
+        if ln == 1:
+            item(1, d[i:i + 1])
+        else:
+            L, D = ln - 2, MD[i] - 1
+            if t == 0:
+                pl = (L, D)
+            elif t == 1:
+                pl = (D & 0xFF, L << 4 | D >> 8)
+            else:
+                pl = (L & 0xFF, D << 4 | L >> 8)
+            item(0, bytes(pl))
+        i += ln
+    item(0, b'\x00\x00')
+    return bytes(out)
+
+
+def mw_scan(rom):
+    r = bytes(rom)
+    if r.find(_MW_SIG) < 0:
+        return []
+    out = []
+    n = len(r)
+    p = 0
+    while p < n - 3:
+        if r[p + 2] in (0x10, 0x11, 0x12) and (r[p] | r[p + 1] << 8) >= 64:
+            x = mw_decode(r, p)
+            if x and (p & 0xFFFF) + x[1] <= 0x10000:
+                out.append([p, len(x[0]), x[1], 'bmmw', {'typ': r[p + 2]}])
+                p += x[1]
+                continue
+        p += 1
+    return out
+
+
+class MWFmt(Fmt):
+    """MechWarrior 3050: лише заміна на місці."""
+    WARN_BIGGER = True
+
+    def pointers(self, app, e):
+        return []
+
+    def dialog_pointers(self, dlg):
+        return []
+
+    def pack_for(self, rom, e, data):
+        return mw_encode(data, e[4]['typ'])
+
+    def target_problem(self, dlg, tgt):
+        if tgt != dlg.entry[0]:
+            return ('Прямих вказівників на ці блоки не знайдено, тож блок можна замінити лише на тому ж місці.', True)
+        return None
+
+    def go_check(self, dlg, tgt, blob):
+        e = dlg.entry
+        if tgt != e[0]:
+            return ('Не можна перенести', 'Цей блок можна замінити лише на тому ж місці.')
+        if len(blob) > e[2]:
+            return ('Не поміщається', 'Стиснені дані на %d байт довші за місце оригінального блоку, а '
+                    'перенести його не можна. Спростіть графіку.' % (len(blob) - e[2]))
+        return None
+
+
+
 def detect(rom, platform):
     r = bytes(rom)
     if platform == 'md':
         return r.find(_TL_SIG, 0, min(len(r), 0x100000)) >= 0
+    if platform == 'snes' and r.find(_MW_SIG) >= 0:
+        return True
     return platform == 'snes' and not snes_is_hirom(r) and _BM_SIG.search(r) is not None
 
 
 def scan_tables(rom, platform):
     if platform == 'md':
         return tl_scan(rom)
+    if platform == 'snes' and bytes(rom).find(_MW_SIG) >= 0:
+        return mw_scan(rom)
     return bm_scan(rom) if platform == 'snes' else []
 
 
 def unpack(rom, e):
+    if e[3] == 'bmmw':
+        return mw_decode(bytes(rom), e[0])
     if e[3] == 'tlsp':
         return tl_unpack(rom, e)
     return bm_decode_t(rom, e[0]) if e[3] == 'bmlt' else bm_decode(rom, e[0])
 
 
 def pack(data, kind, meta):
+    if kind == 'bmmw':
+        return mw_encode(data, (meta or {}).get('typ', 0x11))
     if kind == 'tlsp':
         return tl_pack(data, meta)
     return bm_encode_t(data) if kind == 'bmlt' else bm_encode(data)
 
 
 def probe_block(rom, off, kind, max_size, strict):
+    if kind == 'bmmw':
+        x = mw_decode(bytes(rom), off)
+        return (len(x[0]), x[1]) if x else None
     if kind == 'tlsp':
         return None
     x = bm_decode_t(rom, off) if kind == 'bmlt' else bm_decode(rom, off)
     return (len(x[0]), x[1]) if x else None
 
 
-BEHAVIORS = {'bmlz': BeamFmt, 'bmlt': BeamFmt, 'tlsp': TLFmt}
+BEHAVIORS = {'bmlz': BeamFmt, 'bmlt': BeamFmt, 'tlsp': TLFmt, 'bmmw': MWFmt}

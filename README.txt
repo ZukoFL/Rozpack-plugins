@@ -317,6 +317,7 @@
                    (на парну адресу)
   beam.py          Beam Software: бітовий LZ Shadowrun (SNES): тайли, шрифт, карти; кадри спрайтів по 128 байтів (лише на місці);
                    True Lies (MD): банки кадрів спрайтів (RLE, кадри по 128 байтів), банк можна переносити
+                   MechWarrior 3050 (SNES): LZSS трьох різновидів — 91 блок (тайли, заставки, екрани), лише на місці
   blackpearl.py    Black Pearl Software: LZ ресурсів The Mask (SNES), з перестановками бітів для тайлів
   realtime.py      Realtime Associates: LZ графіки й карт AAAHH!!! Real Monsters (SNES); тайли й карти показано вже готовими
                    Mega Drive: LZ графіки, карт і описів рівнів (195 блоків), вказівники в таблиці рівнів —
