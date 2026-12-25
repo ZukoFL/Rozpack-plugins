@@ -411,6 +411,8 @@
   hotgen.py        HotGen: LZ Star Wars Episode I: Obi-Wan's Adventures (GBC): рівні (карта + тайли),
                    кімнати, графіка з коду; лише заміна на місці
   jaleco.py        Jaleco: LZSS Brawl Brothers (SNES): графіка й дані з коду та суміжні блоки; лише заміна на місці
+                   The Peace Keepers (SNES): той самий LZSS — 281 блок; адреси в списках завантаження й у коді,
+                   тож блоки можна переносити в межах банку 64 КБ
   epoch.py         Epoch LZSS (The Amazing Spider-Man: Lethal Foes, SNES: тайли рівнів — лише заміна на місці)
                    Donald Duck no Mahou no Boushi (SNES): бітовий LZ — 243 блоки (тайли, карти, тексти); розмір
                    лишається; блоки з адресою в скриптах, таблицях чи коді можна переносити
