@@ -1,19 +1,20 @@
 # -*- coding: utf-8 -*-
 """Плагін Rozpack. Sega: Comix Zone (LZSS тайлів і карт, словниковий формат), Sonic the Hedgehog 2
 (Kosinski з таблиці 16-бітних зсувів і з коду гри), Streets of Rage (Kosinski і Enigma з таблиць рівнів),
-Golden Axe II (RLE клітинок рівня), Shinobi III (LZ групами по 8 елементів), Batman Returns (LZ бітовим потоком).
+Golden Axe II (RLE клітинок рівня), Shinobi III (LZ групами по 8 елементів), Batman Returns (LZ бітовим потоком),
+Ghouls'n Ghosts (Nemesis з таблиці 16-бітних зсувів).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Sega (Comix Zone, Sonic the Hedgehog 2, Sonic Compilation, Sonic Crackers, Streets of Rage, Golden Axe II, Shinobi III, Batman Returns)'
+NAME = 'Sega (Comix Zone, Sonic the Hedgehog 2, Sonic Compilation, Sonic Crackers, Streets of Rage, Golden Axe II, Shinobi III, Batman Returns, Ghouls\'n Ghosts)'
 PLATFORMS = ('md',)
 ORDER = 62
 FORMATS = {'czl': 'Sega LZSS (тайли)', 'czm': 'Sega LZSS (карта)', 'czb': 'Sega, словник',
            'kosw': 'Kosinski (16-бітна таблиця)', 'garl': 'Sega RLE клітинок рівня (Golden Axe II)',
            'shr': 'Shinobi III LZ (запис із заголовком)', 'sht': 'Shinobi III LZ (таблиця)', 'shl': 'Shinobi III LZ',
-           'brlz': 'Batman Returns LZ (бітовий)',
+           'brlz': 'Batman Returns LZ (бітовий)', 'nemw': 'Nemesis (16-бітна таблиця)',
            'shp': 'Shinobi III LZ (Sonic Crackers, блок)', 'shc': 'Shinobi III LZ (Sonic Crackers, запис списку)'}
 
 
@@ -1033,6 +1034,61 @@ def free_in_range(rom, lo, hi, need):
     return None
 
 
+
+# ---------------------------------------------------------------------
+#  Nemesis з таблиці 16-бітних зсувів (Ghouls'n Ghosts: заставки рівнів):
+#  lea табл.l,a0 / adda.w (a0,d0.w),a0 / … / виклик розпаковувача Nemesis.
+# ---------------------------------------------------------------------
+_NEM_SIG = bytes.fromhex('3418e34a6404d6fc000ae54a3a427608')
+
+
+def _call_target(rom, q):
+    if rom[q:q + 2] in (b'\x61\x00', b'\x4e\xba'):
+        return q + 2 + int.from_bytes(rom[q + 2:q + 4], 'big', signed=True)
+    if rom[q:q + 2] == b'\x4e\xb9':
+        return int.from_bytes(rom[q + 2:q + 6], 'big')
+    if rom[q:q + 2] == b'\x4e\xb8':
+        return int.from_bytes(rom[q + 2:q + 4], 'big', signed=True) & 0xFFFFFF
+    if rom[q] == 0x61 and rom[q + 1] not in (0, 0xFF):
+        return q + 2 + int.from_bytes(rom[q + 1:q + 2], 'big', signed=True)
+    return None
+
+
+def nemw_tables(rom):
+    r = bytes(rom)
+    lim = min(len(r), 0x80000)
+    if r.find(_NEM_SIG, 0, lim) < 0:
+        return []
+    res = []
+    i = r.find(b'\xd0\xf0\x00\x00', 0, lim)
+    while i >= 0:
+        j = i - 6
+        if j >= 0 and r[j:j + 2] == b'\x41\xf9':
+            for q in range(i + 4, i + 20, 2):
+                t = _call_target(r, q)
+                if t is not None and 0 <= t < lim and r.find(_NEM_SIG, t, t + 0x30) >= 0:
+                    res.append(int.from_bytes(r[j + 2:j + 6], 'big'))
+                    break
+        i = r.find(b'\xd0\xf0\x00\x00', i + 1, lim)
+    return res
+
+
+def nemw_scan(rom):
+    res = []
+    seen = set()
+    for tab in nemw_tables(rom):
+        for _p, a in kosw_entries(rom, tab):
+            if a in seen:
+                continue
+            try:
+                x = nem_decompress(rom, a)
+            except Exception:
+                x = None
+            if x and x[0] and len(x[0]) >= 32:
+                seen.add(a)
+                res.append([a, len(x[0]), x[1], 'nemw', tab])
+    return res
+
 class KosTabFmt(MDGameFmt):
     """Kosinski з таблиці 16-бітних зсувів: нове місце — у межах 64 КБ після таблиці."""
 
@@ -1800,7 +1856,7 @@ class CrackersFmt(MDGameFmt):
 
 
 def scan_tables(rom, platform):
-    return cz_scan(rom) + s2_scan(rom) + ga_scan(rom) + sh_scan(rom) + br_scan(rom) if platform == 'md' else []
+    return cz_scan(rom) + s2_scan(rom) + ga_scan(rom) + sh_scan(rom) + br_scan(rom) + nemw_scan(rom) if platform == 'md' else []
 
 
 def unpack(rom, e):
@@ -1813,6 +1869,8 @@ def unpack(rom, e):
         return czb_decompress(rom, e[4][0], e[4][1]) if len(e) > 4 and isinstance(e[4], tuple) else None
     if f == 'kosw':
         return kos_decompress(rom, e[0])
+    if f == 'nemw':
+        return nem_decompress(rom, e[0])
     if f == 'garl':
         return ga_rle_decode(rom, e[0])
     if f in ('shr', 'sht', 'shl', 'shp', 'shc'):
@@ -1830,6 +1888,8 @@ def pack(data, kind, meta):
         return czm_compress(data, meta)
     if kind == 'kosw':
         return kos_compress(data)
+    if kind == 'nemw':
+        return nem_compress(data)
     if kind == 'garl':
         if len(data) != 560:
             raise ValueError('Гра бере з клітинки рівно 560 байтів (20 × 28).')
@@ -1855,6 +1915,9 @@ def probe_block(rom, off, kind, max_size, strict):
     if kind == 'kosw':
         r = kos_decompress(rom, off, max(max_size, 0x10000))
         return (len(r[0]), r[1]) if r else None
+    if kind == 'nemw':
+        r = nem_decompress(rom, off)
+        return (len(r[0]), r[1]) if r else None
     if kind not in ('czl', 'czm'):
         return None
     r = (czl_decompress if kind == 'czl' else czm_decompress)(rom, off, max_size)
@@ -1862,5 +1925,5 @@ def probe_block(rom, off, kind, max_size, strict):
 
 
 BEHAVIORS = {'czl': ComixChainFmt, 'czm': ComixChainFmt, 'czb': ComixDictFmt,
-             'kosw': KosTabFmt, 'garl': GaRleFmt, 'shr': ShinobiFmt, 'sht': ShinobiFmt, 'shl': ShinobiFmt,
+             'kosw': KosTabFmt, 'nemw': KosTabFmt, 'garl': GaRleFmt, 'shr': ShinobiFmt, 'sht': ShinobiFmt, 'shl': ShinobiFmt,
              'brlz': BatmanReturnsFmt, 'shp': CrackersFmt, 'shc': CrackersFmt}
