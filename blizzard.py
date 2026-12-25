@@ -5,7 +5,7 @@
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Blizzard Entertainment (Blackthorne, Lost Vikings II, RoboCop vs The Terminator)'
+NAME = 'Blizzard Entertainment (Blackthorne, Lost Vikings II, RoboCop vs The Terminator, The Death and Return of Superman)'
 PLATFORMS = ('snes',)
 ORDER = 78
 FORMATS = {'bzlz': 'Blizzard LZSS (Blackthorne, Lost Vikings II, RoboCop vs The Terminator)'}
@@ -25,9 +25,10 @@ FORMATS = {'bzlz': 'Blizzard LZSS (Blackthorne, Lost Vikings II, RoboCop vs The 
 #  повністю обнулене.
 #  The Lost Vikings: таблиця на $8B:8000, кільце обнулене; розпаковувач пише одразу у VRAM.
 #  Pitfall: The Mayan Adventure: таблиця на $82:8000; великі блоки — кільце очищене лише в $FEC–$FFF.
+#  The Death and Return of Superman: таблиця на $82:8000, як у Pitfall (розпаковувач тримає слово посилання в $2C/$3C).
 # =====================================================================
 _TAB = _re.compile(rb'\x0a\x0a\xaa\xbf(..)(.)\x18?\x69\x00\x80\x48\xbf', _re.S)
-_CORE = _re.compile(rb'\xa5([\x20\x22])\x29\xff\x0f\xa8\xa5\1\x29\x00\xf0\x0a\x2a\x2a\x2a\x2a\x69\x03\x00', _re.S)
+_CORE = _re.compile(rb'\xa5([\x20\x22\x2c\x3c])\x29\xff\x0f\xa8\xa5\1\x29\x00\xf0\x0a\x2a\x2a\x2a\x2a\x69\x03\x00', _re.S)
 _TAB2 = _re.compile(rb'\x0a\x0a\xa8\xa9\x00\x80\x85\x26\xa9(.)\x00\x85\x28', _re.S)
 _CORE2 = _re.compile(rb'\xa5\x62\x29\xff\x0f\xa8\xa5\x62\x29\x00\xf0\x0a\x2a\x2a\x2a\x2a\x69\x03\x00', _re.S)
 _TAB3 = _re.compile(rb'\x0a\x0a\xa8\xa9\x00\x80\x85\x2a\xa9(.)\x00\x85\x2c(?:\xb7\x2a\x18\x69\x00\x80\xaa|\xc8\xc8\xb7\x2a\xd0)', _re.S)
