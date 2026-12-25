@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Плагін Rozpack. Taito: LZ з однобайтовими копіями (The Flintstones, Mega Drive);
 LZ The Flintstones: The Treasure of Sierra Madrock (SNES);
-тайли з XOR-різницею площин The Flintstones: King Rock Treasure Island (GB).
+тайли з XOR-різницею площин The Flintstones: King Rock Treasure Island (GB); LZSS Cadash (Mega Drive).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
@@ -11,7 +11,7 @@ NAME = 'Taito'
 PLATFORMS = ('md', 'snes', 'gb')
 ORDER = 71
 FORMATS = {'taitolz': 'Taito LZ', 'tsnz': 'Taito LZ (SNES)', 'tfxr': 'Taito XOR-площини (GB)',
-           'tchq': 'Taito: нулі + XOR рядків (Chase H.Q. II)'}
+           'tchq': 'Taito: нулі + XOR рядків (Chase H.Q. II)', 'tcad': 'Taito LZSS (Cadash)'}
 
 
 # =====================================================================
@@ -968,15 +968,259 @@ class TCHQFmt(Fmt):
 
 
 # =====================================================================
+#  Cadash (Mega Drive): LZSS — байт прапорців (молодший біт першим, 1 — байт як є), посилання — 2 байти
+#  b0 b1: відстань ((b1 & $F0) << 4 | b0) + 1, довжина (b1 & 15) + 3. Кінця в потоці немає: довжину
+#  стисненого потоку гра передає в D0 (LEA потік,A1 / LEA куди,A2 / MOVE.W #довжина,D0 / JSR розпаковувач)
+#  або бере із записів списків завантаження [адреса 4][довжина 2][параметри 10]. Rozpack переписує і
+#  адресу, і довжину, тож блок можна переносити і робити коротшим. Графіку кімнат розпаковує друга копія
+#  декодера з таблиць за номером кімнати (LEA таблиця,A0 / MULU #крок,D1 / MOVEA.L x(A0,D1),A1 /
+#  MOVE.W y(A0,D1),D0). Останнє посилання потоку може зачепити байт за кінцем — це сміття, його відкидаємо.
+# =====================================================================
+_TCD_SIG = bytes.fromhex('263c20202020243c000003fa24c3')
+
+
+def tcd_decode(r, p, n):
+    out = bytearray()
+    q = p
+    end = p + n
+    if end > len(r):
+        return None
+    while q < end:
+        f = r[q] | 0x100
+        q += 1
+        while f > 1 and q < end:
+            if f & 1:
+                out.append(r[q])
+                q += 1
+            else:
+                if q + 2 > end:
+                    # останнє «посилання» зачіпає байт за кінцем блоку — гра копіює
+                    # туди сміття; корисні дані вже закінчились
+                    if q + 1 == end:
+                        return bytes(out)
+                    return None
+                b0, b1 = r[q], r[q + 1]
+                q += 2
+                d = ((b1 & 0xF0) << 4 | b0) + 1
+                if d > len(out):
+                    return None
+                s = len(out) - d
+                for i in range((b1 & 15) + 3):
+                    out.append(out[s + i])
+            f >>= 1
+    return bytes(out) if q == end else None
+
+
+def tcd_encode(data):
+    d = bytes(data)
+    n = len(d)
+    ML = [0] * n
+    MD = [0] * n
+    head = {}
+    for i in range(n - 2):
+        k = d[i:i + 3]
+        lst = head.get(k)
+        if lst is None:
+            head[k] = [i]
+            continue
+        lim = min(18, n - i)
+        best = bd = 0
+        for x in range(len(lst) - 1, max(-1, len(lst) - 2049), -1):
+            j = lst[x]
+            if i - j > 4096:
+                break
+            ln = 3
+            while ln < lim and d[j + ln] == d[i + ln]:
+                ln += 1
+            if ln > best:
+                best, bd = ln, i - j
+                if ln == lim:
+                    break
+        ML[i], MD[i] = best, bd
+        lst.append(i)
+    INF = 1 << 60
+    cost = [INF] * (n + 1)
+    ch = [1] * (n + 1)
+    cost[n] = 0
+    for i in range(n - 1, -1, -1):
+        c, b = 9 + cost[i + 1], 1
+        for ln in range(3, ML[i] + 1):
+            v = 17 + cost[i + ln]
+            if v < c:
+                c, b = v, ln
+        cost[i], ch[i] = c, b
+    out = bytearray()
+    fpos, nb, i = -1, 8, 0
+    while i < n:
+        if nb == 8:
+            fpos = len(out)
+            out.append(0)
+            nb = 0
+        ln = ch[i]
+        if ln == 1:
+            out[fpos] |= 1 << nb
+            out.append(d[i])
+        else:
+            v = MD[i] - 1
+            out += bytes((v & 0xFF, (v >> 4) & 0xF0 | (ln - 3)))
+        nb += 1
+        i += ln
+    return bytes(out)
+
+
+def tcd_scan(rom):
+    r = bytes(rom)
+    k = r.find(_TCD_SIG)
+    if k < 0:
+        return []
+    ent = (k - 8).to_bytes(4, 'big')
+    blocks = {}
+
+    def add(o, n, pp, pl):
+        if o + n > len(r) or not n:
+            return
+        if o not in blocks:
+            if tcd_decode(r, o, n) is None:
+                return
+            blocks[o] = [n, []]
+        if blocks[o][0] == n:
+            blocks[o][1].append((pp, pl))
+    for m in _re.finditer(rb'\x43\xf9(....)\x45\xf9....\x30\x3c(..)\x4e\xb9' + _re.escape(ent), r, _re.S):
+        add(int.from_bytes(m.group(1), 'big'), int.from_bytes(m.group(2), 'big'), m.start() + 2, m.start() + 14)
+    for m in _re.finditer(rb'\x41\xf9(....)\x20\x70\x00\x00\x3e\x18\x53\x47\x22\x58\x30\x18', r, _re.S):
+        t = int.from_bytes(m.group(1), 'big')
+        while t + 4 <= len(r):
+            lp = int.from_bytes(r[t:t + 4], 'big')
+            if not (0x200 <= lp < len(r) - 2):
+                break
+            cnt = int.from_bytes(r[lp:lp + 2], 'big')
+            if not 0 < cnt < 64:
+                break
+            for j in range(cnt):
+                q = lp + 2 + 16 * j
+                add(int.from_bytes(r[q:q + 4], 'big'), int.from_bytes(r[q + 4:q + 6], 'big'), q, q + 4)
+            t += 4
+    # індексовані таблиці кімнат: lea T,a0 / mulu #крок,d1 / movea.l x(a0,d1),a1 / move.w y(a0,d1),d0
+    # (розпаковує друга копія декодера, 0x10a16)
+    for m in _re.finditer(rb'\x41\xf9(....)\xc2\xfc(..)', r, _re.S):
+        t = int.from_bytes(m.group(1), 'big')
+        st = int.from_bytes(m.group(2), 'big')
+        if not (4 <= st <= 0x40) or t >= len(r):
+            continue
+        w = r[m.end():m.end() + 0x40]
+        pairs = []
+        for mm in _re.finditer(rb'\x22\x70\x10(.)\x30\x30\x10(.)', w, _re.S):
+            pa, la = mm.group(1)[0], mm.group(2)[0]
+            if pa + 4 <= st and la + 2 <= st:
+                pairs.append((pa, la))
+        if not pairs:
+            continue
+        for kk in range(256):
+            base = t + kk * st
+            if base + st > len(r):
+                break
+            ok = True
+            for pa, la in pairs:
+                o = int.from_bytes(r[base + pa:base + pa + 4], 'big')
+                n = int.from_bytes(r[base + la:base + la + 2], 'big')
+                if not (0x200 <= o < len(r)) or not n or (o not in blocks and tcd_decode(r, o, n) is None):
+                    ok = False
+                    break
+            if not ok:
+                break
+            for pa, la in pairs:
+                add(int.from_bytes(r[base + pa:base + pa + 4], 'big'),
+                    int.from_bytes(r[base + la:base + la + 2], 'big'), base + pa, base + la)
+    out = []
+    for o in sorted(blocks):
+        n, refs = blocks[o]
+        out.append([o, len(tcd_decode(r, o, n)), n, 'tcad', {'refs': tuple(refs), 'n': n}])
+    return out
+
+
+# Перевірка цілісності Cadash рахує суму слів від $20A, а не від $200 (як Rozpack при збереженні) —
+# з новою контрольною сумою гра показала б чорний екран. Після запису виправляємо в коді гри
+# початок підрахунку на $200 (слова $200–$209 — лише «вічні цикли» обробників помилок).
+_TCD_SUM = bytes.fromhex('41f801a4201052804' + '1f90000020a9088e280')
+
+
+def tcd_fix_sum(rom):
+    k = bytes(rom[:0x2000]).find(_TCD_SUM)
+    if k < 0:
+        return False
+    rom[k + 13] = 0x00
+    return True
+
+
+class TCDFmt(Fmt):
+    """Cadash: адреса й довжина потоку — у коді та списках; блок можна переносити."""
+    WARN_BIGGER = True
+    MD_LIMIT = True
+
+    def pointers(self, app, e):
+        return [x[0] for x in e[4]['refs']]
+
+    def pack_for(self, rom, e, data):
+        return tcd_encode(data)
+
+    def extra_warnings(self, dlg, d):
+        if len(d) != dlg.entry[1]:
+            return [('Розмір розпакованих даних (%d) не такий, як в оригіналу (%d): гра чекає стільки ж.'
+                     % (len(d), dlg.entry[1]), True)]
+        return []
+
+    def go_check(self, dlg, tgt, blob):
+        if len(blob) > 0xFFFF:
+            return ('Задовгий потік', 'Довжина стисненого потоку має вміститися в 16 біт.')
+        return None
+
+    def repoint(self, app, entry, target, ptrs):
+        k = 0
+        for pp, _pl in entry[4]['refs']:
+            if pp in ptrs:
+                app.rom[pp:pp + 4] = target.to_bytes(4, 'big')
+                k += 1
+        return k
+
+    def update_tables(self, app, entry, blob, data_len):
+        for _pp, pl in entry[4]['refs']:
+            app.rom[pl:pl + 2] = len(blob).to_bytes(2, 'big')
+        tcd_fix_sum(app.rom)
+
+    @staticmethod
+    def _cur_n(rom, e):
+        pl = e[4]['refs'][0][1]
+        return rom[pl] << 8 | rom[pl + 1]
+
+    def _probe(self, rom, e, off):
+        n = self._cur_n(rom, e)
+        x = tcd_decode(rom, off, n)
+        return [off, len(x), n, 'tcad', dict(e[4], n=n)] if x is not None else None
+
+    def reprobe(self, app, e):
+        return self._probe(app.rom, e, e[0])
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        x = self._probe(app.rom, entry, target)
+        return [x] if x else []
+
+
+
+# =====================================================================
 #  Підключення до Rozpack
 # =====================================================================
+
+
 def detect(rom, platform):
     if platform == 'gb':
         return _TFX_SIG.search(bytes(rom), 0, 0x4000) is not None
     if platform == 'snes':
         return _TSN_SIG.search(bytes(rom)) is not None
     return platform == 'md' and (rom.find(_TAITO_SIG, 0, min(len(rom), 0x40000)) >= 0 or
-                                 bytes(rom).find(_TCHQ_SIG2, 0, min(len(rom), 0x40000)) >= 0)
+                                 bytes(rom).find(_TCHQ_SIG2, 0, min(len(rom), 0x40000)) >= 0 or
+                                 bytes(rom).find(_TCD_SIG, 0, min(len(rom), 0x40000)) >= 0)
 
 
 def scan_tables(rom, platform):
@@ -984,10 +1228,13 @@ def scan_tables(rom, platform):
         return tfx_scan(rom)
     if platform == 'snes':
         return tsn_scan(rom)
-    return taito_scan(rom) + tchq_scan(rom) if platform == 'md' else []
+    return taito_scan(rom) + tchq_scan(rom) + tcd_scan(rom) if platform == 'md' else []
 
 
 def unpack(rom, e):
+    if e[3] == 'tcad':
+        x = tcd_decode(bytes(rom), e[0], e[2])
+        return (x, e[2]) if x is not None else None
     if e[3] == 'tchq':
         return tchq_decode(rom, e[0], e[4]['tiles'])
     if e[3] == 'tfxr':
@@ -998,6 +1245,8 @@ def unpack(rom, e):
 
 
 def pack(data, kind, meta):
+    if kind == 'tcad':
+        return tcd_encode(data)
     if kind == 'tchq':
         if meta and len(data) != meta['tiles'] * 32:
             raise ValueError('Розмір даних має лишитися %d байтів (%d тайлів): кількість задає код гри.'
@@ -1011,7 +1260,7 @@ def pack(data, kind, meta):
 
 
 def probe_block(rom, off, kind, max_size, strict):
-    if kind in ('tfxr', 'tchq'):
+    if kind in ('tfxr', 'tchq', 'tcad'):
         return None
     if kind == 'tsnz':
         x = tsn_decompress(rom, off)
@@ -1020,4 +1269,4 @@ def probe_block(rom, off, kind, max_size, strict):
     return r if r else None
 
 
-BEHAVIORS = {'taitolz': MDGameBigFmt, 'tsnz': TaitoSnesFmt, 'tfxr': TFXFmt, 'tchq': TCHQFmt}
+BEHAVIORS = {'taitolz': MDGameBigFmt, 'tsnz': TaitoSnesFmt, 'tfxr': TFXFmt, 'tchq': TCHQFmt, 'tcad': TCDFmt}

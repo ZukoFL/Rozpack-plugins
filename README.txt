@@ -234,7 +234,9 @@
                    (173 блоки; лише заміна на місці)
   taito.py         Taito LZ (The Flintstones, MD), LZ The Treasure of Sierra Madrock (SNES),
                    The Flintstones: King Rock Treasure Island (GB: тайли з XOR-різницею площин),
-                   Chase H.Q. II (MD: тайли «нулі + XOR рядків»; більшість можна переносити)
+                   Chase H.Q. II (MD: тайли «нулі + XOR рядків»; більшість можна переносити),
+                   Cadash (MD: LZSS, 115 блоків — тайли рівнів, кімнат і меню; можна переносити,
+                   довжину потоку Rozpack оновлює сам)
   eurocom.py       Virgin LZ (The Jungle Book, RoboCop versus The Terminator, MD);
                    Eurocom LZ з кінця (Atlantis: The Lost Empire, GBC: тайли рівнів — лише заміна на місці);
                    Harry Potter and the Chamber of Secrets (GBA): ресурси «EDL» (DEFLATE-подібне стиснення:
