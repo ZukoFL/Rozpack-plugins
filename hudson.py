@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
 """Плагін Rozpack. Hudson Soft: LZ з кільцем 256 байт (Pokémon Trading Card Game, GBC) та інші формати Hudson
-(Felix the Cat, Bomberman, Super Adventure Island II, Bonk's Adventure).
+(Felix the Cat, Bomberman, Super Adventure Island II, Bonk's Adventure, Fievel Goes West).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Hudson Soft (Pokémon Trading Card Game 1–2, Felix the Cat, Bomberman GB 3, Super Bomberman, Super Bomberman 3, Super Bomberman 5, Super Adventure Island II, Bonk\'s Adventure, Bonk\'s Revenge, DoReMi Fantasy)'
+NAME = 'Hudson Soft (Pokémon Trading Card Game 1–2, Felix the Cat, Bomberman GB 3, Super Bomberman, Super Bomberman 3, Super Bomberman 5, Super Adventure Island II, Bonk\'s Adventure, Bonk\'s Revenge, DoReMi Fantasy, An American Tail: Fievel Goes West)'
 PLATFORMS = ('gb', 'snes')
 ORDER = 82
 FORMATS = {'tcgmap': 'Hudson LZ: карта тайлів',
@@ -20,7 +20,8 @@ FORMATS = {'tcgmap': 'Hudson LZ: карта тайлів',
            'sbtu': 'Hudson: тайли групами з масками (Super Bomberman)',
            'sbtm': 'Hudson: тайли групами з масками, з маркером (Super Bomberman)',
            'sbch': 'Hudson: карти екранів (Super Bomberman 3)',
-           'hdrm': 'Hudson LZSS, кільце 256 байт (DoReMi Fantasy)'}
+           'hdrm': 'Hudson LZSS, кільце 256 байт (DoReMi Fantasy)',
+           'hprl': 'Hudson: RLE тайлів по площинах (An American Tail: Fievel Goes West)'}
 
 
 # =====================================================================
@@ -2324,18 +2325,300 @@ class DmFmt(Fmt):
         return [[target, len(x[0]), x[1], 'hdrm', m]]
 
 
+# =====================================================================
+#  An American Tail: Fievel Goes West (SNES, HiROM). Тайли — по площинах: для 4bpp чотири проходи
+#  (площина 0 усіх тайлів, площина 1, 2, 3), для 2bpp — два. Кожен прохід — RLE: байт c; 0 — кінець
+#  проходу, c < $80 — байт повторити c разів, c ≥ $80 — (256 − c) байтів як є. Довжини проходів
+#  однакові (8 байтів на тайл). Розпаковувачі пишуть одразу у VRAM ($2118/$2119): 4bpp і 2bpp —
+#  дві підпрограми банку 0 (php / rep #$10 / sep #$20 / ldy #0 / lda $02 / sta $2116).
+#  Адреси: таблиця рівнів (записи з 3-байтових [lo hi банк], поля читає код bd tt tt 85 00 bd … 48 ab
+#  перед jsl на розпаковувач) і безпосередні значення в коді (lda #lo / sta $00, lda #hi / sta $01,
+#  lda #банк / pha / plb перед jsl). Обидва види вказівників переписуються, тож блок можна переносити.
+# =====================================================================
+_FV_ENT = _re.compile(rb'\x08\xc2\x10\xe2\x20\xa0\x00\x00\xa5\x02\x8f\x16\x21\x00')
+_FV_LOOP = b'\xb1\x00\xc8\x09\x00\xf0\x07'
+_FV_SUB = bytes.fromhex('302cb100c88508c609304d8f182100060a90f4260a')
+_FV_TAB = _re.compile(rb'\xbd(..)\x85\x00\xbd(..)\x85\x01\xbd(..)\x48\xab(?:\x05\x00\x05\x01\xf0.)?$', _re.S)
+
+
+def fv_pass(r, q, lim=0x8000):
+    out = bytearray()
+    n = len(r)
+    while True:
+        if q >= n:
+            return None
+        c = r[q]
+        q += 1
+        if c == 0:
+            return out, q
+        if c & 0x80:
+            k = 256 - c
+            if q + k > n:
+                return None
+            out += r[q:q + k]
+            q += k
+        else:
+            if q >= n:
+                return None
+            out += bytes((r[q],)) * c
+            q += 1
+        if len(out) > lim:
+            return None
+
+
+def fv_decode(r, p, npl):
+    """(тайли SNES, кінець потоку) або None: npl проходів однакової довжини, кратної 8."""
+    ps = []
+    q = p
+    for _ in range(npl):
+        x = fv_pass(r, q)
+        if x is None:
+            return None
+        ps.append(x[0])
+        q = x[1]
+    m = len(ps[0])
+    if not m or m % 8 or any(len(x) != m for x in ps):
+        return None
+    out = bytearray()
+    for t in range(0, m, 8):
+        for k in range(0, npl, 2):
+            a, b = ps[k], ps[k + 1]
+            for y in range(t, t + 8):
+                out.append(a[y])
+                out.append(b[y])
+    return bytes(out), q
+
+
+def _fv_rle(d):
+    n = len(d)
+    INF = 1 << 30
+    cost = [INF] * (n + 1)
+    how = [None] * (n + 1)
+    cost[n] = 0
+    run = [1] * (n + 1)
+    for i in range(n - 2, -1, -1):
+        if d[i] == d[i + 1]:
+            run[i] = run[i + 1] + 1
+    for i in range(n - 1, -1, -1):
+        best, bh = INF, None
+        for kk in range(2, min(run[i], 127) + 1):
+            c = 2 + cost[i + kk]
+            if c < best:
+                best, bh = c, (0, kk)
+        for k in range(1, min(128, n - i) + 1):
+            c = 1 + k + cost[i + k]
+            if c < best:
+                best, bh = c, (1, k)
+        cost[i], how[i] = best, bh
+    out = bytearray()
+    i = 0
+    while i < n:
+        t, k = how[i]
+        if t == 0:
+            out += bytes((k, d[i]))
+        else:
+            out.append(256 - k)
+            out += d[i:i + k]
+        i += k
+    out.append(0)
+    return out
+
+
+def fv_encode(data, npl):
+    d = bytes(data)
+    tb = 8 * npl
+    if not d or len(d) % tb:
+        raise ValueError('Розмір має бути кратним %d байтам (тайли %dbpp).' % (tb, npl))
+    nt = len(d) // tb
+    ps = [bytearray() for _ in range(npl)]
+    for t in range(nt):
+        b = t * tb
+        for k in range(0, npl, 2):
+            for y in range(8):
+                ps[k].append(d[b + k * 8 + 2 * y])
+                ps[k + 1].append(d[b + k * 8 + 2 * y + 1])
+    out = bytearray()
+    for x in ps:
+        out += _fv_rle(bytes(x))
+    return bytes(out)
+
+
+def _fv_off(a, b):
+    return ((b & 0x3F) << 16) | a
+
+
+def fv_scan(rom):
+    r = bytes(rom)
+    if r.find(_FV_SUB) < 0:
+        return []
+    ents = {}
+    for m in _FV_ENT.finditer(r, 0, 0x10000):
+        p = m.start()
+        e = r.find(b'\x6b', p, p + 0x400)
+        k = r.count(_FV_LOOP, p, e) if e > 0 else 0
+        if k in (2, 4):
+            ents[p] = k
+    if not ents:
+        return []
+    calls = [bytes((0x22, ep & 0xFF, ep >> 8)) for ep in ents]
+    blocks = {}
+
+    def add(off, npl, ref):
+        b = blocks.setdefault(off, [npl, []])
+        b[0] = max(b[0], npl)
+        if ref not in b[1]:
+            b[1].append(ref)
+
+    slots = []
+    for ep, npl in ents.items():
+        for m in _re.finditer(_re.escape(bytes((0x22, ep & 0xFF, ep >> 8))) + rb'[\x00\x80\xc0]', r):
+            c = m.start()
+            w = r[max(0, c - 40):c]
+            k = max(w.rfind(x) for x in calls)
+            if k >= 0:
+                w = w[k + 4:]
+            base = c - len(w)
+            t = _FV_TAB.search(w)
+            if t:
+                slots.append(((c & 0xFF0000) | (w[t.start() + 1] | w[t.start() + 2] << 8), npl))
+                continue
+            lo = hi = bk = None
+            for mm in _re.finditer(rb'\xa9.\x85\x00', w, _re.S):
+                lo = base + mm.start() + 1
+            for mm in _re.finditer(rb'\xa9.\x85\x01', w, _re.S):
+                hi = base + mm.start() + 1
+            for mm in _re.finditer(rb'\xa9.\x48\xab', w, _re.S):
+                bk = base + mm.start() + 1
+            if lo is None or hi is None:
+                continue
+            a = r[lo] | r[hi] << 8
+            if a < 0x8000 and (bk is None or r[bk] < 0x40):
+                continue
+            off = _fv_off(a, r[bk] if bk is not None else c >> 16)
+            if fv_decode(r, off, npl):
+                add(off, npl, ('imm', lo, hi, bk))
+    if slots:
+        slots = sorted(set(slots))
+        b0 = slots[0][0]
+
+        def rec_ok(rb):
+            ok = 0
+            for a, npl in slots:
+                p = rb + a - b0
+                if p + 3 > len(r):
+                    return False
+                if r[p:p + 3] == b'\0\0\0':
+                    continue
+                if not fv_decode(r, _fv_off(r[p] | r[p + 1] << 8, r[p + 2]), npl):
+                    return False
+                ok += 1
+            return ok > 0
+
+        span = slots[-1][0] - b0 + 3
+        stride = next((s for s in range(span, 0x400) if rec_ok(b0 + s) and rec_ok(b0 + 2 * s)), None)
+        k = 0
+        while rec_ok(b0 + k * (stride or 0)):
+            for a, npl in slots:
+                p = b0 + k * (stride or 0) + a - b0
+                if r[p:p + 3] != b'\0\0\0':
+                    add(_fv_off(r[p] | r[p + 1] << 8, r[p + 2]), npl, ('tab', p))
+            k += 1
+            if not stride:
+                break
+    out = []
+    for off in sorted(blocks):
+        npl, refs = blocks[off]
+        x = fv_decode(r, off, npl)
+        out.append([off, len(x[0]), x[1] - off, 'hprl', {'np': npl, 'refs': tuple(refs)}])
+    return out
+
+
+class FvFmt(Fmt):
+    """Fievel Goes West: тайли по площинах; адреси — у таблиці рівнів і в коді, блок можна переносити."""
+    WARN_BIGGER = True
+
+    def pointers(self, app, e):
+        return [x[1] for x in e[4]['refs']]
+
+    def dialog_pointers(self, dlg):
+        return [x[1] for x in dlg.entry[4]['refs']]
+
+    def pack_for(self, rom, e, data):
+        return fv_encode(data, e[4]['np'])
+
+    @staticmethod
+    def _low(rom, e):
+        """Чи котрийсь вказівник задає банк $00–$3F (або банк бере з коду): тоді блок має лежати в
+        $8000–$FFFF одного банку — у нижній половині там не ROM, а банк даних гра лишає й для свого коду."""
+        return any(x[0] == 'imm' and x[3] is None or rom[x[1] + 2 if x[0] == 'tab' else x[3]] < 0x40
+                   for x in e[4]['refs'])
+
+    def bank_size(self, dlg):
+        return 0x8000 if self._low(dlg.app.rom, dlg.entry) else 0
+
+    def target_problem(self, dlg, tgt):
+        e = dlg.entry
+        if any(x[0] == 'imm' and x[3] is None for x in e[4]['refs']) and tgt >> 16 != e[0] >> 16:
+            return ('Банк цього блоку задано кодом гри: блок має лишитися в банку 0x%02X.' % (0xC0 | e[0] >> 16), True)
+        if self._low(dlg.app.rom, e):
+            if tgt & 0xFFFF < 0x8000:
+                return ('Блок має лежати в другій половині банку (зсуви 0x..8000–0x..FFFF).', True)
+            if tgt >= 0x400000:
+                return ('Блок має лежати в перших 4 МБ ROM.', True)
+        if tgt >= len(dlg.app.rom):
+            return ('Адреса за межами ROM.', True)
+        return None
+
+    def go_check(self, dlg, tgt, blob):
+        if self._low(dlg.app.rom, dlg.entry) and (tgt & 0xFFFF) + len(blob) > 0x10000:
+            return ('Не поміщається в банк', 'Блок має вміститися в межах одного банку (до зсуву 0x%X).'
+                    % ((tgt | 0xFFFF) + 1))
+        return None
+
+    def repoint(self, app, entry, target, ptrs):
+        rom = app.rom
+        a = target & 0xFFFF
+        n = 0
+        for x in entry[4]['refs']:
+            if x[1] not in ptrs:
+                continue
+            bp = x[1] + 2 if x[0] == 'tab' else x[3]
+            if x[0] == 'tab':
+                rom[x[1]] = a & 0xFF
+                rom[x[1] + 1] = a >> 8
+            else:
+                rom[x[1]] = a & 0xFF
+                rom[x[2]] = a >> 8
+            if bp is not None:
+                ob = rom[bp]
+                rom[bp] = (target >> 16) if ob < 0x40 else (ob & 0xC0) | (target >> 16)
+            n += 1
+        return n
+
+    def reprobe(self, app, e):
+        x = fv_decode(app.rom, e[0], e[4]['np'])
+        return [e[0], len(x[0]), x[1] - e[0], 'hprl', e[4]] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        x = fv_decode(app.rom, target, entry[4]['np'])
+        return [[target, len(x[0]), x[1] - target, 'hprl', entry[4]]] if x else []
+
+
+
 def detect(rom, platform):
     r = bytes(rom)
     if platform == 'snes':
         return (_SB_GET.search(r, 0, 0x10000) is not None or _HS_DEC.search(r) is not None or _SBT_DEC.search(r) is not None
-                or r.find(_DM_GET, 0, 0x20200) >= 0)
+                or r.find(_DM_GET, 0, 0x20200) >= 0 or r.find(_FV_SUB) >= 0)
     return platform == 'gb' and (_map_table(r) is not None or r.find(_SGB_SIG) >= 0 or r.find(_FX_SIG) >= 0
                                  or _BK_TAB.search(r, 0, 0x4000) is not None or r.find(_BM_DEC, 0, 0x4000) >= 0)
 
 
 def scan_tables(rom, platform):
     if platform == 'snes':
-        return (sb_scan(rom) or sb3_scan(rom)) + hs_scan(rom) + sbt_scan(rom) + dm_scan(rom)
+        return (sb_scan(rom) or sb3_scan(rom)) + hs_scan(rom) + sbt_scan(rom) + dm_scan(rom) + fv_scan(rom)
     if platform != 'gb':
         return []
     fx = fx_scan(rom)
@@ -2353,6 +2636,9 @@ def _size_of(rom, e):
 
 
 def unpack(rom, e):
+    if e[3] == 'hprl':
+        x = fv_decode(bytes(rom), e[0], e[4]['np'])
+        return (x[0], x[1] - e[0]) if x else None
     if e[3] == 'hdrm':
         return dm_decode(rom, e[0])
     if e[3] == 'bkrl':
@@ -2377,6 +2663,8 @@ def unpack(rom, e):
 
 
 def pack(data, kind, meta):
+    if kind == 'hprl':
+        return fv_encode(data, (meta or {}).get('np', 4))
     if kind == 'hdrm':
         nn = (meta or {}).get('n')
         if nn is not None and len(data) != nn:
@@ -2406,6 +2694,8 @@ def pack(data, kind, meta):
 
 
 def probe_block(rom, off, kind, max_size, strict):
+    if kind == 'hprl':
+        return None
     if kind == 'hdrm':
         return None
     if kind in ('sbtu', 'sbtm'):
@@ -2429,4 +2719,4 @@ def probe_block(rom, off, kind, max_size, strict):
     return (n, r[1] - off) if r else None
 
 
-BEHAVIORS = {'tcgmap': TcgFmt, 'tcgprm': TcgFmt, 'tcgsgb': TcgFmt, 'fxtl': FxFmt, 'sbrl': SbFmt, 'hslz': HsFmt, 'sbtu': SbtFmt, 'sbtm': SbtFmt, 'sbch': SbchFmt, 'bkrl': BkFmt, 'bkmk': BmFmt, 'hdrm': DmFmt}
+BEHAVIORS = {'tcgmap': TcgFmt, 'tcgprm': TcgFmt, 'tcgsgb': TcgFmt, 'fxtl': FxFmt, 'sbrl': SbFmt, 'hslz': HsFmt, 'sbtu': SbtFmt, 'sbtm': SbtFmt, 'sbch': SbchFmt, 'bkrl': BkFmt, 'bkmk': BmFmt, 'hdrm': DmFmt, 'hprl': FvFmt}
