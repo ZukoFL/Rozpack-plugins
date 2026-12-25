@@ -1,15 +1,16 @@
 # -*- coding: utf-8 -*-
 """Плагін Rozpack. Capcom: Capcom LZ (Mega Man & Bass, Rockman & Forte), Capcom MMX (Mega Man X), Breath of Fire I/II,
-Capcom 8 (Aladdin SNES), Capcom FF3 (Final Fight 3), Final Fight 2, Demon's Crest, Super Street Fighter II і Knights of the Round (SNES), Capcom GB (Mega Man Xtreme), Zelda: Oracle of Seasons/Ages, Darkwing Duck (GB).
+Capcom 8 (Aladdin SNES), Capcom FF3 (Final Fight 3), Final Fight 2, Demon's Crest, Super Street Fighter II і Knights of the Round (SNES), Capcom GB (Mega Man Xtreme), Zelda: Oracle of Seasons/Ages, Darkwing Duck (GB), Mega Man: The Wily Wars (MD).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
 NAME = 'Capcom'
-PLATFORMS = ('gba', 'nds', 'snes', 'gb')
+PLATFORMS = ('gba', 'nds', 'snes', 'gb', 'md')
 ORDER = 10
-FORMATS = {'capcom': 'Capcom LZ', 'mmx': 'Capcom MMX', 'bofm': 'Capcom BoF', 'bof2': 'Capcom BoF2', 'cap8': 'Capcom 8', 'gbcap': 'Capcom GB', 'oosz': 'Capcom GBC', 'dwrl': 'Capcom RLE з маркером', 'cff3': 'Capcom LZ (Final Fight 3)', 'dcbg': "Capcom, тайли фонів (Demon's Crest)", 'dcsp': "Capcom, спрайти (Demon's Crest)", 'cff2': 'Capcom LZ (Final Fight 2)', 'wglz': 'Capcom LZ (War of the Gems)', 'wgtl': 'Capcom, тайли з масками (War of the Gems, Bonkers)', 'wgsz': 'Capcom LZSS 2 КБ (War of the Gems)', 'ssf2': 'Capcom, групи з масками (Super Street Fighter II)', 'krlz': 'Capcom LZSS (Knights of the Round)', 'sgng': "Capcom LZ (Super Ghouls'n Ghosts, GBA)", 'kdpl': 'Capcom, тайли по площинах (The King of Dragons)'}
+FORMATS = {'capcom': 'Capcom LZ', 'mmx': 'Capcom MMX', 'bofm': 'Capcom BoF', 'bof2': 'Capcom BoF2', 'cap8': 'Capcom 8', 'gbcap': 'Capcom GB', 'oosz': 'Capcom GBC', 'dwrl': 'Capcom RLE з маркером', 'cff3': 'Capcom LZ (Final Fight 3)', 'dcbg': "Capcom, тайли фонів (Demon's Crest)", 'dcsp': "Capcom, спрайти (Demon's Crest)", 'cff2': 'Capcom LZ (Final Fight 2)', 'wglz': 'Capcom LZ (War of the Gems)', 'wgtl': 'Capcom, тайли з масками (War of the Gems, Bonkers)', 'wgsz': 'Capcom LZSS 2 КБ (War of the Gems)', 'ssf2': 'Capcom, групи з масками (Super Street Fighter II)', 'krlz': 'Capcom LZSS (Knights of the Round)', 'sgng': "Capcom LZ (Super Ghouls'n Ghosts, GBA)", 'kdpl': 'Capcom, тайли по площинах (The King of Dragons)',
+           'mmww': 'Capcom LZSS (Mega Man: The Wily Wars, MD)'}
 
 
 _CAPCOM_SIG = _re.compile(
@@ -4061,6 +4062,414 @@ class CapcomKDFmt(Fmt):
         return [[target, len(x[0]), x[1], 'kdpl', m]]
 
 
+
+# =====================================================================
+#  Mega Man: The Wily Wars (Mega Drive): тайли рівнів. Блок: [довжина бітів (слово, молодший байт першим)]
+#  [біти команд, молодший першим][розмір (слово LE)][4 «часті» байти][дані]. Кільце 4 КБ з нулями,
+#  запис з $FEE. Команди: 1 — байт як є; 01 — 2 байти: позиція в кільці (12 біт) і довжина 3–18;
+#  001 / 00001 / 000001 / 0000001 — частий байт 0/1/2/3; 0001 + 3 біти довжини (2–9) + байт b —
+#  повтор з відстані $100 - b; 0000000 + байт n — n+16 байтів як є.
+#  Таблиця рівнів гри ($100000, записи по 32 байти): +$14 — адреса блоку, +$18 — довжина в ROM
+#  (для стиснених гра її не бере, але Rozpack оновлює). Блок можна переносити.
+# =====================================================================
+_WW_SIG = bytes.fromhex('243c00000fee426efffa204c4218')
+
+
+def ww_decode(r, p, maxn=0x10000):
+    if p + 8 > len(r):
+        return None
+    off = r[p] | r[p + 1] << 8
+    fp = p + 2
+    fend = p + 2 + off
+    dp = fend
+    if dp + 6 > len(r):
+        return None
+    size = r[dp] | r[dp + 1] << 8
+    dp += 2
+    if not size or size > maxn:
+        return None
+    com = r[dp:dp + 4]
+    dp += 4
+    win = bytearray(0x1000)
+    pos = 0xFEE
+    out = bytearray()
+    fb = fn = 0
+    n = len(r)
+
+    def bit():
+        nonlocal fp, fb, fn
+        if not fn:
+            if fp >= fend:
+                raise IndexError
+            fb = r[fp]
+            fp += 1
+            fn = 8
+        b = fb & 1
+        fb >>= 1
+        fn -= 1
+        return b
+    try:
+        while len(out) < size:
+            if bit():
+                c = r[dp]
+                dp += 1
+                out.append(c)
+                win[pos] = c
+                pos = (pos + 1) & 0xFFF
+                continue
+            if bit():
+                b1 = r[dp]
+                b2 = r[dp + 1]
+                dp += 2
+                o = b1 | (b2 & 0xF0) << 4
+                for i in range((b2 & 15) + 3):
+                    c = win[(o + i) & 0xFFF]
+                    out.append(c)
+                    win[pos] = c
+                    pos = (pos + 1) & 0xFFF
+                continue
+            k = -1
+            if bit():
+                k = 0
+            elif bit():
+                L = (bit() << 2 | bit() << 1 | bit()) + 2
+                o = (0xF00 | r[dp]) + pos
+                dp += 1
+                for i in range(L):
+                    c = win[(o + i) & 0xFFF]
+                    out.append(c)
+                    win[(pos + i) & 0xFFF] = c
+                pos = (pos + L) & 0xFFF
+                continue
+            elif bit():
+                k = 1
+            elif bit():
+                k = 2
+            elif bit():
+                k = 3
+            if k >= 0:
+                c = com[k]
+                out.append(c)
+                win[pos] = c
+                pos = (pos + 1) & 0xFFF
+                continue
+            m = r[dp] + 16
+            dp += 1
+            if dp + m > n:
+                return None
+            for c in r[dp:dp + m]:
+                out.append(c)
+                win[pos] = c
+                pos = (pos + 1) & 0xFFF
+            dp += m
+    except IndexError:
+        return None
+    if len(out) != size or fp < fend - 1:
+        return None
+    return bytes(out), dp - p
+
+
+def ww_encode(data):
+    d = bytes(data)
+    n = len(d)
+    if not 0 < n <= 0xFFFF:
+        raise ValueError('Розмір має бути від 1 до 65535 байтів.')
+    freq = [0] * 256
+    for c in d:
+        freq[c] += 1
+    com = sorted(range(256), key=lambda c: -freq[c])[:4]
+    ccost = {com[0]: 3, com[1]: 5, com[2]: 6, com[3]: 7}
+    Z = 0xFEE
+    ext = bytes(Z) + d
+    INF = 1 << 60
+    cost = [INF] * (n + 1)
+    back = [None] * (n + 1)
+    cost[0] = 0
+    head = {}
+    prev = [-1] * len(ext)
+    # хеш-ланцюжки по парах байтів (з нулями попереду)
+    for k in range(Z - 1):
+        key = ext[k:k + 2]
+        prev[k] = head.get(key, -1)
+        head[key] = k
+    from collections import deque
+    dq = deque()                     # мінімум (cost[i] - 8i) для серій «як є»
+    for i in range(n + 1):
+        # серія n+16..n+271 байтів, що закінчується в i
+        j = i - 16
+        if j >= 0 and cost[j] < INF:
+            v = cost[j] - 8 * j
+            while dq and dq[-1][0] >= v:
+                dq.pop()
+            dq.append((v, j))
+        while dq and dq[0][1] < i - 271:
+            dq.popleft()
+        if dq and i >= 16:
+            v, j0 = dq[0]
+            c = v + 15 + 8 * i
+            if c < cost[i]:
+                cost[i] = c
+                back[i] = ('run', i - j0)
+        if i == n:
+            break
+        ci = cost[i]
+        e = Z + i
+        # байт як є / частий
+        c = ci + ccost.get(d[i], 9)
+        if c < cost[i + 1]:
+            cost[i + 1] = c
+            back[i + 1] = ('c', 1) if d[i] in ccost else ('l', 1)
+        # повтори
+        if i + 2 <= n:
+            key = ext[e:e + 2]
+            j = head.get(key, -1)
+            best_s = 0      # найдовший короткий (відстань ≤ 256)
+            best_sd = 0
+            best_l = 0
+            best_ld = 0
+            tries = 0
+            while j >= 0 and e - j <= 0x1000 and tries < 96:
+                tries += 1
+                L = 0
+                lim = min(18, n - i)
+                while L < lim and ext[j + L] == ext[e + L]:
+                    L += 1
+                dist = e - j
+                if dist <= 256 and min(L, 9) > best_s:
+                    best_s, best_sd = min(L, 9), dist
+                if L > best_l:
+                    best_l, best_ld = L, dist
+                if best_l == 18 and best_s == 9:
+                    break
+                j = prev[j]
+            for L in range(2, best_s + 1):
+                c = ci + 15
+                if c < cost[i + L]:
+                    cost[i + L] = c
+                    back[i + L] = ('s', L, best_sd)
+            for L in range(3, best_l + 1):
+                c = ci + 18
+                if c < cost[i + L]:
+                    cost[i + L] = c
+                    back[i + L] = ('m', L, best_ld)
+        if e + 1 < len(ext):
+            key = ext[e:e + 2]
+            prev[e] = head.get(key, -1)
+            head[key] = e
+    toks = []
+    i = n
+    while i > 0:
+        t = back[i]
+        toks.append(t)
+        i -= t[1]
+    toks.reverse()
+    bits = []
+    data_out = bytearray()
+    i = 0
+    for t in toks:
+        kind = t[0]
+        if kind == 'l':
+            bits.append(1)
+            data_out.append(d[i])
+        elif kind == 'c':
+            k = com.index(d[i])
+            bits += [[0, 0, 1], [0, 0, 0, 0, 1], [0, 0, 0, 0, 0, 1], [0, 0, 0, 0, 0, 0, 1]][k]
+        elif kind == 'm':
+            L, dist = t[1], t[2]
+            o = (Z + i - dist) & 0xFFF
+            bits += [0, 1]
+            data_out += bytes((o & 0xFF, (o >> 4) & 0xF0 | (L - 3)))
+        elif kind == 's':
+            L, dist = t[1], t[2]
+            v = L - 2
+            bits += [0, 0, 0, 1, v >> 2 & 1, v >> 1 & 1, v & 1]
+            data_out.append(0x100 - dist)
+        else:
+            L = t[1]
+            bits += [0] * 7
+            data_out.append(L - 16)
+            data_out += d[i:i + L]
+        i += t[1]
+    fl = bytearray((len(bits) + 7) // 8)
+    for k, b in enumerate(bits):
+        if b:
+            fl[k >> 3] |= 1 << (k & 7)
+    return (len(fl).to_bytes(2, 'little') + bytes(fl) + n.to_bytes(2, 'little') + bytes(com)
+            + bytes(data_out))
+
+
+def ww_scan(rom):
+    r = bytes(rom)
+    if r.find(_WW_SIG, 0, min(len(r), 0x80000)) < 0:
+        return []
+    res = []
+    seen = set()
+    T = 0x100000
+    for k in range(256):
+        q = T + 0x20 * k
+        if q + 0x20 > len(r):
+            break
+        p = int.from_bytes(r[q + 0x14:q + 0x18], 'big')
+        if p == 0xFFFFFFFF or not 0x200 <= p < len(r) - 8 or p in seen:
+            continue
+        x = ww_decode(r, p)
+        if not x or len(x[0]) < 32:
+            continue
+        seen.add(p)
+        refs = []
+        lens = []
+        for kk in range(256):
+            qq = T + 0x20 * kk
+            if qq + 0x20 > len(r):
+                break
+            if int.from_bytes(r[qq + 0x14:qq + 0x18], 'big') == p:
+                refs.append(qq + 0x14)
+                lens.append(qq + 0x18)
+        res.append([p, len(x[0]), x[1], 'mmww', {'refs': tuple(refs), 'lens': tuple(lens)}])
+    return res
+
+
+# Wily Wars при старті звіряє 16 сум слів ROM (по 128 КБ) з таблицею за адресою $200
+# (інакше — червоний екран). Тож після запису повертаємо кожну змінену частину до її суми,
+# підправляючи одне слово у вільному місці цієї ж частини, а суму всього ROM (її Rozpack пише в
+# заголовок) — словом за межами перевірених 1,875 МБ.
+_WW_CHUNKS = [(k * 0x20000, (k + 1) * 0x20000) for k in range(16)]
+
+
+def _ww_wsum(rom, lo, hi):
+    data = bytes(rom[lo:min(hi, len(rom))])
+    if len(data) & 1:
+        data += b'\0'
+    if not data:
+        return 0
+    a = array('H')
+    a.frombytes(data)
+    if sys.byteorder == 'little':
+        a.byteswap()
+    return sum(a) & 0xFFFF
+
+
+def _ww_free_word(rom, lo, hi, avoid, prefer=None):
+    """Парне слово у вільному місці [lo, hi) поза avoid: спершу в prefer, далі в серії FF/00 ≥ 16 байтів."""
+    if prefer:
+        a, b = max(prefer[0], lo), min(prefer[1], hi)
+        q = (b - 2) & ~1
+        if q >= a and q >= lo:
+            return q
+    for fill in (b'\xff' * 16, b'\x00' * 16):
+        i = bytes(rom).find(fill, lo, hi)
+        while i >= 0:
+            q = (i + 8) & ~1
+            if not (avoid[0] - 2 < q < avoid[1]):
+                return q
+            i = bytes(rom).find(fill, i + 16, hi)
+    return None
+
+
+def ww_fix_sums(rom, avoid=(0, 0), prefer=None):
+    """Повертає список проблем (порожній — усе гаразд)."""
+    bad = []
+    # Rozpack при збереженні запише в заголовок нову адресу кінця ROM — враховуємо це заздалегідь
+    if int.from_bytes(rom[0x1A4:0x1A8], 'big') < len(rom) - 1:
+        rom[0x1A4:0x1A8] = (len(rom) - 1).to_bytes(4, 'big')
+    # частина 0 — код без вільного місця: її зміну (адреса кінця ROM) переносимо в таблицю сум —
+    # змінюємо суму однієї з частин 1–15 з вільним місцем, а саму частину підганяємо нижче
+    d0 = (int.from_bytes(rom[0x200:0x202], 'big') - _ww_wsum(rom, 0, 0x20000)) & 0xFFFF
+    if d0:
+        for k in range(15, 0, -1):
+            lo, hi = _WW_CHUNKS[k]
+            if _ww_free_word(rom, lo, hi, avoid, prefer) is not None:
+                q = 0x200 + 2 * k
+                v = int.from_bytes(rom[q:q + 2], 'big')
+                rom[q:q + 2] = ((v + d0) & 0xFFFF).to_bytes(2, 'big')
+                break
+        else:
+            bad.append(0)
+    for k in range(1, 16):
+        lo, hi = _WW_CHUNKS[k]
+        if lo >= len(rom):
+            break
+        want = int.from_bytes(rom[0x200 + 2 * k:0x202 + 2 * k], 'big')
+        cur = _ww_wsum(rom, lo, hi)
+        if cur == want:
+            continue
+        q = _ww_free_word(rom, lo, hi, avoid, prefer)
+        if q is None:
+            bad.append(k)
+            continue
+        v = int.from_bytes(rom[q:q + 2], 'big')
+        rom[q:q + 2] = ((v + want - cur) & 0xFFFF).to_bytes(2, 'big')
+    # сума всього ROM від $200 (Rozpack запише її в заголовок) має лишитися як була
+    want = int.from_bytes(rom[0x18E:0x190], 'big')
+    cur = _ww_wsum(rom, 0x200, len(rom))
+    if cur != want:
+        q = _ww_free_word(rom, _WW_CHUNKS[15][1], len(rom), avoid, prefer)
+        if q is None:
+            bad.append(16)
+        else:
+            v = int.from_bytes(rom[q:q + 2], 'big')
+            rom[q:q + 2] = ((v + want - cur) & 0xFFFF).to_bytes(2, 'big')
+    return bad
+
+
+def _ww_table_ok(rom):
+    return all(_ww_wsum(rom, lo, hi) == int.from_bytes(rom[0x200 + 2 * k:0x202 + 2 * k], 'big')
+               for k, (lo, hi) in enumerate(_WW_CHUNKS))
+
+
+class CapcomWWFmt(Fmt):
+    """Wily Wars: блок за адресою з таблиці рівнів — можна переносити."""
+    MD_LIMIT = True
+    WARN_BIGGER = True
+
+    def pointers(self, app, e):
+        return list(e[4].get('refs', ()))
+
+    def pack_for(self, rom, e, data):
+        return ww_encode(data)
+
+    def target_problem(self, dlg, tgt):
+        if tgt & 1:
+            return ('Блок має лежати за парною адресою.', True)
+        if tgt + len(dlg.blob()) > 0x200000:
+            return ('Вище 2 МБ у Wily Wars — збереження (EEPROM): блок має закінчуватися до $200000.', True)
+        return None
+
+    def repoint(self, app, entry, target, ptrs):
+        for q in ptrs:
+            app.rom[q:q + 4] = target.to_bytes(4, 'big')
+        return len(ptrs)
+
+    def update_tables(self, app, entry, blob, data_len):
+        for q in entry[4].get('lens', ()):
+            app.rom[q:q + 4] = ((len(blob) + 1) & ~1).to_bytes(4, 'big')
+        app._ww_blob = len(blob)
+
+    def after_refs(self, app, entry, target, ptrs, data_len, state):
+        n = getattr(app, '_ww_blob', 0)
+        prefer = None
+        if target == entry[0]:
+            prefer = (target + n, entry[0] + entry[2])      # хвіст старого місця (Rozpack залив FF)
+        bad = ww_fix_sums(app.rom, (target, target + n), prefer)
+        if bad:
+            return ', УВАГА: не знайшлося вільного слова, щоб виправити контрольні суми гри (частини %s) — ' \
+                   'гра покаже червоний екран' % ', '.join(map(str, bad))
+        return ', контрольні суми гри виправлено'
+
+    def extra_warnings(self, dlg, d):
+        return [('Гра звіряє контрольні суми ROM: Rozpack виправить їх сам після запису цього блоку. Інші зміни '
+                 '(наприклад, блоки Enigma) без цього дадуть червоний екран.', False)]
+
+    def reprobe(self, app, e):
+        x = ww_decode(app.rom, e[0])
+        return [e[0], len(x[0]), x[1], 'mmww', e[4]] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        x = ww_decode(app.rom, target)
+        return [[target, len(x[0]), x[1], 'mmww', entry[4]]] if x else []
+
 def scan_tables(rom, platform):
     if platform == 'snes':
         return mmx_scan(rom) + capsnes_scan(rom) + bofm_scan(rom) + bof2_scan(rom) + dc_scan(rom) + ff2_scan(rom) + wg_scan(rom) + sf_scan(rom) + kr_scan(rom) + bk_scan(rom) + kd_scan(rom)
@@ -4068,11 +4477,15 @@ def scan_tables(rom, platform):
         return oosz_scan(rom) + dwrl_scan(rom)
     if platform in ('gba', 'nds'):
         return capcom_scan(rom) + (sg_scan(rom) if platform == 'gba' else [])
+    if platform == 'md':
+        return ww_scan(rom)
     return []
 
 
 def unpack(rom, e):
     f = e[3]
+    if f == 'mmww':
+        return ww_decode(rom, e[0])
     if f in ('dcbg', 'dcsp'):
         return dc_unpack(rom, e)
     if f == 'cff2':
@@ -4112,6 +4525,8 @@ def unpack(rom, e):
 
 
 def pack(data, kind, meta):
+    if kind == 'mmww':
+        return ww_encode(data)
     if kind in ('dcbg', 'dcsp'):
         return dc_encode(data)
     if kind == 'cff2':
@@ -4158,6 +4573,9 @@ def pack(data, kind, meta):
 
 
 def probe_block(rom, off, kind, max_size, strict):
+    if kind == 'mmww':
+        r = ww_decode(rom, off)
+        return (len(r[0]), r[1]) if r else None
     if kind == 'gbcap':
         r = gbcap_decompress(rom, off, max_size)
         return (len(r[0]), r[1]) if r else None
@@ -4170,4 +4588,4 @@ def probe_block(rom, off, kind, max_size, strict):
 BEHAVIORS = {'capcom': CapcomTableFmt, 'mmx': CapcomTableFmt, 'bofm': CapcomBoFFmt, 'bof2': CapcomBoFFmt,
              'cap8': Capcom8Fmt, 'gbcap': CapcomGBFmt, 'oosz': CapcomOraFmt, 'dwrl': CapcomDWFmt,
              'cff3': CapcomFF3Fmt, 'dcbg': CapcomDCFmt, 'dcsp': CapcomDCFmt, 'cff2': CapcomFF2Fmt,
-             'wglz': CapcomWGFmt, 'wgsz': CapcomWGFmt, 'wgtl': CapcomWGFmt, 'ssf2': CapcomSFFmt, 'krlz': CapcomKRFmt, 'sgng': CapcomSGFmt, 'kdpl': CapcomKDFmt}
+             'wglz': CapcomWGFmt, 'wgsz': CapcomWGFmt, 'wgtl': CapcomWGFmt, 'ssf2': CapcomSFFmt, 'krlz': CapcomKRFmt, 'sgng': CapcomSGFmt, 'kdpl': CapcomKDFmt, 'mmww': CapcomWWFmt}

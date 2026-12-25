@@ -16,6 +16,8 @@
                    Super Ghouls'n Ghosts (GBA): власне LZ (24 блоки: заставки, екрани, тайли рівнів); блоки можна переносити
                    Super Street Fighter II (SNES: групи по 16 байт з байтом заповнення й маскою; лише на місці)
                    Knights of the Round (SNES: LZSS з кільцем 4 КБ, окремим потоком прапорців і 4 частими байтами)
+                   Mega Man: The Wily Wars (MD): LZSS тайлів рівнів (25 блоків; можна переносити нижче 2 МБ);
+                   контрольні суми гри (16 сум по 128 КБ) Rozpack виправляє сам після запису такого блоку
                    Marvel Super Heroes: War of the Gems (SNES: LZ ресурсів, LZSS 2 КБ і тайли з масками),
                    Mickey to Donald: Magical Adventure 3 (SNES: ті самі формати, виклики через JML і скрипти)
                    Bonkers (SNES): ті самі тайли з масками (224 блоки: спрайти, фони, екрани); блоки з
