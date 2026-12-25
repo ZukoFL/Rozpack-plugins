@@ -1,14 +1,16 @@
 # -*- coding: utf-8 -*-
-"""Плагін Rozpack. Ocean: LZW The Addams Family (Game Boy); Хаффман Hook (Game Boy); LZ Jurassic Park (SNES).
+"""Плагін Rozpack. Ocean: LZW The Addams Family (Game Boy); Хаффман Hook (Game Boy); LZ Jurassic Park (SNES);
+тайли Amiga в RNC The Addams Family (Mega Drive).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Ocean (The Addams Family GB, Hook GB, Jurassic Park SNES)'
-PLATFORMS = ('gb', 'snes')
+NAME = 'Ocean (The Addams Family GB і MD, Hook GB, Jurassic Park SNES)'
+PLATFORMS = ('gb', 'snes', 'md')
 ORDER = 80
-FORMATS = {'oclzw': 'Ocean LZW', 'jplz': 'Ocean LZ (Jurassic Park)', 'hkhf': 'Ocean Хаффман (Hook, GB)', 'rrrl': 'Ocean RLE (Road Rash, GB)'}
+FORMATS = {'oclzw': 'Ocean LZW', 'jplz': 'Ocean LZ (Jurassic Park)', 'hkhf': 'Ocean Хаффман (Hook, GB)', 'rrrl': 'Ocean RLE (Road Rash, GB)',
+           'afpl': 'RNC: тайли Amiga (The Addams Family, MD; показано як тайли MD)'}
 
 
 # =====================================================================
@@ -811,9 +813,123 @@ class RRFmt(HKFmt):
         return [[target, len(x[0]), x[1], 'rrrl', dict(entry[4] or {})]] if x else []
 
 
+# =====================================================================
+#  The Addams Family (Mega Drive): тайлсети — RNC (ядро Rozpack), але всередині тайли Amiga: після
+#  заголовка $80 байтів (палітра й параметри) іде графіка шматками по 64 байти — 8 рядків × 4 слова
+#  (площини 0–3, по 16 пікселів: старший байт — лівий тайл, молодший — правий). Гра перетворює їх у
+#  тайли Mega Drive ($87A9E) і пише у VRAM. Rozpack показує блок уже перетвореним (заголовок і хвіст
+#  коротше 64 байтів — як є). Адреси — у коді (LEA адреса,A0 перед розпаковкою) і в таблиці лонгів.
+# =====================================================================
+_AF_CONV = bytes.fromhex('41f900ff009e23fc4000000000c00004d040')
+_AF_CALL = _re.compile(rb'\x41\xf9(....)(\xd1\xc0\x20\x50)?\x43\xf9\x00\xff\x00\x1e\x70\x00\x4e\xb9(....)\xee\x88(?:\x53\x40)?\x4e\xb9(....)', _re.S)
+
+
+def af_p2c(d, off=0x80):
+    d = bytearray(d)
+    for b in range(off, len(d) - 63, 64):
+        t0 = bytearray(32)
+        t1 = bytearray(32)
+        for y in range(8):
+            w = [d[b + 8 * y + 2 * k] << 8 | d[b + 8 * y + 2 * k + 1] for k in range(4)]
+            for t, dst in ((0, t0), (1, t1)):
+                for x in range(8):
+                    bit = 15 - (8 * t + x)
+                    p = ((w[3] >> bit) & 1) << 3 | ((w[2] >> bit) & 1) << 2 | ((w[1] >> bit) & 1) << 1 | ((w[0] >> bit) & 1)
+                    dst[4 * y + (x >> 1)] |= p << (4 if not x & 1 else 0)
+        d[b:b + 32] = t0
+        d[b + 32:b + 64] = t1
+    return bytes(d)
+
+
+def af_c2p(d, off=0x80):
+    d = bytearray(d)
+    for b in range(off, len(d) - 63, 64):
+        w = [[0, 0, 0, 0] for _ in range(8)]
+        for t in (0, 1):
+            src = d[b + 32 * t:b + 32 * t + 32]
+            for y in range(8):
+                for x in range(8):
+                    p = (src[4 * y + (x >> 1)] >> (4 if not x & 1 else 0)) & 15
+                    bit = 15 - (8 * t + x)
+                    for k in range(4):
+                        if p >> k & 1:
+                            w[y][k] |= 1 << bit
+        out = bytearray()
+        for y in range(8):
+            for k in range(4):
+                out += w[y][k].to_bytes(2, 'big')
+        d[b:b + 64] = out
+    return bytes(d)
+
+
+def af_scan(rom):
+    r = bytes(rom)
+    k = r.find(_AF_CONV)
+    if k < 0:
+        return []
+    refs = {}
+    for m in _AF_CALL.finditer(r):
+        if int.from_bytes(m.group(4), 'big') != k:
+            continue
+        a = int.from_bytes(m.group(1), 'big')
+        if m.group(2):                       # таблиця лонгів, номер рівня — індекс
+            t = a
+            while t + 4 <= len(r):
+                o = int.from_bytes(r[t:t + 4], 'big')
+                if not (o + 18 <= len(r) and r[o:o + 3] == b'RNC'):
+                    break
+                refs.setdefault(o, []).append(t)
+                t += 4
+        elif a + 18 <= len(r) and r[a:a + 3] == b'RNC':
+            refs.setdefault(a, []).append(m.start() + 2)
+    out = []
+    for o in sorted(refs):
+        x = rnc_decompress(r, o)
+        if x and len(x[0]) > 0x80:
+            out.append([o, len(x[0]), x[1], 'afpl', {'refs': tuple(sorted(refs[o])), 'm': r[o + 3]}])
+    return out
+
+
+class AFFmt(Fmt):
+    """The Addams Family (MD): тайлсети в RNC; адреси — лонги в коді й таблиці, блок можна переносити."""
+    WARN_BIGGER = True
+    MD_LIMIT = True
+
+    def pointers(self, app, e):
+        return list(e[4]['refs'])
+
+    def pack_for(self, rom, e, data):
+        return pack(data, 'afpl', e[4])
+
+    def target_problem(self, dlg, tgt):
+        if tgt & 1:
+            return ('Блок має починатися з парної адреси.', True)
+        return None
+
+    def repoint(self, app, entry, target, ptrs):
+        k = 0
+        for p in entry[4]['refs']:
+            if p in ptrs:
+                app.rom[p:p + 4] = target.to_bytes(4, 'big')
+                k += 1
+        return k
+
+    def reprobe(self, app, e):
+        x = rnc_decompress(app.rom, e[0])
+        return [e[0], len(x[0]), x[1], 'afpl', e[4]] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        x = rnc_decompress(app.rom, target)
+        return [[target, len(x[0]), x[1], 'afpl', entry[4]]] if x else []
+
+
 
 def detect(rom, platform):
     r = bytes(rom)
+    if platform == 'md':
+        return r.find(_AF_CONV) >= 0
     if platform == 'snes':
         return _JP_SIG.search(r, 0, min(len(r), 0x80000)) is not None
     return platform == 'gb' and ((r.find(_OC_SIG, 0, 0x4000) >= 0 and r.find(_OC_SIG2, 0, 0x4000) >= 0)
@@ -821,6 +937,8 @@ def detect(rom, platform):
 
 
 def scan_tables(rom, platform):
+    if platform == 'md':
+        return af_scan(rom)
     if platform == 'snes':
         return jp_scan(rom)
     return oc_scan(rom) + hk_scan(rom) + rr_scan(rom) if platform == 'gb' else []
@@ -831,6 +949,9 @@ def scan_full(rom, platform, opt):
 
 
 def unpack(rom, e):
+    if e[3] == 'afpl':
+        x = rnc_decompress(bytes(rom), e[0])
+        return (af_p2c(x[0]), x[1]) if x else None
     if e[3] == 'rrrl':
         return rr_decode(rom, e[0])
     if e[3] == 'hkhf':
@@ -844,6 +965,9 @@ def unpack(rom, e):
 
 def pack(data, kind, meta):
     data = bytes(data)
+    if kind == 'afpl':
+        raw = af_c2p(data)
+        return rnc1_compress(raw) if (meta or {}).get('m') == 1 else rnc_compress(raw)
     if kind == 'jplz':
         return jp_encode(data)
     if kind == 'rrrl':
@@ -865,4 +989,4 @@ def probe_block(rom, off, kind, max_size, strict):
     return None
 
 
-BEHAVIORS = {'oclzw': OCFmt, 'jplz': JPFmt, 'hkhf': HKFmt, 'rrrl': RRFmt}
+BEHAVIORS = {'oclzw': OCFmt, 'jplz': JPFmt, 'hkhf': HKFmt, 'rrrl': RRFmt, 'afpl': AFFmt}
