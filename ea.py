@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """Плагін Rozpack. Electronic Arts: EA LZSS (Road Rash 3, Mega Drive) і той самий алгоритм у Shantae (GBC);
-LZSS 2 КБ і маска нулів (Desert Strike, Jungle Strike, Urban Strike, Mega Drive); EA LZSS у Desert Strike (SNES); у Urban Strike ще й тайли «зміни щодо
+LZSS 2 КБ і маска нулів (Desert Strike, Jungle Strike, Urban Strike, Mega Drive); EA LZSS у Desert Strike (SNES); байт-коди Jungle Strike (SNES); у Urban Strike ще й тайли «зміни щодо
 попереднього» та карти тайлів (PackBits слів і словник з бітовими індексами); EA Гаффман (Haunting Starring Polterguy)
 і логотип EA (LZSS із розміром LE); EA LZSS у молодших байтах слів (Road Rash).
 
@@ -16,7 +16,9 @@ FORMATS = {'ealz': 'EA LZSS', 'shlz': 'WayForward LZSS (GBC)', 'eads': 'EA LZSS 
            'eabm': 'EA карта (словник)', 'easn': 'EA LZSS (SNES)',
            'mjlz': 'EA LZ (Michael Jordan: Chaos in the Windy City)', 'mjhf': 'EA Гаффман, тайлсети (Michael Jordan)',
            'eahf': 'EA Гаффман (Haunting)', 'ealg': 'Логотип EA (LZSS)',
-           'ealw': 'EA LZSS у молодших байтах слів (Road Rash)', 'easy': 'EA LZSS з довжиною потоку (Syndicate)'}
+           'ealw': 'EA LZSS у молодших байтах слів (Road Rash)', 'easy': 'EA LZSS з довжиною потоку (Syndicate)',
+           'jslz': 'Jungle Strike (SNES): байт-коди з повторами й серіями',
+           'jsmd': 'Jungle Strike (SNES): тайли Mega Drive (показано як SNES 4bpp)'}
 
 
 # =====================================================================
@@ -2307,16 +2309,390 @@ class EASyFmt(Fmt):
         return [[target, len(x[0]), x[1], 'easy', entry[4]]] if x else []
 
 
+# =====================================================================
+#  Jungle Strike (SNES, LoROM): байт-коди з повторами й серіями. Байт op:
+#    00 — кінець; 01–3F — стільки байтів як є;
+#    40–4F — (op&15)+3 байтів арифметичною серією, що продовжує два останні байти;
+#    50–5F — (op&15)+2 слів серією, що продовжує два останні слова;
+#    60–6F — останній байт ще (op&15)+3 рази; 70–7F — останнє слово ще (op&15)+2 рази;
+#    80–BF — копія 3 байтів з відстані (op&3F)+3;
+#    C0–DF xx — копія ((op>>2)&7)+4 байтів з відстані ((op<<8|xx)&3FF)+3;
+#    E0–FF xx n — копія n+5 байтів з відстані ((op<<8|xx)&1FFF)+3.
+#  Розпаковувач у банку $A0 пише у WRAM через $2180. Записи завантаження по 10 байтів
+#  [адреса 3][WRAM 3][тип u16][VRAM u16] лежать списками: тип 0 — тайли SNES (DMA як є),
+#  $FFFF — тайли у форматі Mega Drive (4 біти на піксель, лівий піксель у старшому нібблі), гра
+#  перетворює їх у тайли SNES — Rozpack показує їх уже перетвореними; інші типи — палітри й дані.
+#  Блок читається в межах банку 32 КБ; адреси переписуються в записах (і в коді), тож блок можна переносити.
+# =====================================================================
+_JS_ENT = bytes.fromhex('e220c21086e385e5eb2901097e84e78c8121')
+_JS_C2P = bytes.fromhex('0a36910a36900a36810a3680')
+
+
+def js_decode(r, p, maxo=0x10000):
+    out = bytearray()
+    q = p
+    try:
+        while True:
+            op = r[q]
+            q += 1
+            if op == 0:
+                return bytes(out), q - p
+            if op < 0x40:
+                if q + op > len(r):
+                    return None
+                out += r[q:q + op]
+                q += op
+            elif op < 0x50:
+                if len(out) < 2:
+                    return None
+                a = out[-1]
+                dl = (out[-1] - out[-2]) & 0xFF
+                for _ in range((op & 15) + 3):
+                    a = (a + dl) & 0xFF
+                    out.append(a)
+            elif op < 0x60:
+                if len(out) < 4:
+                    return None
+                w1 = out[-2] | out[-1] << 8
+                dl = (w1 - (out[-4] | out[-3] << 8)) & 0xFFFF
+                a = w1
+                for _ in range((op & 15) + 2):
+                    a = (a + dl) & 0xFFFF
+                    out.append(a & 0xFF)
+                    out.append(a >> 8)
+            elif op < 0x70:
+                if not out:
+                    return None
+                out += bytes((out[-1],)) * ((op & 15) + 3)
+            elif op < 0x80:
+                if len(out) < 2:
+                    return None
+                out += bytes(out[-2:]) * ((op & 15) + 2)
+            else:
+                if op < 0xC0:
+                    d, ln = (op & 0x3F) + 3, 3
+                elif op < 0xE0:
+                    d, ln = ((op << 8 | r[q]) & 0x3FF) + 3, ((op >> 2) & 7) + 4
+                    q += 1
+                else:
+                    d, ln = ((op << 8 | r[q]) & 0x1FFF) + 3, r[q + 1] + 5
+                    q += 2
+                if d > len(out):
+                    return None
+                s = len(out) - d
+                for i in range(ln):
+                    out.append(out[s + i])
+            if len(out) > maxo:
+                return None
+    except IndexError:
+        return None
+
+
+def js_encode(data):
+    d = bytes(data)
+    n = len(d)
+    INF = 1 << 60
+    # найдовші збіги для трьох класів відстаней
+    m66 = [0] * n
+    m1k = [0] * n
+    m8k = [0] * n
+    d66 = [0] * n
+    d1k = [0] * n
+    d8k = [0] * n
+    head = {}
+    for i in range(n - 2):
+        k = d[i:i + 3]
+        lst = head.get(k)
+        if lst is None:
+            head[k] = [i]
+            continue
+        lim = min(260, n - i)
+        b3 = b11 = b260 = 0
+        for t in range(len(lst) - 1, max(-1, len(lst) - 1025), -1):
+            j = lst[t]
+            dist = i - j
+            if dist > 8194:
+                break
+            if dist < 3:
+                continue
+            ln = 3
+            while ln < lim and d[j + ln] == d[i + ln]:
+                ln += 1
+            if dist <= 66 and not b3:
+                b3 = 3
+                d66[i] = dist
+            if dist <= 1026 and ln > b11:
+                b11 = min(ln, 11)
+                d1k[i] = dist
+            if ln > b260:
+                b260 = ln
+                d8k[i] = dist
+                if ln == lim:
+                    break
+        m66[i], m1k[i], m8k[i] = b3, b11, b260
+        lst.append(i)
+    cost = [INF] * (n + 1)
+    ch = [None] * (n + 1)
+    cost[n] = 1
+    for i in range(n - 1, -1, -1):
+        best, bc = INF, None
+        for k in range(1, min(63, n - i) + 1):
+            c = 1 + k + cost[i + k]
+            if c < best:
+                best, bc = c, (1, k)
+        if i >= 1:
+            v = d[i - 1]
+            k = 0
+            while k < 18 and i + k < n and d[i + k] == v:
+                k += 1
+            for kk in range(3, k + 1):
+                c = 1 + cost[i + kk]
+                if c < best:
+                    best, bc = c, (0x60, kk)
+        if i >= 2:
+            dl = (d[i - 1] - d[i - 2]) & 0xFF
+            a = d[i - 1]
+            k = 0
+            while k < 18 and i + k < n:
+                a = (a + dl) & 0xFF
+                if d[i + k] != a:
+                    break
+                k += 1
+            for kk in range(3, k + 1):
+                c = 1 + cost[i + kk]
+                if c < best:
+                    best, bc = c, (0x40, kk)
+            w = d[i - 2:i]
+            k = 0
+            while k < 17 and i + 2 * k + 2 <= n and d[i + 2 * k:i + 2 * k + 2] == w:
+                k += 1
+            for kk in range(2, k + 1):
+                c = 1 + cost[i + 2 * kk]
+                if c < best:
+                    best, bc = c, (0x70, kk)
+        if i >= 4:
+            w1 = d[i - 2] | d[i - 1] << 8
+            dl = (w1 - (d[i - 4] | d[i - 3] << 8)) & 0xFFFF
+            a = w1
+            k = 0
+            while k < 17 and i + 2 * k + 2 <= n:
+                a = (a + dl) & 0xFFFF
+                if d[i + 2 * k] != a & 0xFF or d[i + 2 * k + 1] != a >> 8:
+                    break
+                k += 1
+            for kk in range(2, k + 1):
+                c = 1 + cost[i + 2 * kk]
+                if c < best:
+                    best, bc = c, (0x50, kk)
+        if i < n - 2:
+            if m66[i]:
+                c = 1 + cost[i + 3]
+                if c < best:
+                    best, bc = c, (0x80, 3)
+            for ln in range(4, m1k[i] + 1):
+                c = 2 + cost[i + ln]
+                if c < best:
+                    best, bc = c, (0xC0, ln)
+            for ln in range(5, m8k[i] + 1):
+                c = 3 + cost[i + ln]
+                if c < best:
+                    best, bc = c, (0xE0, ln)
+        cost[i], ch[i] = best, bc
+    out = bytearray()
+    i = 0
+    while i < n:
+        t, k = ch[i]
+        if t == 1:
+            out.append(k)
+            out += d[i:i + k]
+            i += k
+        elif t == 0x60 or t == 0x40:
+            out.append(t | (k - 3))
+            i += k
+        elif t == 0x70 or t == 0x50:
+            out.append(t | (k - 2))
+            i += 2 * k
+        elif t == 0x80:
+            out.append(0x80 | (d66[i] - 3))
+            i += 3
+        elif t == 0xC0:
+            v = d1k[i] - 3
+            out += bytes((0xC0 | (k - 4) << 2 | v >> 8, v & 0xFF))
+            i += k
+        else:
+            v = d8k[i] - 3
+            out += bytes((0xE0 | v >> 8, v & 0xFF, k - 5))
+            i += k
+    out.append(0)
+    return bytes(out)
+
+
+def js_c2p(d):
+    """Тайли Mega Drive (4 біти на піксель) → SNES 4bpp."""
+    out = bytearray(len(d) // 32 * 32)
+    for t in range(0, len(out), 32):
+        for y in range(8):
+            row = d[t + 4 * y:t + 4 * y + 4]
+            p = [0, 0, 0, 0]
+            for x in range(8):
+                v = (row[x >> 1] >> (4 if not x & 1 else 0)) & 15
+                for pl in range(4):
+                    if v >> pl & 1:
+                        p[pl] |= 0x80 >> x
+            out[t + 2 * y], out[t + 2 * y + 1], out[t + 16 + 2 * y], out[t + 17 + 2 * y] = p
+    return bytes(out) + bytes(d[len(out):])
+
+
+def js_p2c(d):
+    out = bytearray(len(d) // 32 * 32)
+    for t in range(0, len(out), 32):
+        for y in range(8):
+            p = (d[t + 2 * y], d[t + 2 * y + 1], d[t + 16 + 2 * y], d[t + 17 + 2 * y])
+            for x in range(8):
+                v = 0
+                for pl in range(4):
+                    if p[pl] & (0x80 >> x):
+                        v |= 1 << pl
+                out[t + 4 * y + (x >> 1)] |= v << (4 if not x & 1 else 0)
+    return bytes(out) + bytes(d[len(out):])
+
+
+def _js_lo(b, a):
+    return ((b & 0x7F) << 15) | (a & 0x7FFF)
+
+
+def _js_ok(r, p, cache):
+    if p not in cache:
+        x = js_decode(r, p) if p < len(r) else None
+        cache[p] = (len(x[0]), x[1]) if x and len(x[0]) >= 16 and (p & 0x7FFF) + x[1] <= 0x8000 else None
+    return cache[p]
+
+
+def js_scan(rom):
+    r = bytes(rom)
+    ent = r.find(_JS_ENT)
+    if ent < 0:
+        return []
+    jsl = bytes((0x22, (ent & 0x7FFF | 0x8000) & 0xFF, (ent & 0x7FFF | 0x8000) >> 8, 0x80 | ent >> 15))
+    n = len(r)
+    cache = {}
+    recs = {}
+    for i in range(n - 10):
+        b = r[i + 2]
+        a = r[i] | r[i + 1] << 8
+        if b < 0x80 or a < 0x8000 or r[i + 5] not in (0x7E, 0x7F):
+            continue
+        t = r[i + 6] | r[i + 7] << 8
+        if t and t < 0xFFF8:
+            continue
+        p = _js_lo(b, a)
+        if _js_ok(r, p, cache):
+            recs[i] = (p, t)
+    blocks = {}
+    for i, (p, t) in recs.items():
+        if i - 10 in recs or i + 10 in recs:          # записи лежать списками
+            b = blocks.setdefault(p, [set(), []])
+            b[0].add(t)
+            b[1].append(('rec', i))
+    for m in _re.finditer(rb'\xa9(.)[\x7e\x7f]\xa2(..)\xa0..' + _re.escape(jsl), r, _re.S):
+        b = m.group(1)[0]
+        a = m.group(2)[0] | m.group(2)[1] << 8
+        if b < 0x80 or a < 0x8000:
+            continue
+        p = _js_lo(b, a)
+        if not _js_ok(r, p, cache):
+            continue
+        tail = r[m.end():m.end() + 0x40]
+        if tail.find(_JS_C2P) < 0:
+            continue                    # дані для звукового процесора тощо — не графіка
+        bl = blocks.setdefault(p, [set(), []])
+        bl[0].add(0xFFFF)
+        bl[1].append(('imm', m.start() + 4, m.start() + 5, m.start() + 1))
+    out = []
+    for p in sorted(blocks):
+        ts, refs = blocks[p]
+        ln, cl = cache[p]
+        md = 0xFFFF in ts and not ln % 32
+        out.append([p, ln, cl, 'jsmd' if md else 'jslz', {'refs': tuple(refs)}])
+    return out
+
+
+class JSFmt(Fmt):
+    """Jungle Strike (SNES): адреси — у записах завантаження й у коді; блок у межах банку 32 КБ."""
+    WARN_BIGGER = True
+
+    def pointers(self, app, e):
+        return [x[1] for x in e[4]['refs']]
+
+    def dialog_pointers(self, dlg):
+        return [x[1] for x in dlg.entry[4]['refs']]
+
+    def bank_size(self, dlg):
+        return 0x8000
+
+    def pack_for(self, rom, e, data):
+        return pack(data, e[3], e[4])
+
+    def extra_warnings(self, dlg, d):
+        if len(d) != dlg.entry[1]:
+            return [('Розмір розпакованих даних (%d) не такий, як в оригіналу (%d): гра чекає стільки ж.'
+                     % (len(d), dlg.entry[1]), True)]
+        return []
+
+    def target_problem(self, dlg, tgt):
+        if tgt >= len(dlg.app.rom) or tgt >= 0x400000:
+            return ('Адреса за межами ROM.', True)
+        return None
+
+    def go_check(self, dlg, tgt, blob):
+        if (tgt & 0x7FFF) + len(blob) > 0x8000:
+            return ('Не поміщається в банк', 'Блок має вміститися в один банк 32 КБ (до зсуву 0x%X).'
+                    % ((tgt | 0x7FFF) + 1))
+        return None
+
+    def repoint(self, app, entry, target, ptrs):
+        a = 0x8000 | (target & 0x7FFF)
+        b = 0x80 | (target >> 15)
+        k = 0
+        for x in entry[4]['refs']:
+            if x[1] not in ptrs:
+                continue
+            if x[0] == 'rec':
+                app.rom[x[1]:x[1] + 3] = bytes((a & 0xFF, a >> 8, b))
+            else:
+                app.rom[x[1]] = a & 0xFF
+                app.rom[x[2]] = a >> 8
+                app.rom[x[3]] = b
+            k += 1
+        return k
+
+    def reprobe(self, app, e):
+        x = js_decode(bytes(app.rom), e[0])
+        return [e[0], len(x[0]), x[1], e[3], e[4]] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        x = js_decode(bytes(app.rom), target)
+        return [[target, len(x[0]), x[1], entry[3], entry[4]]] if x else []
+
+
+
 def scan_tables(rom, platform):
     if platform == 'md':
         return eads_scan(rom) + ea_us_scan(rom) + eahf_scan(rom) + ealg_scan(rom) + ealw_scan(rom) + easy_scan(rom)
     if platform == 'snes':
-        return easn_scan(rom) + mj_scan(rom)
+        return easn_scan(rom) + mj_scan(rom) + js_scan(rom)
     return shlz_scan(rom) if platform == 'gb' else []
 
 
 def unpack(rom, e):
     k = e[3]
+    if k in ('jslz', 'jsmd'):
+        x = js_decode(bytes(rom), e[0])
+        if not x:
+            return None
+        return (js_c2p(x[0]) if k == 'jsmd' else x[0]), x[1]
     if k == 'easy':
         x = easy_decode(rom, e[0])
         return (x[0], x[1]) if x else None
@@ -2356,6 +2732,8 @@ def unpack(rom, e):
 
 
 def pack(data, kind, meta):
+    if kind in ('jslz', 'jsmd'):
+        return js_encode(js_p2c(data) if kind == 'jsmd' else data)
     if kind == 'easy':
         return easy_pack(data)
     if kind == 'ealw':
@@ -2387,6 +2765,8 @@ def pack(data, kind, meta):
 
 
 def probe_block(rom, off, kind, max_size, strict):
+    if kind in ('jslz', 'jsmd'):
+        return None
     if kind == 'easn':
         r = easn_decompress(rom, off)
     elif kind == 'ealz':
@@ -2407,4 +2787,5 @@ def probe_block(rom, off, kind, max_size, strict):
 
 BEHAVIORS = {'ealz': EALZFmt, 'shlz': ShantaeFmt, 'eads': EADSFmt, 'eazm': EADSFmt, 'eadt': EADSFmt,
              'eapb': EAMapFmt, 'eabm': EAMapFmt, 'easn': EASnesFmt, 'mjlz': MJFmt, 'mjhf': MJHFFmt,
-             'eahf': EAHFFmt, 'ealg': EALogoFmt, 'ealw': EALWFmt, 'easy': EASyFmt}
+             'eahf': EAHFFmt, 'ealg': EALogoFmt, 'ealw': EALWFmt, 'easy': EASyFmt,
+             'jslz': JSFmt, 'jsmd': JSFmt}
