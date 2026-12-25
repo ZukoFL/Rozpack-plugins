@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
-"""Плагін Rozpack. Quintet: LZ з кільцем 256 байт (ActRaiser 2, Illusion of Gaia, SNES).
+"""Плагін Rozpack. Quintet: LZ з кільцем 256 байт (ActRaiser, ActRaiser 2, Illusion of Gaia, SNES).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 import bisect as _bisect
 
 API = 1
-NAME = 'Quintet (ActRaiser 2, Illusion of Gaia)'
+NAME = 'Quintet (ActRaiser, ActRaiser 2, Illusion of Gaia)'
 PLATFORMS = ('snes',)
 ORDER = 76
 FORMATS = {'qnlz': 'Quintet LZ (кільце 256 байт)'}
@@ -21,9 +21,12 @@ FORMATS = {'qnlz': 'Quintet LZ (кільце 256 байт)'}
 #  Таблиці з адресами блоків немає: адреси — у коді (LDX #адреса / STX $5A / LDA #банк / STA $5C)
 #  і в скриптах гри; блоки здебільшого лежать ланцюжками один за одним (інколи з 2 байтами розмірів
 #  картинки перед блоком). Rozpack знаходить їх так само.
+#  ActRaiser: частину блоків (графіка босів тощо) згадують лише скрипти рівнів — 3-байтовою адресою
+#  з банком без $C0; плагін дозбирає їх окремо.
 #  Блоки з адресою в коді можна переносити (Rozpack перепише код), решту — лише на місце оригіналу.
 # =====================================================================
 _SIG_RE = _re.compile(rb'\xa9\x20\x92(.)\xe6\1\xd0\xfa\xa9\xef\x85\1\xa9\x80\x85', _re.S)   # заповнення кільця $20, запис з $EF
+_FFRUN = b'\xff' * 24
 _IMM = _re.compile(rb'\xa2(..)\x86\x5a\xa9(.)\x00?\x85\x5c', _re.S)
 
 
@@ -237,15 +240,23 @@ def qn_scan(rom):
 
     def dec(p):
         if p not in D:
-            D[p] = qn_decode(r, p, 2, hdr) if (p + 2 < n and _quick(r, p)) else None
+            x = qn_decode(r, p, 2, hdr) if (p + 2 < n and _quick(r, p)) else None
+            # 24+ байтів $FF підряд у потоці — це заповнювач, а не стиснені дані (справжній потік
+            # закодував би такий повтор копією)
+            if x and _FFRUN in r[p:x[1]]:
+                x = None
+            D[p] = x
         return D[p]
 
     cand = set(imm)
     nbk = (n + 0xFFFF) >> 16
+    low = set()              # 3-байтові адреси з банком без $C0 (так блоки згадують скрипти рівнів ActRaiser)
     for o in range(n - 2):
         b = r[o + 2]
         if 0xC0 <= b < 0xC0 + nbk:
             cand.add((((b & 0x3F) << 16) | r[o + 1] << 8 | r[o]) + hdr)
+        elif b < nbk and r[o + 1] >= 0x10:
+            low.add(((b << 16) | r[o + 1] << 8 | r[o]) + hdr)
     cand |= set(range(hdr, n, 0x8000))
     blocks = {}
 
@@ -342,6 +353,32 @@ def qn_scan(rom):
         if p not in imm and (s < 64 or not chain and s % 32):
             continue
         res.append([p, s, c, 'qnlz', {'imm': tuple(imm.get(p, ()))}])
+    # дозбір: блоки, на які вказують лише скрипти (3-байтова адреса з банком без $C0). У них трохи
+    # частіше трапляються читання ще не записаного кільця, тож перевірка м'якша, але розпакований
+    # розмір — «тайловий» (≥ 256, кратний 32), і блок не перетинає вже знайдені
+    iv = sorted((e[0], e[0] + e[2]) for e in res)
+    st = [a for a, _b in iv]
+    for p in sorted(low):
+        if p + 2 >= n:
+            continue
+        k = _bisect.bisect_right(st, p) - 1
+        if k >= 0 and iv[k][1] > p:
+            continue
+        sz = r[p] | r[p + 1] << 8
+        if sz < 256 or sz % 32:
+            continue
+        x = qn_decode(r, p, 4, hdr)
+        if x and _FFRUN in r[p:x[1]]:
+            continue
+        if not x or len(x[0]) < 256 or len(x[0]) % 32 or x[1] - p >= len(x[0]):
+            continue
+        k2 = _bisect.bisect_left(st, p)
+        if k2 < len(st) and st[k2] < x[1]:
+            continue
+        res.append([p, len(x[0]), x[1] - p, 'qnlz', {'imm': ()}])
+        _bisect.insort(iv, (p, x[1]))
+        st = [a for a, _b in iv]
+    res.sort()
     return res
 
 
