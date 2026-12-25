@@ -1,15 +1,17 @@
 # -*- coding: utf-8 -*-
-"""Плагін Rozpack. Infogrames: заміна пар байтів (BPE) Asterix (SNES); RLE з кінця Asterix (GB).
+"""Плагін Rozpack. Infogrames: заміна пар байтів (BPE) Asterix (SNES); RLE з кінця Asterix (GB);
+RLE тайлів Fantasia (Mega Drive).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 from collections import Counter as _Counter
 
 API = 1
-NAME = 'Infogrames (Asterix, SNES і GB)'
-PLATFORMS = ('snes', 'gb')
+NAME = 'Infogrames (Asterix, SNES і GB; Fantasia, MD)'
+PLATFORMS = ('snes', 'gb', 'md')
 ORDER = 72
-FORMATS = {'igbp': 'Infogrames BPE (Asterix)', 'igrl': 'Infogrames RLE з кінця (Asterix, GB)'}
+FORMATS = {'igbp': 'Infogrames BPE (Asterix)', 'igrl': 'Infogrames RLE з кінця (Asterix, GB)',
+           'igft': 'Infogrames RLE тайлів (Fantasia, MD)'}
 
 
 # =====================================================================
@@ -505,25 +507,233 @@ class InfogramesGBFmt(Fmt):
         return []
 
 
+
+# =====================================================================
+#  Fantasia (Mega Drive): тайли по одному. Перед кожним — байт режиму: 0 — кінець; 2 — 32 байти як є;
+#  4 — пікселі по стовпчиках; інший (гра пише 3) — по рядках. Пікселі задано серіями: байт
+#  (довжина << 4) | колір, серії тривають, доки наступний байт < $10 (це вже режим наступного тайла).
+#  Блоки графіки рівнів: [кількість тайлів (слово)] + потік — гра тримає вказівники і на слово, і на
+#  потік. Блоки спрайтів: потік, кількість тайлів — у записі [... кількість (слово)][вказівник].
+#  Rozpack переписує вказівники й кількість тайлів, тож блок можна переносити.
+# =====================================================================
+_FZ_SIG = bytes.fromhex('1018670000b60c40000267000' + '0bc0c4000046700003c')
+
+
+def fz_decode(r, p, maxt=4096):
+    out = bytearray()
+    q = p
+    n = len(r)
+    while True:
+        if q >= n:
+            return None
+        m = r[q]
+        q += 1
+        if m == 0:
+            break
+        if m > 15:
+            return None
+        if m == 2:
+            if q + 32 > n:
+                return None
+            out += r[q:q + 32]
+            q += 32
+        else:
+            px = []
+            while True:
+                if q >= n:
+                    return None
+                b = r[q]
+                if not b >> 4:
+                    break
+                px += [b & 15] * (b >> 4)
+                q += 1
+                if len(px) > 64:
+                    return None
+            if len(px) != 64:
+                return None
+            t = bytearray(32)
+            if m == 4:
+                for i, c in enumerate(px):
+                    x, y = divmod(i, 8)
+                    t[y * 4 + x // 2] |= c << 4 if not x & 1 else c
+            else:
+                for i, c in enumerate(px):
+                    t[i // 2] |= c << 4 if not i & 1 else c
+            out += t
+        if len(out) > maxt * 32:
+            return None
+    return bytes(out), q - p
+
+
+def _fz_runs(px):
+    out = bytearray()
+    i = 0
+    while i < 64:
+        j = i
+        while j < 64 and j - i < 15 and px[j] == px[i]:
+            j += 1
+        out.append((j - i) << 4 | px[i])
+        i = j
+    return bytes(out)
+
+
+def fz_encode(data):
+    d = bytes(data)
+    out = bytearray()
+    for k in range(0, len(d) - len(d) % 32, 32):
+        t = d[k:k + 32]
+        row = [t[i // 2] >> 4 if not i & 1 else t[i // 2] & 15 for i in range(64)]
+        col = [row[y * 8 + x] for x in range(8) for y in range(8)]
+        a = b'\x03' + _fz_runs(row)
+        b = b'\x04' + _fz_runs(col)
+        c = b'\x02' + t
+        out += min((c, a, b), key=len)       # такий порядок при рівній довжині — як в оригіналі
+    return bytes(out) + b'\0'
+
+
+def fz_scan(rom):
+    r = bytes(rom)
+    if r.find(_FZ_SIG, 0, min(len(r), 0x40000)) < 0:
+        return []
+    # кандидати — усі довгі вказівники на потоки (запис спрайта або пара вказівників рівня)
+    res = {}
+    cache = {}
+
+    def dec(p):
+        if p not in cache:
+            cache[p] = fz_decode(r, p)
+        return cache[p]
+    n = len(r)
+    for q in range(0, n - 8, 2):
+        if r[q] or r[q + 1] >= 0x40:
+            continue
+        p = int.from_bytes(r[q:q + 4], 'big')
+        if not 0x200 <= p < n - 2:
+            continue
+        nxt = int.from_bytes(r[q + 4:q + 8], 'big')
+        if nxt == p - 2:
+            # рівень: [вказівник на потік][вказівник на слово кількості]
+            x = dec(p)
+            if not x or (r[p - 2] << 8 | r[p - 1]) != len(x[0]) // 32:
+                continue
+            e = res.setdefault(p - 2, ['lvl', x, [], []])
+            if e[0] == 'lvl':
+                e[2].append((q, 2))
+                e[2].append((q + 4, 0))
+        elif q >= 2:
+            cnt = r[q - 2] << 8 | r[q - 1]
+            if not cnt:
+                continue
+            x = dec(p)
+            if not x or cnt != len(x[0]) // 32:
+                continue
+            e = res.setdefault(p, ['spr', x, [], []])
+            if e[0] == 'spr':
+                e[2].append((q, 0))
+                e[3].append(q - 2)
+    out = []
+    for o in sorted(res):
+        kind, (d, cl), refs, cnts = res[o]
+        lvl = kind == 'lvl'
+        out.append([o, len(d), cl + (2 if lvl else 0), 'igft',
+                    {'lvl': lvl, 'refs': tuple(refs), 'cnt': tuple(cnts)}])
+    # прибираємо перекриття (вкладені потоки — хибні збіги)
+    keep = []
+    end = -1
+    for e in out:
+        if e[0] >= end:
+            keep.append(e)
+            end = e[0] + e[2]
+    return keep
+
+
+def fz_unpack(rom, e):
+    off = e[0] + (2 if e[4]['lvl'] else 0)
+    x = fz_decode(bytes(rom), off)
+    if not x:
+        return None
+    return x[0], x[1] + (2 if e[4]['lvl'] else 0)
+
+
+def fz_pack(data, meta):
+    z = fz_encode(data)
+    if meta.get('lvl'):
+        z = (len(data) // 32).to_bytes(2, 'big') + z
+    return z
+
+
+class FantasiaFmt(Fmt):
+    """Fantasia (MD): вказівники на блок — у записах гри; блок можна переносити."""
+    MD_LIMIT = True
+    WARN_BIGGER = True
+
+    def pointers(self, app, e):
+        return [q for q, _d in e[4]['refs']]
+
+    def pack_for(self, rom, e, data):
+        return fz_pack(data, e[4])
+
+    def extra_warnings(self, dlg, d):
+        w = []
+        if len(d) % 32:
+            w.append(('Розмір має бути кратним 32 байтам (цілі тайли).', True))
+        if len(d) != dlg.entry[1]:
+            w.append(('Кількість тайлів змінилась (%d → %d): Rozpack оновить її в записах гри, але місця у '
+                      'відеопам\'яті може не вистачити.' % (dlg.entry[1] // 32, len(d) // 32), False))
+        return w
+
+    def repoint(self, app, entry, target, ptrs):
+        k = 0
+        for q, dl in entry[4]['refs']:
+            if q in ptrs:
+                app.rom[q:q + 4] = (target + dl).to_bytes(4, 'big')
+                k += 1
+        return k
+
+    def update_tables(self, app, entry, blob, data_len):
+        for q in entry[4]['cnt']:
+            app.rom[q:q + 2] = (data_len // 32).to_bytes(2, 'big')
+
+    def _probe(self, rom, e, off):
+        x = fz_unpack(rom, [off, 0, 0, 'igft', e[4]])
+        return [off, len(x[0]), x[1], 'igft', e[4]] if x else None
+
+    def reprobe(self, app, e):
+        return self._probe(app.rom, e, e[0])
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        x = self._probe(app.rom, entry, target)
+        return [x] if x else []
+
 def detect(rom, platform):
+    if platform == 'md':
+        return bytes(rom).find(_FZ_SIG, 0, min(len(rom), 0x40000)) >= 0
     if platform == 'gb':
         return _IR_SIG.search(bytes(rom), 0, 0x4000) is not None
     return platform == 'snes' and _IG_SIG.search(bytes(rom)) is not None
 
 
 def scan_tables(rom, platform):
+    if platform == 'md':
+        return fz_scan(rom)
     if platform == 'gb':
         return ir_scan(rom)
     return ig_scan(rom) if platform == 'snes' else []
 
 
 def unpack(rom, e):
+    if e[3] == 'igft':
+        return fz_unpack(rom, e)
     if e[3] == 'igrl':
         return ir_decode(rom, e[0])
     return ig_decode(rom, e[0])
 
 
 def pack(data, kind, meta):
+    if kind == 'igft':
+        return fz_pack(data, meta)
     if kind == 'igrl':
         return ir_encode(data)
     # перші 2 байти блоку розпаковувач пропускає — зберігаємо оригінальні
@@ -532,8 +742,10 @@ def pack(data, kind, meta):
 
 
 def probe_block(rom, off, kind, max_size, strict):
+    if kind == 'igft':
+        return None
     x = ir_decode(rom, off) if kind == 'igrl' else ig_decode(rom, off)
     return (len(x[0]), x[1]) if x else None
 
 
-BEHAVIORS = {'igbp': InfogramesFmt, 'igrl': InfogramesGBFmt}
+BEHAVIORS = {'igbp': InfogramesFmt, 'igrl': InfogramesGBFmt, 'igft': FantasiaFmt}
