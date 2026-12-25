@@ -226,7 +226,8 @@
   arcsys.py        Arc System Works, тайли (Battletoads, MD)
   ancient.py       Ancient LZ, байтовий і бітовий (Beyond Oasis, MD); байтовий — Streets of Rage 2 (MD)
   alexandria.py    Alexandria LZ (Demolition Man, MD); RLE графіки рівнів Demolition Man (SNES)
-  adrenalin.py     Adrenalin LZSS (Doom Troopers, MD)
+  adrenalin.py     Adrenalin LZSS (Doom Troopers, MD); Doom Troopers (SNES): LZSS з байтом прапорців
+                   (173 блоки; лише заміна на місці)
   taito.py         Taito LZ (The Flintstones, MD), LZ The Treasure of Sierra Madrock (SNES),
                    The Flintstones: King Rock Treasure Island (GB: тайли з XOR-різницею площин),
                    Chase H.Q. II (MD: тайли «нулі + XOR рядків»; більшість можна переносити)
