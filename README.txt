@@ -183,6 +183,8 @@
                    Advance Guardian Heroes (143 блоки), Astro Boy: Omega Factor (707 блоків: спрайти, фони, заставки);
                    блоки можна переносити (вказівник і довжина переписуються), фони з таблицею шматків — лише на місці
   interplay.py     Rock n' Roll Racing, Boogerman (MD); Rock n' Roll Racing, Boogerman (SNES)
+                   Out of This World (SNES): LZSS — 20 блоків (тайли заставки й меню, дані рушія); можна переносити
+                   в межах банку 32 КБ (Rozpack перепише адресу в коді чи таблиці ресурсів)
   westwood.py      Westwood LCW: Dune (MD), The Lion King (SNES)
   ea.py            EA LZSS (Road Rash 3) і той самий алгоритм у Shantae (GBC); Desert Strike, Jungle Strike і Urban Strike (MD):
                    LZSS 2 КБ, маска нулів (кадри спрайтів), тайли «зміни щодо попереднього», карти тайлів
