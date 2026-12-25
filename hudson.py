@@ -6,7 +6,7 @@
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Hudson Soft (Pokémon Trading Card Game 1–2, Felix the Cat, Bomberman GB 3, Super Bomberman, Super Bomberman 3, Super Bomberman 5, Super Adventure Island II, Bonk\'s Adventure, Bonk\'s Revenge, DoReMi Fantasy, An American Tail: Fievel Goes West)'
+NAME = 'Hudson Soft (Pokémon Trading Card Game 1–2, Felix the Cat, Bomberman GB 3, Super Bomberman, Super Bomberman 3, Super Bomberman 5, Super Adventure Island II, Bonk\'s Adventure, Bonk\'s Revenge, DoReMi Fantasy, An American Tail: Fievel Goes West, Super Adventure Island)'
 PLATFORMS = ('gb', 'snes')
 ORDER = 82
 FORMATS = {'tcgmap': 'Hudson LZ: карта тайлів',
@@ -21,7 +21,9 @@ FORMATS = {'tcgmap': 'Hudson LZ: карта тайлів',
            'sbtm': 'Hudson: тайли групами з масками, з маркером (Super Bomberman)',
            'sbch': 'Hudson: карти екранів (Super Bomberman 3)',
            'hdrm': 'Hudson LZSS, кільце 256 байт (DoReMi Fantasy)',
-           'hprl': 'Hudson: RLE тайлів по площинах (An American Tail: Fievel Goes West)'}
+           'hprl': 'Hudson: RLE тайлів по площинах (An American Tail: Fievel Goes West)',
+           'saiu': 'Hudson: тайли групами з масками (Super Adventure Island)',
+           'saim': 'Hudson: тайли групами з масками, з маркером (Super Adventure Island)'}
 
 
 # =====================================================================
@@ -1667,6 +1669,211 @@ class SbtFmt(Fmt):
 
 
 # =====================================================================
+#  Super Adventure Island (SNES, LoROM): той самий формат, що 'sbtu' Super Bomberman (групи по 8 байтів
+#  з маскою, блок = 1 КБ тайлів), інший розпаковувач. Списки по 3 байти [адреса lo hi][банк] (LoROM),
+#  блоки йдуть поспіль (сусідній вказівник = кінець блоку). Блок читається в межах банку 32 КБ.
+#  'saim' — як 'sbtm' (парні байти до маркера 81 AA 00, потім непарні), але прохід закінчується й на
+#  4096 байтах без маркера; розмір розпакованого не змінюється.
+# =====================================================================
+_SAI_DEC = bytes.fromhex('a9108546a90885446442b900008543c80643b004a542')
+
+
+def sai_scan(rom):
+    r = bytes(rom)
+    if snes_is_hirom(r) or r.find(_SAI_DEC) < 0:
+        return []
+    n = len(r)
+
+    def at(p):
+        if 0 <= p < n - 2:
+            a = r[p] | r[p + 1] << 8
+            b = r[p + 2]
+            if a >= 0x8000 and (b & 0x7F) < 0x7E:
+                o = ((b & 0x7F) << 15) | (a & 0x7FFF)
+                if o < n:
+                    return o
+        return None
+    ptr = {}
+    for p in range(n - 2):
+        o = at(p)
+        if o is not None:
+            ptr.setdefault(o, []).append(p)
+    ends = {}
+    for o in ptr:
+        x = sbt_unit_decode(r, o)
+        if x and (o & 0x7FFF) + x[1] <= 0x8000:
+            ends[o] = o + x[1]
+    units = {}
+    for o, q in ends.items():
+        for p in ptr[o]:
+            if at(p + 3) == q and q in ends:
+                units.setdefault(o, set()).add(p)
+                units.setdefault(q, set()).add(p + 3)
+    # (сусідні записи списків без щільного ланцюжка не беремо: серед них трапляються код і таблиці)
+    res = {}
+    cov = []
+    # описи рівнів: записи по $6A байтів, у кожному 7 вказівників підряд на блоки 'saim' (повні блоки
+    # по 8 КБ маркера не мають, тож беремо лише вказівники з таких серій записів)
+    def mdec(o):
+        try:
+            a, q, ma = _sai_pass(r, o)
+            b, q, mb = _sai_pass(r, q)
+        except IndexError:
+            return None
+        return (len(a), q - o) if a and len(a) == len(b) and (o & 0x7FFF) + q - o <= 0x8000 else None
+
+    def rec_ok(t):
+        return all(at(t + 3 * j) is not None for j in range(7))
+    lvl = {}
+    p = 0
+    while p < n - 0x6A * 4:
+        if rec_ok(p) and rec_ok(p + 0x6A) and rec_ok(p + 0xD4) and rec_ok(p + 0x13E):
+            t = p
+            sl = []
+            while t + 21 <= n and rec_ok(t) and all(mdec(at(t + 3 * j)) for j in range(7)):
+                sl.append(t)
+                t += 0x6A
+            if len(sl) >= 4:
+                for t in sl:
+                    for j in range(7):
+                        lvl.setdefault(at(t + 3 * j), []).append(t + 3 * j)
+                p = t
+                continue
+        p += 1
+    for o in sorted(lvl):
+        x = sai_mark_decode(r, o, False)
+        if x and not any(s_ < o + x[1] and o < e_ for s_, e_ in cov):
+            res[o] = [o, len(x[0]), x[1], 'saim', {'refs': sorted(lvl[o]), 'n': len(x[0])}]
+            cov.append((o, o + x[1]))
+    marks = []
+    import bisect
+    mk = [m.start() for m in _re.finditer(rb'\x81\xaa', r)]
+    for o, ps in ptr.items():
+        k = bisect.bisect_left(mk, o)
+        if k >= len(mk) or mk[k] - o > 0x1300:
+            continue                       # маркер має бути не далі, ніж займає один прохід
+        x = sai_mark_decode(r, o)
+        if x and len(x[0]) >= 128 and (o & 0x7FFF) + x[1] <= 0x8000:
+            marks.append((o, x, ps))
+    marks.sort(key=lambda t: (-len(t[2]), t[0]))
+    for o, x, ps in marks:
+        if any(s_ < o + x[1] and o < e_ for s_, e_ in cov):
+            continue
+        res[o] = [o, len(x[0]), x[1], 'saim', {'refs': sorted(ps), 'n': len(x[0])}]
+        cov.append((o, o + x[1]))
+    for o in sorted(units):
+        if any(s_ < ends[o] and o < e_ for s_, e_ in cov):
+            continue
+        x = sbt_unit_decode(r, o)
+        res[o] = [o, len(x[0]), x[1], 'saiu', {'refs': sorted(units[o])}]
+        cov.append((o, o + x[1]))
+    # інші вказівники на ті самі блоки в списках (поруч із вказівником на інший знайдений блок)
+    import bisect as _bs
+    spans = sorted((o, o + e[2]) for o, e in res.items())
+    starts = [a for a, _b in spans]
+
+    def inside(p):
+        k = _bs.bisect_right(starts, p + 2) - 1
+        return k >= 0 and spans[k][0] <= p + 2 and p < spans[k][1]
+    for o, e in res.items():
+        refs = set(e[4]['refs'])
+        for p in ptr.get(o, ()):
+            if p not in refs and (at(p - 3) in res or at(p + 3) in res) and not inside(p):
+                refs.add(p)
+        e[4]['refs'] = sorted(refs)
+    return [res[o] for o in sorted(res)]
+
+
+def _sai_pass(r, q):
+    out = []
+    while len(out) < 0x1000:
+        m = r[q]
+        q += 1
+        if m == 0x81 and r[q] == 0xAA:
+            return out, q + 2, True
+        prev = 0
+        for _k in range(8):
+            if m & 0x80:
+                prev = r[q]
+                q += 1
+            out.append(prev)
+            m = (m << 1) & 0xFF
+    return out, q, False
+
+
+def sai_mark_decode(r, o, need_mark=True):
+    """'saim': як 'sbtm', але прохід закінчується й без маркера на 4096 байтах."""
+    try:
+        a, q, ma = _sai_pass(r, o)
+        b, q, mb = _sai_pass(r, q)
+        if len(a) != len(b) or not a or (need_mark and not (ma or mb)):
+            return None
+        buf = bytearray(2 * len(a))
+        buf[0::2] = bytes(a)
+        buf[1::2] = bytes(b)
+        return bytes(buf), q - o
+    except IndexError:
+        return None
+
+
+def sai_mark_encode(data, meta):
+    d = bytes(data)
+    n = (meta or {}).get('n')
+    if n is not None and len(d) != n:
+        raise ValueError('Розмір даних має лишитися %d байтів (межу задає код гри).' % n)
+    if not d or len(d) % 16:
+        raise ValueError('Розмір даних має бути кратний 16 байтам.')
+    out = bytearray()
+    for half in (0, 1):
+        out += _sbt_enc_groups(list(d[half::2]), True)
+        if len(d) // 2 < 0x1000:
+            out += b'\x81\xaa\x00'           # маркер: гра пропускає ще один байт після AA
+    return bytes(out)
+
+
+class SaiFmt(SbtFmt):
+    """Super Adventure Island: адреси — у списках (LoROM); блок можна переносити в межах банку 32 КБ."""
+
+    def bank_size(self, dlg):
+        return 0x8000
+
+    def pack_for(self, rom, e, data):
+        return pack(data, e[3], e[4])
+
+    def target_problem(self, dlg, tgt):
+        if tgt >= len(dlg.app.rom) or tgt >= 0x3F0000:
+            return ('Адреса за межами ROM.', True)
+        return None
+
+    def go_check(self, dlg, tgt, blob):
+        if (tgt & 0x7FFF) + len(blob) > 0x8000:
+            return ('Не поміщається в банк', 'Блок має вміститися в один банк 32 КБ (до зсуву 0x%X).'
+                    % ((tgt | 0x7FFF) + 1))
+        return None
+
+    def repoint(self, app, entry, target, ptrs):
+        a = 0x8000 | (target & 0x7FFF)
+        k = 0
+        for p in (entry[4] or {}).get('refs', ()):
+            if p in ptrs:
+                b = (app.rom[p + 2] & 0x80) | (target >> 15)
+                app.rom[p:p + 3] = bytes((a & 0xFF, a >> 8, b))
+                k += 1
+        return k
+
+    def reprobe(self, app, e):
+        x = sbt_unit_decode(app.rom, e[0]) if e[3] == 'saiu' else sai_mark_decode(app.rom, e[0], False)
+        return [e[0], len(x[0]), x[1], e[3], e[4]] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        x = sbt_unit_decode(app.rom, target) if entry[3] == 'saiu' else sai_mark_decode(app.rom, target, False)
+        return [[target, len(x[0]), x[1], entry[3], entry[4]]] if x else []
+
+
+
+# =====================================================================
 #  Bonk's Adventure (GB): тайли блоками по 256 байтів; у кожному блоці дві площини по 128 байтів
 #  (гра пише через байт). Площина — команди c: 0 — кінець площини; c & $3F — кількість n,
 #  c & $C0: 00 — n байтів як є, 40 — n нулів, 80 — n байтів $FF, C0 — наступний байт n разів.
@@ -2611,14 +2818,15 @@ def detect(rom, platform):
     r = bytes(rom)
     if platform == 'snes':
         return (_SB_GET.search(r, 0, 0x10000) is not None or _HS_DEC.search(r) is not None or _SBT_DEC.search(r) is not None
-                or r.find(_DM_GET, 0, 0x20200) >= 0 or r.find(_FV_SUB) >= 0)
+                or r.find(_DM_GET, 0, 0x20200) >= 0 or r.find(_FV_SUB) >= 0
+                or r.find(_SAI_DEC) >= 0)
     return platform == 'gb' and (_map_table(r) is not None or r.find(_SGB_SIG) >= 0 or r.find(_FX_SIG) >= 0
                                  or _BK_TAB.search(r, 0, 0x4000) is not None or r.find(_BM_DEC, 0, 0x4000) >= 0)
 
 
 def scan_tables(rom, platform):
     if platform == 'snes':
-        return (sb_scan(rom) or sb3_scan(rom)) + hs_scan(rom) + sbt_scan(rom) + dm_scan(rom) + fv_scan(rom)
+        return (sb_scan(rom) or sb3_scan(rom)) + hs_scan(rom) + sbt_scan(rom) + dm_scan(rom) + fv_scan(rom) + sai_scan(rom)
     if platform != 'gb':
         return []
     fx = fx_scan(rom)
@@ -2636,6 +2844,10 @@ def _size_of(rom, e):
 
 
 def unpack(rom, e):
+    if e[3] == 'saiu':
+        return sbt_unit_decode(rom, e[0])
+    if e[3] == 'saim':
+        return sai_mark_decode(rom, e[0], False)
     if e[3] == 'hprl':
         x = fv_decode(bytes(rom), e[0], e[4]['np'])
         return (x[0], x[1] - e[0]) if x else None
@@ -2663,6 +2875,10 @@ def unpack(rom, e):
 
 
 def pack(data, kind, meta):
+    if kind == 'saiu':
+        return sbt_unit_encode(data)
+    if kind == 'saim':
+        return sai_mark_encode(data, meta)
     if kind == 'hprl':
         return fv_encode(data, (meta or {}).get('np', 4))
     if kind == 'hdrm':
@@ -2694,6 +2910,8 @@ def pack(data, kind, meta):
 
 
 def probe_block(rom, off, kind, max_size, strict):
+    if kind in ('saiu', 'saim'):
+        return None
     if kind == 'hprl':
         return None
     if kind == 'hdrm':
@@ -2719,4 +2937,4 @@ def probe_block(rom, off, kind, max_size, strict):
     return (n, r[1] - off) if r else None
 
 
-BEHAVIORS = {'tcgmap': TcgFmt, 'tcgprm': TcgFmt, 'tcgsgb': TcgFmt, 'fxtl': FxFmt, 'sbrl': SbFmt, 'hslz': HsFmt, 'sbtu': SbtFmt, 'sbtm': SbtFmt, 'sbch': SbchFmt, 'bkrl': BkFmt, 'bkmk': BmFmt, 'hdrm': DmFmt, 'hprl': FvFmt}
+BEHAVIORS = {'tcgmap': TcgFmt, 'tcgprm': TcgFmt, 'tcgsgb': TcgFmt, 'fxtl': FxFmt, 'sbrl': SbFmt, 'hslz': HsFmt, 'sbtu': SbtFmt, 'sbtm': SbtFmt, 'sbch': SbchFmt, 'bkrl': BkFmt, 'bkmk': BmFmt, 'hdrm': DmFmt, 'hprl': FvFmt, 'saiu': SaiFmt, 'saim': SaiFmt}

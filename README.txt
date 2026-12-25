@@ -304,6 +304,8 @@
                    адресою в коді чи таблицях (228) можна переносити
                    An American Tail: Fievel Goes West (SNES): RLE тайлів по площинах (55 блоків, 4bpp і 2bpp);
                    можна переносити — Rozpack перепише адресу в таблиці рівнів і в коді гри
+                   Super Adventure Island (SNES): тайли групами з масками, як у Super Bomberman — 302 блоки (блоки по 1 КБ
+                   зі списків і блоки тайлсетів з описів рівнів); можна переносити в межах банку 32 КБ
   prince_of_persia.py  Prince of Persia (GB і GBC): тайли й спрайти (повтор рядків), розкладки рівнів (RLE)
                    Prince of Persia (SNES): кадри спрайтів (маски рядків) і тайли рівнів (команди тайлів)
   vicarious.py     Vicarious Visions (раніше ще spiderman_gba.py і crash_gba.py — старі файли видаліть):
