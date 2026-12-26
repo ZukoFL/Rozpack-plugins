@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """Плагін Rozpack. BlueSky Software: LZSS Desert Demolition, Ren & Stimpy: Stimpy's Invention,
-Ariel – The Little Mermaid (Mega Drive).
+Ariel – The Little Mermaid, Shadowrun (Mega Drive).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
@@ -16,7 +16,7 @@ FORMATS = {'bslz': 'BlueSky LZSS', 'bsok': 'BlueSky LZSS (Ariel)'}
 #  Блок: [u16 BE розмір − 1] + прапорці (байт на 8 кроків, старшим бітом уперед; 0 — байт
 #  як є, 1 — команда). Команда c: біт 7 = 0 — наступний байт (c & $7F) + 3 рази; біт 7 = 1 —
 #  повтор: відстань = (наступний байт << 3 | (c >> 4) & 7) & $7FF (1–2047), довжина (c & $F) + 3.
-#  Адреси: у скриптах [00 00 обробник][адреса], у коді (LEA #адреса,A3 / JSR розпаковувача)
+#  Адреси: у скриптах [00 00 обробник][адреса], у коді (LEA адреса,A3 чи MOVEA.L #адреса,A3 / JSR розпаковувача)
 #  і в списках вказівників на [к-сть тайлів][0000] + блок; також 32-бітні вказівники на блоки з цілою
 #  кількістю тайлів (Ren & Stimpy).
 # =====================================================================
@@ -154,15 +154,16 @@ def bs_scan(rom):
     # виклики розпаковувача: JSR adr.L
     jsrs = []
     for a in decs:
-        pat = b'\x4e\xb9' + struct.pack('>I', a)
-        i = r.find(pat)
-        while i >= 0:
-            jsrs.append(i)
-            i = r.find(pat, i + 1)
-    # LEA #адреса,A3 перед викликом
+        for op in (b'\x4e\xb9', b'\x4e\xf9'):          # JSR або JMP
+            pat = op + struct.pack('>I', a)
+            i = r.find(pat)
+            while i >= 0:
+                jsrs.append(i)
+                i = r.find(pat, i + 1)
+    # LEA адреса,A3 або MOVEA.L #адреса,A3 (Shadowrun) перед викликом
     for j in jsrs:
         for k in range(j - 24, j, 2):
-            if k >= 0 and r[k:k + 2] == b'\x47\xf9':
+            if k >= 0 and r[k:k + 2] in (b'\x47\xf9', b'\x26\x7c'):
                 p = _u32(r, k + 2)
                 if p < n and bs_decode(r, p):
                     add(p, 'b', k + 2)
@@ -199,8 +200,10 @@ def bs_scan(rom):
         if cache[p]:
             add(p, 'h', i)
     # 32-бітні вказівники на блоки з тайлами (Ren & Stimpy: виклики через BSR, адреси в таблицях об'єктів):
-    # лише потоки, що дають ціле число тайлів і коротші за розпаковане; лише якщо інші способи нічого не дали
-    for i in (range(0, n - 4, 2) if not blocks else ()):
+    # лише потоки, що дають ціле число тайлів і коротші за розпаковане; якщо інші способи нічого не дали
+    # або дали лише виклики з коду (Shadowrun: і те, і те)
+    only_code = all(k == 'b' for k, _r in blocks.values()) and len(blocks) < 32
+    for i in (range(0, n - 4, 2) if not blocks or only_code else ()):
         p = _u32(r, i)
         if p < 0x200 or p >= n - 4 or p & 1:
             continue
@@ -213,6 +216,8 @@ def bs_scan(rom):
             x = bs_decode(r, p, 0x10000)
             cache[k] = bool(x) and len(x[0]) >= 32 and not len(x[0]) & 31 and x[1] < len(x[0])
         # вказівник має стояти в таблиці вказівників (поруч інші адреси ROM), а не випадково в коді чи даних
+        if only_code and blocks and p < 0x40000 and cache[k] and len(bs_decode(r, p, 0x10000)[0]) < 512:
+            continue        # дрібні «блоки» серед коду — хибні збіги
         if cache[k] and sum(1 for j in range(-3, 4) if 0x200 <= _u32(r, i + 4 * j) < n) >= 5:
             add(p, 'b', i)
     res = []
@@ -246,6 +251,11 @@ class BSFmt(Fmt):
             return ('Блок має починатися з парної адреси.', True)
         if tgt != dlg.entry[0] and not dlg.entry[4]['refs']:
             return ('Вказівника на блок не знайдено: замінити можна лише на тому ж місці.', True)
+        rom = dlg.app.rom
+        if rom[0x1B0:0x1B2] == b'RA':           # у картриджі є SRAM (збереження) — вище неї ROM не читається
+            sram = int.from_bytes(rom[0x1B4:0x1B8], 'big') & ~1
+            if 0x200 < sram and tgt + len(dlg.blob()) > sram:
+                return ('З адреси %s у грі — пам\'ять збережень: блок має закінчуватися раніше.' % hx(sram), True)
         return None
 
     def repoint(self, app, entry, target, ptrs):
