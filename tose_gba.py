@@ -1,12 +1,13 @@
 """Плагін Rozpack. GBA: стиснення Tose з заголовком $70 (Harvest Moon: Friends of Mineral Town,
-Final Fantasy I & II: Dawn of Souls, Final Fantasy IV Advance, Final Fantasy V Advance).
+Final Fantasy I & II: Dawn of Souls, Final Fantasy IV Advance, Final Fantasy V Advance,
+Dragon Quest Monsters: Caravan Heart).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 import heapq
 
 API = 1
-NAME = 'GBA: Tose, стиснення $70 (Harvest Moon FoMT, Final Fantasy I & II / IV / V Advance)'
+NAME = 'GBA: Tose, стиснення $70 (Harvest Moon FoMT, Final Fantasy I & II / IV / V Advance, DQM Caravan Heart)'
 PLATFORMS = ('gba',)
 ORDER = 80
 FORMATS = {'tose70': 'Tose: LZ + Хаффман + дельта-фільтри (заголовок $70)'}
@@ -25,7 +26,8 @@ FORMATS = {'tose70': 'Tose: LZ + Хаффман + дельта-фільтри (�
 #  оригіналу. Блок можна переносити — вказівники звичайні. Плагін вмикається за кодом розпаковувача.
 # =====================================================================
 
-_SIG = bytes.fromhex('10c8240a10b4a046023988440022131c082400f0a8f83c60')   # початок розпаковувача
+# початок розпаковувача; байт зміщення виклику різниться між іграми (Dragon Quest Monsters: Caravan Heart — A6)
+_SIG = _re.compile(_re.escape(bytes.fromhex('10c8240a10b4a046023988440022131c082400f0')) + b'.' + _re.escape(bytes.fromhex('f83c60')), _re.S)
 
 # ---- розпакування ----
 class BR:
@@ -571,7 +573,7 @@ def t70_scan(rom):
 
 
 def detect(rom, platform):
-    return platform == 'gba' and _SIG in bytes(rom)
+    return platform == 'gba' and _SIG.search(bytes(rom)) is not None
 
 
 def scan_tables(rom, platform):

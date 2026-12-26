@@ -99,8 +99,9 @@
                    меню; блоки можна переносити
   tose_gba.py      Стиснення Tose із заголовком $70 (GBA): Harvest Moon: Friends of Mineral Town (графіка фонів,
                    карти, палітри — 353 блоки), Final Fantasy I & II: Dawn of Souls, Final Fantasy IV Advance,
-                   Final Fantasy V Advance (частина графіки й даних поряд зі звичайним LZ77); LZ + Хаффман +
-                   дельта-фільтри; блоки можна переносити
+                   Final Fantasy V Advance (частина графіки й даних поряд зі звичайним LZ77), Dragon Quest
+                   Monsters: Caravan Heart (996 блоків: графіка, карти); LZ + Хаффман + дельта-фільтри;
+                   блоки можна переносити
   sabafs_gba.py    Mazes of Fate (GBA): файлова система SABAfs!! — файли *.blz (анімації чарів) і *.sfz (обличчя
                    в діалогах), стиснені LZ77 (624); файл можна переносити, зсув і розмір у каталозі
                    оновлюються, ім'я файлу видно в описі блоку
