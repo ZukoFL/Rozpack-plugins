@@ -1,14 +1,16 @@
 # -*- coding: utf-8 -*-
-"""Плагін Rozpack. Technos Japan: словник + повтори (Super Double Dragon, SNES); LZ77 (Kunio-tachi no Banka, SNES).
+"""Плагін Rozpack. Technos Japan: словник + повтори (Super Double Dragon, SNES); LZ77 (Kunio-tachi no Banka, SNES);
+тайли з масками (Nekketsu Koukou Dodgeball-bu: Soccer Hen MD).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Technos Japan (Super Double Dragon, Kunio-tachi no Banka)'
-PLATFORMS = ('snes',)
+NAME = 'Technos Japan (Super Double Dragon, Kunio-tachi no Banka, Soccer Hen MD)'
+PLATFORMS = ('snes', 'md')
 ORDER = 75
-FORMATS = {'tcdd': 'Technos dictionary + repeats (SNES)', 'tckn': 'Technos LZ77 (Kunio-tachi no Banka)'}
+FORMATS = {'tcdd': 'Technos dictionary + repeats (SNES)', 'tckn': 'Technos LZ77 (Kunio-tachi no Banka)',
+           'tcsc': 'Technos тайли з масками (Soccer Hen MD)'}
 
 
 # =====================================================================
@@ -456,17 +458,160 @@ class KunioFmt(Fmt):
         return [[target, len(x[0]), x[1], 'tckn', m]]
 
 
+
+# =====================================================================
+#  Nekketsu Koukou Dodgeball-bu: Soccer Hen MD. Набір із 256 тайлів: [01 00 00 01][зсув режимів (слово,
+#  молодший байт першим)][дані тайлів][режими: 2 біти на тайл, молодші першими]. Режим 0 — порожній тайл;
+#  1 — 32 байти як є; 2 — маска (4 байти, молодший біт першим): 1 — байт з потоку, 0 — нуль; 3 — те саме,
+#  а потім у кожній половині тайла байт[i] ^= байт[i-2] (рядки зберігаються як різниця з попереднім).
+#  Вказівники — LEA у коді й таблиці довгих адрес; Rozpack переписує всі, тож набір можна переносити.
+# =====================================================================
+_SC_SIG = bytes.fromhex('47f8fc803a3c00061013122b0002b101')
+
+
+def sc_decode(r, p, nt=256):
+    if r[p:p + 4] != b'\x01\x00\x00\x01' or p + 6 > len(r):
+        return None
+    off = r[p + 4] | r[p + 5] << 8
+    a5 = p + 6
+    a6 = p + off
+    if off < 6 or a6 + (nt + 3) // 4 > len(r):
+        return None
+    out = bytearray()
+    for t in range(nt):
+        m = r[a6 + (t >> 2)] >> (2 * (t & 3)) & 3
+        if m == 0:
+            out += bytes(32)
+        elif m == 1:
+            out += r[a5:a5 + 32]
+            a5 += 32
+        else:
+            mask = int.from_bytes(r[a5:a5 + 4], 'little')
+            a5 += 4
+            tb = bytearray(32)
+            for i in range(32):
+                if mask >> i & 1:
+                    tb[i] = r[a5]
+                    a5 += 1
+            if m == 3:
+                for h in (0, 16):
+                    for i in range(2, 16):
+                        tb[h + i] ^= tb[h + i - 2]
+            out += tb
+        if a5 > a6:
+            return None
+    if a5 != a6:
+        return None
+    return bytes(out), off + (nt + 3) // 4
+
+
+def sc_encode(data):
+    d = bytes(data)
+    if len(d) != 256 * 32:
+        raise ValueError('Набір має бути рівно 256 тайлів (8192 байти).')
+    body = bytearray()
+    modes = bytearray(64)
+    for t in range(256):
+        tb = d[32 * t:32 * t + 32]
+        if not any(tb):
+            m, enc = 0, b''
+        else:
+            def masked(x):
+                mk = 0
+                bs = bytearray()
+                for i, c in enumerate(x):
+                    if c:
+                        mk |= 1 << i
+                        bs.append(c)
+                return mk.to_bytes(4, 'little') + bytes(bs)
+            dx = bytearray(tb)
+            for h in (0, 16):
+                for i in range(15, 1, -1):
+                    dx[h + i] ^= dx[h + i - 2]
+            cands = [(1, tb), (2, masked(tb)), (3, masked(dx))]
+            m, enc = min(cands, key=lambda c: len(c[1]))
+        modes[t >> 2] |= m << (2 * (t & 3))
+        body += enc
+    off = 6 + len(body)
+    if off > 0xFFFF:
+        raise ValueError('Набір завеликий.')
+    return b'\x01\x00\x00\x01' + off.to_bytes(2, 'little') + bytes(body) + bytes(modes)
+
+
+def sc_scan(rom):
+    r = bytes(rom)
+    if r.find(_SC_SIG) < 0:
+        return []
+    res = []
+    i = r.find(b'\x01\x00\x00\x01')
+    end = 0
+    while i >= 0:
+        if i >= end and not i & 1:
+            x = sc_decode(r, i)
+            if x:
+                refs = []
+                pat = i.to_bytes(4, 'big')
+                j = r.find(pat)
+                while j >= 0:
+                    if not j & 1:
+                        refs.append(j)
+                    j = r.find(pat, j + 1)
+                res.append([i, len(x[0]), x[1], 'tcsc', {'refs': tuple(refs)}])
+                end = i + x[1]
+        i = r.find(b'\x01\x00\x00\x01', i + 1)
+    return res
+
+
+class SoccerFmt(Fmt):
+    """Soccer Hen MD: набір тайлів за вказівниками — можна переносити."""
+    MD_LIMIT = True
+    WARN_BIGGER = True
+
+    def pointers(self, app, e):
+        return list(e[4].get('refs', ()))
+
+    def pack_for(self, rom, e, data):
+        return sc_encode(data)
+
+    def target_problem(self, dlg, tgt):
+        if tgt != dlg.entry[0] and not dlg.entry[4].get('refs'):
+            return ('На цей набір не знайдено вказівників — замінити можна лише на місці.', True)
+        if tgt & 1:
+            return ('Набір має лежати за парною адресою.', True)
+        return None
+
+    def repoint(self, app, entry, target, ptrs):
+        for q in ptrs:
+            app.rom[q:q + 4] = target.to_bytes(4, 'big')
+        return len(ptrs)
+
+    def reprobe(self, app, e):
+        x = sc_decode(app.rom, e[0])
+        return [e[0], len(x[0]), x[1], 'tcsc', e[4]] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        x = sc_decode(app.rom, target)
+        return [[target, len(x[0]), x[1], 'tcsc', entry[4]]] if x else []
+
 def detect(rom, platform):
+    if platform == 'md':
+        return bytes(rom).find(_SC_SIG, 0, min(len(rom), 0x40000)) >= 0
     return platform == 'snes' and (_TC_SIG.search(bytes(rom)) is not None or bytes(rom).find(_KN_DEC, 0, 0x20200) >= 0)
 
 
 def scan_tables(rom, platform):
+    if platform == 'md':
+        return sc_scan(rom)
     if platform != 'snes':
         return []
     return tc_scan(rom) + kn_scan(rom)
 
 
 def unpack(rom, e):
+    if e[3] == 'tcsc':
+        return sc_decode(rom, e[0])
     if e[3] == 'tckn':
         return kn_decode(rom, e[0])
     m = e[4]
@@ -474,6 +619,8 @@ def unpack(rom, e):
 
 
 def pack(data, kind, meta):
+    if kind == 'tcsc':
+        return sc_encode(data)
     if kind == 'tckn':
         nn = (meta or {}).get('n')
         if nn is not None and len(data) != nn:
@@ -483,7 +630,10 @@ def pack(data, kind, meta):
 
 
 def probe_block(rom, off, kind, max_size, strict):
+    if kind == 'tcsc':
+        x = sc_decode(rom, off)
+        return (len(x[0]), x[1]) if x else None
     return None
 
 
-BEHAVIORS = {'tcdd': TechnosFmt, 'tckn': KunioFmt}
+BEHAVIORS = {'tcdd': TechnosFmt, 'tckn': KunioFmt, 'tcsc': SoccerFmt}

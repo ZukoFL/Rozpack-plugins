@@ -451,6 +451,8 @@
                    лише заміна на місці
                    LZ77 Shin Nekketsu Kouha: Kunio-tachi no Banka (SNES) — 269 блоків; розмір лишається; блоки з
                    вказівником (265) можна переносити в межах 32-КБ банку, але лише в перші 2 МБ ROM
+                   Nekketsu Koukou Dodgeball-bu: Soccer Hen MD (MD): набори по 256 тайлів з масками (83 набори —
+                   уся графіка гри; можна переносити; набір завжди рівно 256 тайлів)
   wolfteam.py      Wolf Team: LZSS з заголовком 81h/83h (Tales of Phantasia, Star Ocean, SNES): блоки за
                    заголовком; лише заміна на місці
   disney.py        Disney Interactive: бітовий LZ (Gargoyles, Mega Drive): графіка з описів рівнів і коду;
