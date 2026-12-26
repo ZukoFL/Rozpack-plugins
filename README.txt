@@ -309,6 +309,7 @@
                    GBA (раніше doom2_gba.py — старий файл видаліть): Doom II — ZW (LZW як у GIF — повноекранні
                    картинки, 42) і ZB (LZ з гамма-кодами — палітри, шрифти, дрібна графіка меню, 23);
                    Jackie Chan Adventures: Legend of the Dark Hand — «LZW.» (той самий LZW: фони, спрайти, екрани, 314);
+                   Duke Nukem Advance — ті самі ZW і ZB (заставки, логотипи, меню, HUD, спрайти — 24 + 106);
                    лише заміна на місці
   hudson.py        Hudson Soft: LZ з кільцем 256 байт (Pokémon Trading Card Game і Pokémon Card GB2, GBC): карти тайлів,
                    прохідність карт, рамки й палітри SGB; Felix the Cat, Bomberman GB 3 і Wario Blast (GB): тайли з масками

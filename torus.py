@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
 """Плагін Rozpack. Torus Games: бітовий LZ (Duke Nukem, Spider-Man 2: The Sinister Six,
-The Lion King: Simba's Mighty Adventure, GBC); ZW/ZB (Doom II, GBA); «LZW.» (Jackie Chan Adventures, GBA).
+The Lion King: Simba's Mighty Adventure, GBC); ZW/ZB (Doom II, Duke Nukem Advance, GBA); «LZW.» (Jackie Chan Adventures, GBA).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = "Torus Games (Duke Nukem, Spider-Man 2, Simba's Mighty Adventure, GBC; Doom II, Jackie Chan Adventures, GBA)"
+NAME = "Torus Games (Duke Nukem, Spider-Man 2, Simba's Mighty Adventure, GBC; Doom II, Duke Nukem Advance, Jackie Chan Adventures, GBA)"
 PLATFORMS = ('gb', 'gba')
 ORDER = 81
 FORMATS = {'toruslz': 'Torus LZ',
@@ -466,6 +466,12 @@ class TorusFmt(Fmt):
 # =====================================================================
 
 _CODES = (b'A9DE', b'A9DP', b'A9DJ')
+# таблиця міток розпаковувача ('ZW' → 1, 'ZB' → 0, 'DT' → 2): та сама бібліотека в Duke Nukem Advance
+_D2_TAB = bytes.fromhex('5a5701005a4200004454020000000300')
+
+
+def _d2_game(r):
+    return bytes(r[0xAC:0xB0]) in _CODES or bytes(r).find(_D2_TAB) >= 0
 
 
 # ---------- ZW (LZW) ----------
@@ -836,7 +842,7 @@ def detect(rom, platform):
         return torus_detect(rom)
     if platform == 'gba':
         r = bytes(rom)
-        return bytes(r[0xAC:0xB0]) in _CODES or r.find(b'LZW.') >= 0
+        return _d2_game(r) or r.find(b'LZW.') >= 0
     return False
 
 
@@ -844,7 +850,7 @@ def scan_tables(rom, platform):
     if platform == 'gb':
         return torus_scan(rom)
     if platform == 'gba':
-        return (d2_scan(rom) if bytes(rom[0xAC:0xB0]) in _CODES else []) + tl_scan(rom)
+        return (d2_scan(rom) if _d2_game(rom) else []) + tl_scan(rom)
     return []
 
 
