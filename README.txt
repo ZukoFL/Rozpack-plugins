@@ -365,6 +365,8 @@
                    Radical Rex (SNES): той самий LZ, що в Shadowrun — 56 блоків з адресою в коді чи таблицях; переносити
                    можна лише в межах першого мегабайта ROM
   blackpearl.py    Black Pearl Software: LZ ресурсів The Mask (SNES), з перестановками бітів для тайлів
+  winkysoft.py     Winkysoft: LZ графіки Ghost Chaser Densei (SNES) — 69 блоків (фони, персонажі, екрани); адреси
+                   в сценаріях гри, тож лише заміна на місці; розмір розпакованих даних лишається
   realtime.py      Realtime Associates: LZ графіки й карт AAAHH!!! Real Monsters (SNES, 207 блоків), Beavis and Butt-Head
                    (SNES, 377) і Captain America and the Avengers (SNES, 218); тайли (у ромі — пікселі по 4 біти),
                    палітри й карти показано вже готовими; блоки можна переносити в межах банку (Rozpack перепише
