@@ -154,7 +154,7 @@
                    стиснення за описами — RLE півслів і блоки на 2/4 кольори (тайли, карти, спрайти, кадри
                    заставок; Mega Microgame$ — 1066 блоків, Twisted — 2493); стискач коротший за оригінальний,
                    тож змінений блок зазвичай влазить на місце; блок можна переносити (плагін переписує опис)
-  konami.py        Konami LZ (SNES, у т.ч. Dracula X, The Adventures of Batman & Robin і Batman Returns, Super Castlevania IV, TMNT: Tournament Fighters, Tiny Toon Adventures: Buster Busts Loose), Konami LZ Sunset Riders (SNES, з повторами за абсолютною позицією), LZ з бітами-прапорцями Axelay (SNES), Konami LZSS і LZ (Mega Drive, у т.ч. Castlevania: Bloodlines,
+  konami.py        Konami LZ (SNES, у т.ч. Dracula X, The Adventures of Batman & Robin і Batman Returns, Super Castlevania IV, TMNT: Tournament Fighters, Tiny Toon Adventures: Buster Busts Loose, Animaniacs — 435 блоків, частина з таблиць вказівників; блоки з позначкою в заголовку гра після розпаковування переставляє байти площин — Rozpack показує вже переставлені тайли, а пакує у зворотному порядку), Konami LZ Sunset Riders (SNES, з повторами за абсолютною позицією), LZ з бітами-прапорцями Axelay (SNES), Konami LZSS і LZ (Mega Drive, у т.ч. Castlevania: Bloodlines,
                    TMNT: Tournament Fighters, Tiny Toon Adventures: Acme All-Stars і Animaniacs), Metal Gear Solid GBC,
                    Castlevania Legends / TMNT III, TMNT: Back from the Sewers (GB, RLE: тайли і карти),
                    Tiny Toon Adventures: Babs' Big Break (GB, RLE і LZSS: тайли і карти),
@@ -162,7 +162,7 @@
                    Kid Dracula (GB, LZSS і RLE: тайли, карти екранів і рівнів)
                    Yu-Gi-Oh! Dark Duel Stories (GBC, LZSS архівів: карти, портрети, екрани — лише на місці)
                    Tiny Toon Adventures 2: Montana's Movie Madness (GB, LZSS: тайли й карти — лише на місці)
-                   Biker Mice from Mars (SNES, Konami LZ: тайли зберігаються з розділеними площинами — гра їх переставляє)
+                   Biker Mice from Mars (SNES, Konami LZ)
                    Azure Dreams (GBC, LZSS: записи завантажень типів 6/7 і набори тайлів поверхів — лише на місці)
   lucasarts.py     LucasArts: PH LZ (Indiana Jones' Greatest Adventures); LZSS (Super Star Wars: Return of the Jedi,
                    The Empire Strikes Back)

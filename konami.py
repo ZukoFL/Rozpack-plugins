@@ -42,6 +42,174 @@ def kon_opts(fmt_):
     """(ff, mask) для формату Konami."""
     return fmt_ in ('kon2', 'kon3'), fmt_ == 'kon3'
 
+# Розпаковувач Dracula X / Animaniacs / Batman & Robin тощо: якщо в заголовку блоку стоїть біт 15,
+# гра після розпаковування переставляє байти в кожних 16: вихід[2k] = вхід[k], вихід[2k+1] = вхід[k+8]
+# (дві площини окремо → тайл SNES). Rozpack показує вже переставлені дані, а пакує у зворотному порядку.
+# Блок, довжина якого не кратна 16, — не тайли (гра читає його іншим шляхом): його не переставляємо.
+_KON_IL_SIG = bytes.fromhex('bf08007e990100bf01007e990200bf09007e990300')
+
+
+def kon_il(rom):
+    return bytes(rom[:0x80000]).find(_KON_IL_SIG) >= 0
+
+
+def kon_il_flag(rom, off):
+    return bool(rom[off + 1] & 0x80) and kon_il(rom)
+
+
+def _kon_il(d):
+    o = bytearray(d)
+    for b in range(0, len(d) - 15, 16):
+        o[b:b + 16:2] = d[b:b + 8]
+        o[b + 1:b + 16:2] = d[b + 8:b + 16]
+    return bytes(o)
+
+
+def _kon_deil(d):
+    o = bytearray(d)
+    for b in range(0, len(d) - 15, 16):
+        o[b:b + 8] = d[b:b + 16:2]
+        o[b + 8:b + 16] = d[b + 1:b + 16:2]
+    return bytes(o)
+
+
+# Animaniacs: частину блоків гра бере з таблиць 3-байтових вказівників (порожні гнізда — 00 00 00),
+# а не із записів, які впізнає основний пошук. Ряд гнізд, де кожне — нуль або вказівник на правильний
+# блок, з щонайменше 8 різними вказівниками, — це таблиця.
+_KON_TBL_ENGINE = bytes.fromhex('8be220a97e48abc230a5084ab00ea2000024041002e8e8fc')
+
+
+def kon_slot_tables(rom, known):
+    r = bytes(rom)
+    if r[:0x80000].find(_KON_TBL_ENGINE) < 0:
+        return []
+    n = len(r)
+    h0 = snes_copier_header(r)
+    cache = {}
+
+    def tgt(i):
+        b = r[i + 2]
+        if r[i + 1] < 0x80 or not b & 0x80:
+            return None
+        o = h0 + (b & 0x3F) * 0x8000 + (r[i] | r[i + 1] << 8) - 0x8000
+        if o not in cache:
+            x = kon_probe(r, o, 0x10000, ff=True, mask=True)
+            cache[o] = x if x and x[0] >= 16 else None
+        return o if cache[o] else None
+    found = {}
+    pat = _re.compile(rb'(?:\x00\x00\x00|.[\x80-\xff][\x80-\xff]){8,}', _re.S)
+    for ph in range(3):
+        pos = ph
+        while True:
+            m = pat.search(r, pos)
+            if not m:
+                break
+            if (m.start() - ph) % 3:
+                pos = m.start() + (ph - m.start()) % 3
+                continue
+            pos = m.end() - (m.end() - ph) % 3
+            cur = []
+            for i in range(m.start(), m.end() - 2, 3):
+                if r[i:i + 3] == b'\0\0\0':
+                    continue
+                t = tgt(i)
+                if t is None:
+                    if len(set(cur)) >= 8:
+                        for x in cur:
+                            found[x] = cache[x]
+                    cur = []
+                    continue
+                cur.append(t)
+            if len(set(cur)) >= 8:
+                for x in cur:
+                    found[x] = cache[x]
+    spans = sorted((e[0], e[0] + e[2]) for e in known)
+    out = []
+    for o in sorted(found):
+        if o in {a for a, _b in spans}:
+            continue
+        e = o + found[o][1]
+        if any(a < e and o < b for a, b in spans):
+            continue
+        spans.append((o, e))
+        out.append([o, found[o][0], found[o][1], 'kon3', None])
+    return out
+
+
+def kon_engine_fix(rom, res):
+    """Animaniacs-подібний рушій: прибирає хибні блоки, які основний пошук бере з неправильно
+    вирівняних записів у списках [00 00]([VRAM (2)][вказівник (3)])…[FF], і зсунуті на байт
+    (справжній блок починається на байт раніше, одразу після попереднього, і закінчується там,
+    де починається інший відомий)."""
+    r = bytes(rom)
+    if r[:0x80000].find(_KON_TBL_ENGINE) < 0:
+        return res
+    n = len(r)
+    h0 = snes_copier_header(r)
+
+    def tgt(q):
+        if q + 3 > n or r[q + 1] < 0x80 or not r[q + 2] & 0x80:
+            return None
+        o = h0 + (r[q + 2] & 0x3F) * 0x8000 + (r[q] | r[q + 1] << 8) - 0x8000
+        x = kon_probe(r, o, 0x10000, ff=True, mask=True)
+        return o if x else None
+    spans = []
+    good = set()
+    for m in _re.finditer(rb'\xff\x00\x00', r):
+        q = m.start() + 3
+        recs = []
+        while q + 5 <= n and r[q] != 0xFF and len(recs) < 32:
+            if tgt(q + 2) is None:
+                recs = None
+                break
+            recs.append(q + 2)
+            q += 5
+        if recs and q < n and r[q] == 0xFF:
+            spans.append((m.start() + 3, q))
+            good.update(recs)
+
+    def in_list(p):
+        return any(a <= p < b for a, b in spans)
+    # індекс 3-байтових вказівників (банк із бітом 7) — один прохід замість пошуку для кожного блоку
+    idx = {}
+    if spans:
+        for m in _re.finditer(rb'(?=.[\x80-\xff][\x80-\xff])', r, _re.S):
+            q = m.start()
+            o = h0 + (r[q + 2] & 0x3F) * 0x8000 + (r[q] | r[q + 1] << 8) - 0x8000
+            idx.setdefault(o, []).append(q)
+    out = []
+    for e in res:
+        ps = idx.get(e[0], [])
+        if ps and all(in_list(p) and p not in good for p in ps):
+            continue
+        out.append(e)
+    # блоки зі справжніх записів таких списків, яких ще немає
+    sp = sorted((e[0], e[0] + e[2]) for e in out)
+    have = {e[0] for e in out}
+    for q in sorted(good):
+        o = tgt(q)
+        if o is None or o in have:
+            continue
+        x = kon_probe(r, o, 0x10000, ff=True, mask=True)
+        if x[0] < 16 or any(a < o + x[1] and o < b for a, b in sp):
+            continue
+        sp.append((o, o + x[1]))
+        have.add(o)
+        out.append([o, x[0], x[1], 'kon3', None])
+    ends = {e[0] + e[2] for e in out}
+    starts = {e[0] for e in out}
+    fixed = []
+    for e in out:
+        if e[3] == 'kon3' and e[0] - 1 in ends and e[0] - 1 not in starts:
+            x = kon_probe(r, e[0] - 1, 0x10000, ff=True, mask=True)
+            odd = r[e[0] + 1] & 0x80 and e[1] % 16      # «прапорець» у заголовку, а дані — не тайли
+            if x and (e[0] - 1 + x[1] in starts or odd):
+                fixed.append([e[0] - 1, x[0], x[1], 'kon3', None])
+                continue
+        fixed.append(e)
+    return fixed
+
+
 def kon_decompress(rom, src, max_out=0x10000, ff=False, mask=False):
     """Повертає (дані, стиснений_розмір) або None. ff — варіант TMNT IV: FF n — нулі × (n+2);
     mask — Dracula X: старший біт заголовка не входить у довжину."""
@@ -2176,6 +2344,11 @@ class KonamiDXFmt(KonamiSnesFmt):
         if app.platform == 'snes' and not snes_is_gsu(app.rom):
             return 0x200000, '2 МБ (у вказівниках цього формату біт 6 банку — прапорець)'
         return Fmt.rom_limit(self, dlg)
+
+    def pack_for(self, rom, e, data):
+        if not len(data) % 16 and kon_il_flag(rom, e[0]):
+            data = _kon_deil(bytes(data))      # гра сама переставить байти після розпаковування
+        return kon_compress(data, ff=True)
 
     def pre_write(self, app, entry, compressed):
         return app.rom[entry[0] + 1] & 0x80 if compressed else 0
@@ -4504,7 +4677,11 @@ class KonamiAxFmt(Fmt):
 
 def scan_full(rom, platform, opt):
     if platform == 'snes':
-        return kon_scan(rom)
+        res = kon_scan(rom)
+        if any(e[3] == 'kon3' for e in res):
+            res += kon_slot_tables(rom, res)
+            res = kon_engine_fix(rom, res)
+        return res
     if platform == 'md':
         k2 = kmd2_scan(rom)
         s2 = {e[0] for e in k2}
@@ -4528,7 +4705,10 @@ def unpack(rom, e):
     f = e[3]
     if f in KON_FORMATS:
         ff_, mk_ = kon_opts(f)
-        return kon_decompress(rom, e[0], ff=ff_, mask=mk_)
+        x = kon_decompress(rom, e[0], ff=ff_, mask=mk_)
+        if x and f == 'kon3' and not len(x[0]) % 16 and kon_il_flag(rom, e[0]):
+            x = (_kon_il(x[0]), x[1])
+        return x
     if f == 'kmd':
         return kmd_decompress(rom, e[0])
     if f in ('kmd0', 'kmdg'):
