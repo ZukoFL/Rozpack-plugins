@@ -365,7 +365,10 @@
                    Radical Rex (SNES): той самий LZ, що в Shadowrun — 56 блоків з адресою в коді чи таблицях; переносити
                    можна лише в межах першого мегабайта ROM
   blackpearl.py    Black Pearl Software: LZ ресурсів The Mask (SNES), з перестановками бітів для тайлів
-  realtime.py      Realtime Associates: LZ графіки й карт AAAHH!!! Real Monsters (SNES); тайли й карти показано вже готовими
+  realtime.py      Realtime Associates: LZ графіки й карт AAAHH!!! Real Monsters (SNES, 207 блоків), Beavis and Butt-Head
+                   (SNES, 377) і Captain America and the Avengers (SNES, 218); тайли (у ромі — пікселі по 4 біти),
+                   палітри й карти показано вже готовими; блоки можна переносити в межах банку (Rozpack перепише
+                   вказівники в таблицях гри); у Beavis і Captain America розмір розпакованих даних міняти не можна
                    Mega Drive: LZ графіки, карт і описів рівнів (195 блоків), вказівники в таблиці рівнів —
                    блоки можна переносити (на парну адресу)
   polestar.py      Polestar: LZSS Magical Pop'n (SNES) — 691 блок (тайли, карти); розмір лишається; блоки з адресою
@@ -477,9 +480,6 @@
                    рівнів; лише заміна на місці
                    Коди Хаффмана за класами (Beavis and Butt-Head, Mega Drive): графіка з коду й сценаріїв;
                    блок можна переносити
-                   LZ (Beavis and Butt-Head, SNES): 377 блоків із таблиці ресурсів — тайли (пікселі по 4 біти,
-                   гра переводить їх у площини), палітри (дельта), карти; розмір розпакованих даних міняти
-                   не можна; блок можна переносити в межах банку (Rozpack перепише вказівники в таблиці)
   human.py         Human Entertainment: LZ з гамма-кодами (Clock Tower, SNES): ресурси з таблиці гри; лише заміна
                    на місці
   sony.py          Sony Interactive: 2-бітний словник (Spawn, SNES): тайли фонів (по 32 КБ) з таблиці гри;

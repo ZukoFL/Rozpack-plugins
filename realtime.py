@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-"""Плагін Rozpack. Realtime Associates: LZ графіки й карт AAAHH!!! Real Monsters (SNES і Mega Drive).
+"""Плагін Rozpack. Realtime Associates: LZ графіки й карт AAAHH!!! Real Monsters (SNES і Mega Drive),
+Beavis and Butt-Head і Captain America and the Avengers (SNES).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Realtime Associates (AAAHH!!! Real Monsters)'
+NAME = 'Realtime Associates (AAAHH!!! Real Monsters, Beavis and Butt-Head SNES, Captain America SNES)'
 PLATFORMS = ('snes', 'md')
 ORDER = 76
 FORMATS = {'rtlz': 'Realtime Associates LZ (Real Monsters)', 'rtmd': 'Realtime Associates LZ (Real Monsters MD)'}
@@ -101,7 +102,7 @@ def rt_encode(raw, F):
                     if i - s > 2047:
                         break
                     cnt += 1
-                    if cnt > 256:
+                    if cnt > 2048:
                         break
                     if bl and (bl >= lim or u[s + bl] != u[i + bl]):
                         continue
@@ -271,12 +272,109 @@ def rt_table(r, hdr):
     return None
 
 
+# Той самий рушій у Beavis and Butt-Head і Captain America and the Avengers (SNES): адреси змінних інші,
+# тож шукаємо розпаковувач за загальним шаблоном. Таблиці ресурсів там знаходимо за будовою:
+#  — ряди 3-байтових адрес [lo][hi][банк|80]; частина з них указує на запис [2 байти][блок]
+#    (ці 2 байти переносяться разом із блоком);
+#  — списки [адреси u16 × k][банки × k] (адреса й банк за одним номером).
+# Для таких блоків розмір розпакованих даних міняти не можна (гра бере його не з блоку).
+_VB_SIG = _re.compile(rb'\x85.\x86(.)\xa5.\x48\xab\xa6.\xc9\x7f\xf0\x02\xa6.\x86.\x86.\xa9\x80\x85.\xa7\1', _re.S)
+
+
+def _engine(r):
+    return r.find(_SIG) >= 0 or _VB_SIG.search(r, 0, 0x10000) is not None
+
+
+def _ok2(r, x, p):
+    return x and len(x[0]) >= 32 and not x[2] & ~0x3B and (x[1] - 1) // 0x8000 == p // 0x8000
+
+
+def rt_scan_extra(r, known):
+    hdr = snes_copier_header(r)
+    n = len(r)
+    nb = min((n - hdr) // 0x8000, 0x80)
+    cache = {}
+
+    def dec(o):
+        if o not in cache:
+            x = rt_lz(r, o) if hdr <= o < n else None
+            cache[o] = x if _ok2(r, x, o - hdr) else None
+        return cache[o]
+
+    def addr(b, w):
+        return hdr + (b & 0x7F) * 0x8000 + w - 0x8000
+    found = {}
+    pat = _re.compile(b'(?:.[\x80-\xff][\x80-' + bytes([0x7F + nb]) + b']){8,}', _re.S)
+    for ph in range(3):
+        pos = hdr + ph
+        while True:
+            m = pat.search(r, pos)
+            if not m:
+                break
+            if (m.start() - hdr - ph) % 3:
+                pos = m.start() + (hdr + ph - m.start()) % 3
+                continue
+            pos = m.end() - (m.end() - hdr - ph) % 3
+            good = []
+            for i in range(m.start(), m.end() - 2, 3):
+                o = addr(r[i + 2], r[i] | r[i + 1] << 8)
+                if dec(o):
+                    good.append((o, 0, i))
+                elif dec(o + 2):
+                    good.append((o + 2, 2, i))
+            if len({g[0] for g in good}) >= 4:
+                for o, h, i in good:
+                    f = found.setdefault(o, [h, [], []])
+                    f[1].append(i)
+    pb = _re.compile(b'[\x80-' + bytes([0x7F + nb]) + b']{4,}')
+    for m in pb.finditer(r, hdr):
+        done = False
+        for bs in range(m.start(), min(m.start() + 4, m.end() - 3)):
+            L = m.end() - bs
+            for k in range(L, max(3, L - 8), -1):
+                a0 = bs - 2 * k
+                if a0 < hdr:
+                    continue
+                ws = [r[a0 + 2 * i] | r[a0 + 2 * i + 1] << 8 for i in range(k)]
+                if min(ws) < 0x8000:
+                    continue
+                good = []
+                for i in range(k):
+                    o = addr(r[bs + i], ws[i])
+                    if dec(o):
+                        good.append((o, a0 + 2 * i, bs + i))
+                if len({g[0] for g in good}) >= 4 and 2 * len(good) >= k:
+                    for o, wq, bq in good:
+                        found.setdefault(o, [0, [], []])[2].append((wq, bq))
+                    done = True
+                    break
+            if done:
+                break
+    spans = sorted((e[0], e[0] + e[2]) for e in known)
+    have = {a for a, _b in spans}
+    out = []
+    for o in sorted(found):
+        h, refs, refs2 = found[o]
+        x = cache[o]
+        s_, e_ = o - h, x[1]
+        if s_ in have or o in have or any(a < e_ and s_ < b for a, b in spans):
+            continue
+        spans.append((s_, e_))
+        meta = {'f': x[2], 'refs': tuple(refs), 'fix': 1}
+        if h:
+            meta['h'] = h
+        if refs2:
+            meta['refs2'] = tuple(refs2)
+        out.append([s_, len(x[0]), e_ - s_, 'rtlz', meta])
+    return out
+
+
 def rt_scan(rom):
     r = bytes(rom)
     hdr = snes_copier_header(r)
-    t = rt_table(r, hdr)
-    if not t:
+    if not _engine(r):
         return []
+    t = rt_table(r, hdr) or (0, 0)
     found = {}
     for q in range(t[0], t[1], 3):
         o = hdr + _s2f(r[q + 2] << 16 | r[q] | r[q + 1] << 8)
@@ -287,7 +385,7 @@ def rt_scan(rom):
         if not _ok(r, x, o - hdr):
             continue
         res.append([o, len(x[0]), x[1] - o, 'rtlz', {'f': x[2], 'refs': tuple(found[o])}])
-    return res
+    return res + rt_scan_extra(r, res)
 
 
 class RTFmt(Fmt):
@@ -300,7 +398,8 @@ class RTFmt(Fmt):
         return e[4] if len(e) > 4 and isinstance(e[4], dict) else {}
 
     def pointers(self, app, e):
-        return list(self._meta(e).get('refs', ()))
+        m = self._meta(e)
+        return list(m.get('refs', ())) + [w for w, _b in m.get('refs2', ())]
 
     def in_place(self, dlg):
         return False
@@ -309,8 +408,14 @@ class RTFmt(Fmt):
         return 0x8000
 
     def pack_for(self, rom, e, data):
-        F = self._meta(e).get('f', 1)
-        return rt_encode(rt_unpost(F, data), F)
+        m = self._meta(e)
+        F = m.get('f', 1)
+        if m.get('fix') and len(data) != e[1]:
+            raise ValueError('Розмір розпакованих даних має лишитися %d байтів.' % e[1])
+        blob = rt_encode(rt_unpost(F, data), F)
+        if m.get('h'):
+            blob = bytes(rom[e[0]:e[0] + m['h']]) + blob      # 2 байти запису перед блоком
+        return blob
 
     def free_target(self, dlg):
         need = len(self.pack_for(dlg.app.rom, dlg.entry, dlg.cur_data())) + 0x10
@@ -332,30 +437,35 @@ class RTFmt(Fmt):
         hdr = snes_copier_header(app.rom)
         a = _f2s(target - hdr)
         n = 0
+        r2 = dict(self._meta(entry).get('refs2', ()))
         for p in ptrs:
             app.rom[p] = a & 0xFF
             app.rom[p + 1] = (a >> 8) & 0xFF
-            app.rom[p + 2] = a >> 16
+            if p in r2:
+                app.rom[r2[p]] = a >> 16          # банк — в окремому списку
+            else:
+                app.rom[p + 2] = a >> 16
             n += 1
         return n
 
-    def reprobe(self, app, e):
-        hdr = snes_copier_header(app.rom)
-        x = rt_lz(app.rom, e[0])
-        if not _ok(app.rom, x, e[0] - hdr):
+    def _probe(self, rom, off, m):
+        hdr = snes_copier_header(rom)
+        h = m.get('h', 0)
+        x = rt_lz(rom, off + h)
+        if not (_ok2(rom, x, off + h - hdr) if m.get('fix') else _ok(rom, x, off - hdr)):
             return None
-        return [e[0], len(x[0]), x[1] - e[0], 'rtlz', e[4]]
+        return [off, len(x[0]), x[1] - off, 'rtlz', dict(m)]
+
+    def reprobe(self, app, e):
+        return self._probe(app.rom, e[0], self._meta(e))
 
     REPROBE_KEEP_OFF = False
 
     def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
         if any(x[0] == target for x in found):
             return []
-        hdr = snes_copier_header(app.rom)
-        x = rt_lz(app.rom, target)
-        if not _ok(app.rom, x, target - hdr):
-            return []
-        return [[target, len(x[0]), x[1] - target, 'rtlz', dict(self._meta(entry))]]
+        x = self._probe(app.rom, target, self._meta(entry))
+        return [x] if x else []
 
 
 # =====================================================================
@@ -638,7 +748,7 @@ class RTMDFmt(MDGameBigFmt):
 def detect(rom, platform):
     if platform == 'md':
         return bytes(rom).find(_MD_SIG) >= 0
-    return platform == 'snes' and bytes(rom).find(_SIG) >= 0
+    return platform == 'snes' and _engine(bytes(rom))
 
 
 def scan_tables(rom, platform):
@@ -654,7 +764,8 @@ def scan_full(rom, platform, opt):
 def unpack(rom, e):
     if e[3] == 'rtmd':
         return rtm_unpack_at(rom, e[0], _rtm_meta(e).get('u'))
-    x = rt_lz(rom, e[0])
+    h = (e[4] or {}).get('h', 0) if isinstance(e[4], dict) else 0
+    x = rt_lz(rom, e[0] + h)
     if not x:
         return None
     return rt_post(x[2], x[0]), x[1] - e[0]
@@ -664,6 +775,8 @@ def pack(data, kind, meta):
     if kind == 'rtmd':
         return rtm_pack(data, meta)
     F = (meta or {}).get('f', 1)
+    if (meta or {}).get('h'):
+        raise ValueError('Цей блок пакується лише разом із записом перед ним (через діалог вставки).')
     return rt_encode(rt_unpost(F, data), F)
 
 
