@@ -56,9 +56,15 @@ def _inner_ok(d):
     return len(d) > 4 and d[0] == 0 and (d[1] | d[2] << 8 | d[3] << 16) == len(d)
 
 
+# Mega Man Battle Network 2–6: ці блоки бере capcom.py (вказівники зі старшим бітом)
+_BN_CODES = (b'AE2', b'A6B', b'A3X', b'B4W', b'B4B', b'BRB', b'BRK', b'BR5', b'BR6')
+
+
 def kg_scan(rom):
     r = bytes(rom)
     n = len(r)
+    if bytes(r[0xAC:0xAF]) in _BN_CODES:
+        return []
     a = array('I')
     a.frombytes(r[:n & ~3])
     if sys.byteorder == 'big':

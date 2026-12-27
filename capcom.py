@@ -4533,11 +4533,11 @@ def bn_scan(rom):
                 hi += 1
     found = {}
 
-    def lz(t):
+    def lz(t, mn=32):
         if t + 8 > n or r[t] != 0x10 or t & 3:
             return None
         p = probe(r, t)
-        if not p or p[0] < 32:
+        if not p or p[0] < mn:
             return None
         cl = p[1]
         e = (cl + 3) & ~3
@@ -4548,7 +4548,7 @@ def bn_scan(rom):
     for t, rl in refs.items():
         if not any(h for _q, h in rl) and t in found:
             continue
-        x = lz(t)
+        x = lz(t, 8)           # на блок указує вказівник — беремо й дрібні (карти, дані)
         if x:
             found[t] = [t, x[0], x[1], 'bnlz', {'refs': [q for q, _h in rl], 'hi': [h for _q, h in rl]}]
     for B in list(refs):
