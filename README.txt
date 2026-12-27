@@ -268,6 +268,8 @@
   webfoot.py       Webfoot Technologies: Dragon Ball Z — The Legacy of Goku (GBA) — ланцюжки BIOS-стиснень
                    (Хаффман → LZ77 → RLE → дельта-фільтр; 184 ресурси: логотипи, титул, тайли, спрайти),
                    можна переносити (Rozpack перепише вказівники в записах ресурсів); відеозаставки — ні
+  conspiracy.py    Conspiracy Entertainment: Gadget Racers (GBA) — шари BIOS-стиснень із заголовком даних
+                   (Хаффман → LZ77 або RLE; 2558 ресурсів: заставки, меню, траси, машини); можна переносити
   probe.py         Probe, архіви спрайтів (Mortal Kombat II, MD), Probe LZ (Alien 3, SNES),
                    пакувальник «FIRE» (Alien 3, MD: тайли й карти з описів рівнів і коду)
                    LZ з гамма-кодами Stargate (SNES): 177 блоків; гра читає їх ланцюжком, тож заміна лише на
