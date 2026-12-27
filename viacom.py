@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """Плагін Rozpack. Viacom New Media: RLE з двома проходами (Bugs Bunny: Rabbit Rampage, SNES);
-коди Хаффмана за класами (Beavis and Butt-Head, Mega Drive).
+коди Хаффмана за класами (Beavis and Butt-Head, Mega Drive); LZ (Beavis and Butt-Head, SNES).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
@@ -9,7 +9,7 @@ API = 1
 NAME = 'Viacom New Media (Bugs Bunny: Rabbit Rampage, Beavis and Butt-Head)'
 PLATFORMS = ('snes', 'md')
 ORDER = 73
-FORMATS = {'vcrl': 'Viacom RLE (SNES)', 'vchf': 'Viacom Huffman (Mega Drive)'}
+FORMATS = {'vcrl': 'Viacom RLE (SNES)', 'vchf': 'Viacom Huffman (Mega Drive)', 'vcbz': 'Viacom LZ (Beavis and Butt-Head, SNES)'}
 
 
 # =====================================================================
@@ -486,33 +486,340 @@ class ViacomMDFmt(MDGameBigFmt):
         return [e[0], len(x[0]), x[1], 'vchf', None] if x else None
 
 
+# =====================================================================
+#  Beavis and Butt-Head (SNES). Блок: [прапорці][кількість кроків u16][кроки]; байт керування —
+#  8 біт від старшого: 1 — повтор (слово w: довжина w>>11 + 3, відстань w & 7FFh), 0 — літерал.
+#  Біт 1 прапорців — одиниця «слово» (і довжина, і відстань у словах), біт 3 — після розпаковування
+#  слова сумуються (дельта), біт 4 — тайли записано пікселями по 4 біти, гра переводить їх у площини
+#  SNES. Решту бітів (0, 5) Rozpack лише зберігає. Вказівники [адреса][банк|80] — у великій таблиці
+#  ресурсів; частина з них указує на запис [2 байти][блок] (заголовок теж належить блоку). Блок
+#  читається в межах одного банку. Розмір розпакованих даних міняти не можна.
+# =====================================================================
+_VB_SIG = bytes.fromhex('8570866ea58648aba67fc97ff002a67d86818683a9808572a76e')
+
+
+def vb_decode(r, o, maxout=0x10000):
+    n = len(r)
+    if o + 3 > n or r[o] & ~0x3B:
+        return None
+    fl = r[o]
+    cnt = r[o + 1] | r[o + 2] << 8
+    if not cnt:
+        return None
+    lim = (o // 0x8000 + 1) * 0x8000           # читання не виходить за банк
+    p = o + 3
+    word = fl & 2
+    out = bytearray()
+    ctl = bit = 0
+    for _ in range(cnt):
+        if not bit:
+            if p >= lim:
+                return None
+            ctl = r[p]
+            p += 1
+            bit = 0x80
+        if ctl & bit:
+            if p + 2 > lim:
+                return None
+            w = r[p] | r[p + 1] << 8
+            p += 2
+            ln = (w >> 11) + 3
+            d = w & 0x7FF
+            if word:
+                ln *= 2
+                d *= 2
+            if not d or d > len(out):
+                return None
+            s_ = len(out) - d
+            for k in range(ln):
+                out.append(out[s_ + k])
+        else:
+            u = 2 if word else 1
+            if p + u > lim:
+                return None
+            out += r[p:p + u]
+            p += u
+        bit >>= 1
+        if len(out) > maxout:
+            return None
+    if fl & 8:
+        a = 0
+        for i in range(0, len(out) - 1, 2):
+            a = (a + (out[i] | out[i + 1] << 8)) & 0xFFFF
+            out[i] = a & 255
+            out[i + 1] = a >> 8
+    if fl & 0x10:
+        out = bytearray(_vb_planar(out))
+    return bytes(out), p - o
+
+
+def _vb_planar(d):
+    o2 = bytearray(d)
+    for t in range(0, len(d) - 31, 32):
+        for row in range(8):
+            p0 = p1 = p2 = p3 = 0
+            for b in range(4):
+                v = d[t + row * 4 + b]
+                for px in (v & 15, v >> 4):
+                    p0 = (p0 << 1) | (px & 1)
+                    p1 = (p1 << 1) | (px >> 1 & 1)
+                    p2 = (p2 << 1) | (px >> 2 & 1)
+                    p3 = (p3 << 1) | (px >> 3 & 1)
+            o2[t + 2 * row] = p0
+            o2[t + 2 * row + 1] = p1
+            o2[t + 16 + 2 * row] = p2
+            o2[t + 17 + 2 * row] = p3
+    return bytes(o2)
+
+
+def _vb_packed(d):
+    o2 = bytearray(d)
+    for t in range(0, len(d) - 31, 32):
+        for row in range(8):
+            p0, p1, p2, p3 = d[t + 2 * row], d[t + 2 * row + 1], d[t + 16 + 2 * row], d[t + 17 + 2 * row]
+            for b in range(4):
+                v = 0
+                for h in range(2):
+                    x = 7 - (2 * b + h)
+                    px = (p0 >> x & 1) | (p1 >> x & 1) << 1 | (p2 >> x & 1) << 2 | (p3 >> x & 1) << 3
+                    v |= px << (4 * h)
+                o2[t + row * 4 + b] = v
+    return bytes(o2)
+
+
+def vb_encode(data, fl):
+    d = bytes(data)
+    if fl & 0x10:
+        d = _vb_packed(d)
+    if fl & 8:
+        o2 = bytearray(d)
+        a = 0
+        for i in range(0, len(d) - 1, 2):
+            v = d[i] | d[i + 1] << 8
+            x = (v - a) & 0xFFFF
+            o2[i] = x & 255
+            o2[i + 1] = x >> 8
+            a = v
+        d = bytes(o2)
+    u = 2 if fl & 2 else 1
+    if len(d) % u:
+        raise ValueError('Розмір має бути парним (дані — слова).')
+    units = [d[i:i + u] for i in range(0, len(d), u)]
+    n = len(units)
+    # кандидати збігів (хеш пар одиниць)
+    head = {}
+    prev = [-1] * n
+    INF = 1 << 60
+    cost = [INF] * (n + 1)
+    ch = [None] * (n + 1)
+    cost[n] = 0
+    M = [None] * n
+    for i in range(n):
+        lst = []
+        if i + 1 < n:
+            key = units[i] + units[i + 1]
+            j = head.get(key, -1)
+            bl = 2
+            cnt = 0
+            while j >= 0 and i - j <= 0x7FF and cnt < 2048:
+                l = 0
+                while l < 34 and i + l < n and units[j + l] == units[i + l]:
+                    l += 1
+                if l >= 3 and l > bl:
+                    bl = l
+                    lst.append((l, i - j))
+                    if l == 34:
+                        break
+                j = prev[j]
+                cnt += 1
+            prev[i] = head.get(key, -1)
+            head[key] = i
+        M[i] = lst
+    for i in range(n - 1, -1, -1):
+        best = 8 * u + 1 + cost[i + 1]
+        b = None
+        lo = 3
+        for l, dd in M[i]:
+            for k in range(lo, l + 1):
+                v = 17 + cost[i + k]
+                if v < best:
+                    best, b = v, (k, dd)
+            lo = l + 1
+        cost[i] = best
+        ch[i] = b
+    items = []
+    i = 0
+    while i < n:
+        c = ch[i]
+        items.append(c)
+        i += c[0] if c else 1
+    if len(items) > 0xFFFF:
+        raise ValueError('Забагато кроків для формату гри.')
+    out = bytearray((fl, len(items) & 255, len(items) >> 8))
+    i = 0
+    for g in range(0, len(items), 8):
+        cp = len(out)
+        out.append(0)
+        c = 0
+        for k, it in enumerate(items[g:g + 8]):
+            if it:
+                c |= 0x80 >> k
+                w = (it[0] - 3) << 11 | it[1]
+                out += bytes((w & 255, w >> 8))
+                i += it[0]
+            else:
+                out += units[i]
+                i += 1
+        out[cp] = c
+    return bytes(out)
+
+
+def vb_scan(rom):
+    r = bytes(rom)
+    if r[:0x10000].find(_VB_SIG) < 0:
+        return []
+    n = len(r)
+    nb = min(n // 0x8000, 0x80)
+    cache = {}
+
+    def dec(o):
+        if o not in cache:
+            x = vb_decode(r, o) if o < n else None
+            cache[o] = x if x and len(x[0]) >= 32 else None
+        return cache[o]
+    pat = _re.compile(b'(?:.[\x80-\xff][\x80-' + bytes([0x7F + nb]) + b']){8,}', _re.S)
+    found = {}
+    for ph in range(3):
+        pos = ph
+        while True:
+            m = pat.search(r, pos)
+            if not m:
+                break
+            if (m.start() - ph) % 3:
+                pos = m.start() + (ph - m.start()) % 3
+                continue
+            pos = m.end() - (m.end() - ph) % 3
+            good = []
+            for i in range(m.start(), m.end() - 2, 3):
+                o = (r[i + 2] & 0x7F) * 0x8000 + (r[i] | r[i + 1] << 8) - 0x8000
+                if dec(o):
+                    good.append((o, 0, i))
+                elif dec(o + 2):
+                    good.append((o + 2, 2, i))
+            if len({g[0] for g in good}) >= 4:
+                for o, h, i in good:
+                    found.setdefault(o, [h, []])[1].append(i)
+    out = []
+    last = -1
+    for o in sorted(found):
+        h, refs = found[o]
+        x = cache[o]
+        if o - h < last:
+            continue
+        last = o + x[1]
+        out.append([o - h, len(x[0]), x[1] + h, 'vcbz', {'h': h, 'refs': refs, 'fl': r[o]}])
+    return out
+
+
+def vb_unpack(r, e):
+    h = (e[4] or {}).get('h', 0)
+    x = vb_decode(r, e[0] + h)
+    return (x[0], x[1] + h) if x else None
+
+
+class ViacomBBFmt(Fmt):
+    """Beavis and Butt-Head (SNES): блок можна переносити — Rozpack перепише вказівники в таблиці ресурсів."""
+    WARN_BIGGER = True
+
+    def pointers(self, app, e):
+        return list((e[4] or {}).get('refs', ()))
+
+    def dialog_pointers(self, dlg):
+        return self.pointers(dlg.app, dlg.entry)
+
+    def pack_for(self, rom, e, data):
+        m = e[4] or {}
+        if len(data) != e[1]:
+            raise ValueError('Розмір розпакованих даних має лишитися %d байтів.' % e[1])
+        blob = vb_encode(data, m.get('fl', rom[e[0] + m.get('h', 0)]))
+        if m.get('h'):
+            blob = bytes(rom[e[0]:e[0] + m['h']]) + blob      # 2 байти запису перед блоком
+        return blob
+
+    def bank_size(self, dlg):
+        return 0x8000
+
+    def target_problem(self, dlg, tgt):
+        blob_len = dlg.entry[2]
+        if tgt // 0x8000 != (tgt + max(blob_len, 1) - 1) // 0x8000:
+            return ('Блок читається в межах одного банку (32 КБ): він не має перетинати межу банку.', False)
+        return None
+
+    def go_check(self, dlg, tgt, blob):
+        if tgt // 0x8000 != (tgt + len(blob) - 1) // 0x8000:
+            return ('Невдала адреса', 'Блок не може перетинати межу банку (32 КБ).')
+        return None
+
+    def repoint(self, app, entry, target, ptrs):
+        a = 0x8000 | (target & 0x7FFF)
+        bank = 0x80 | (target >> 15)
+        k = 0
+        for q in (entry[4] or {}).get('refs', ()):
+            if q in ptrs:
+                app.rom[q:q + 3] = bytes((a & 255, a >> 8, bank))
+                k += 1
+        return k
+
+    def reprobe(self, app, e):
+        m = e[4] or {}
+        x = vb_decode(app.rom, e[0] + m.get('h', 0))
+        return [e[0], len(x[0]), x[1] + m.get('h', 0), 'vcbz', dict(m)] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        m = entry[4] or {}
+        x = vb_decode(app.rom, target + m.get('h', 0))
+        return [[target, len(x[0]), x[1] + m.get('h', 0), 'vcbz', dict(m)]] if x else []
+
+
+
 def detect(rom, platform):
     if platform == 'md':
         return _VH_SIG.search(bytes(rom)) is not None
-    return platform == 'snes' and _VC_SIG.search(bytes(rom)) is not None
+    return platform == 'snes' and (_VC_SIG.search(bytes(rom)) is not None or bytes(rom[:0x10000]).find(_VB_SIG) >= 0)
 
 
 def scan_tables(rom, platform):
     if platform == 'md':
         return vh_scan(rom)
-    return vc_scan(rom) if platform == 'snes' else []
+    return vc_scan(rom) + vb_scan(rom) if platform == 'snes' else []
 
 
 def unpack(rom, e):
     if e[3] == 'vchf':
         return vh_decode(rom, e[0])
+    if e[3] == 'vcbz':
+        return vb_unpack(rom, e)
     return vc_unpack(rom, e[0])
 
 
 def pack(data, kind, meta):
     if kind == 'vchf':
         return vh_encode(data)
+    if kind == 'vcbz':
+        if (meta or {}).get('h'):
+            raise ValueError('Цей блок пакується лише разом із записом перед ним (через діалог вставки).')
+        return vb_encode(data, (meta or {}).get('fl', 0))
     return vc_pack(data, meta)
 
 
 def probe_block(rom, off, kind, max_size, strict):
-    x = vh_decode(rom, off) if kind == 'vchf' else vc_unpack(rom, off)
+    if kind == 'vcbz':
+        x = vb_decode(rom, off)
+    else:
+        x = vh_decode(rom, off) if kind == 'vchf' else vc_unpack(rom, off)
     return (len(x[0]), x[1]) if x else None
 
 
-BEHAVIORS = {'vcrl': ViacomFmt, 'vchf': ViacomMDFmt}
+BEHAVIORS = {'vcrl': ViacomFmt, 'vchf': ViacomMDFmt, 'vcbz': ViacomBBFmt}
