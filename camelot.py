@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
 """Плагін Rozpack. Camelot: Golden Sun і Golden Sun: The Lost Age (GBA) — формати 0, 1, 2 і архів спрайтів;
-кадри спрайтів обох частин; Shining Force II (Mega Drive) — стиснення basic; Mario Tennis і Mario Golf (GBC) — LZSS.
+кадри спрайтів обох частин; Mario Tennis: Power Tour (GBA) — той самий LZ; Shining Force II (Mega Drive) — стиснення basic; Mario Tennis і Mario Golf (GBC) — LZSS.
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Camelot (Golden Sun, Shining Force II, Mario Tennis GBC, Mario Golf GBC)'
+NAME = 'Camelot (Golden Sun, Mario Tennis: Power Tour, Shining Force II, Mario Tennis GBC, Mario Golf GBC)'
 PLATFORMS = ('gba', 'nds', 'gb', 'md')
 ORDER = 80
 FORMATS = {'gsun': 'Camelot LZ', 'gslh': 'Camelot, архів спрайтів', 'gscn': 'Camelot LZ у файлі-контейнері', 'cmlz': 'Camelot LZSS (Mario Tennis GBC)',
@@ -365,12 +365,13 @@ def gsun_scan(rom):
     if _GSUN_SIG not in rom[:0x100000]:
         return []
     g = rom.find(_GSUN_GETFILE, 0, 0x100000)
-    if g < 0:
-        return []
-    lit = ((g + 4) & ~3) + 4      # LDR R3,[PC,#4]
-    tab = int.from_bytes(rom[lit:lit + 4], 'little') - 0x08000000
-    if not 0 <= tab < n - 4:
-        return []
+    if g >= 0:
+        lit = ((g + 4) & ~3) + 4      # LDR R3,[PC,#4]
+        tab = int.from_bytes(rom[lit:lit + 4], 'little') - 0x08000000
+        if not 0 <= tab < n - 4:
+            return []
+    else:
+        tab = n                       # без таблиці файлів (Mario Tennis: Power Tour) — лише вказівники
     files = []
     i = tab
     while i + 4 <= n:
