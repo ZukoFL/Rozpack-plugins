@@ -1,4 +1,4 @@
-"""Плагін Rozpack. GBA: WarioWare, Inc.: Mega Microgame$! / Minigame Mania — графіка в «описах» Nintendo R&D1.
+"""Плагін Rozpack. GBA: WarioWare, Inc.: Mega Microgame$! / Minigame Mania і WarioWare: Twisted! — графіка в «описах» Nintendo R&D1.
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
@@ -25,7 +25,7 @@ FORMATS = {'wwg': 'WarioWare: RLE півслів (+ блоки на 2/4 коль
 #  найменша з частин).
 # =====================================================================
 
-_CODES = (b'AZWE', b'AZWP', b'AZWJ')
+_CODES = (b'AZWE', b'AZWP', b'AZWJ', b'RZWE', b'RZWP', b'RZWJ')
 _P0 = 0x08000000
 
 def segs(r,c,seg):
@@ -97,95 +97,6 @@ def ww_decode(r,d):
     else:
         L=r[w0-0x8000000:w0-0x8000000+2*nl]
     return rle(L,vals)
-
-def ctrl_bytes(vals):
-    out=bytearray()
-    for t in vals:
-        k=(t-1)//255
-        out+=b'\0'*k+bytes([t-255*k])
-    return bytes(out)
-def rle_split(H):
-    """H: list of halfwords -> (lits list, vals)"""
-    N=len(H);vals=[];lits=[];i=0
-    cur=0  # current literal count
-    while i<N:
-        # run length of H[i]==H[i-1]
-        if i>0 and cur>=0 and H[i]==H[i-1]:
-            j=i
-            while j<N and H[j]==H[i-1]: j+=1
-            r=j-i
-            if r>=2 and cur>0:
-                vals.append(cur);vals.append(r);cur=0;i=j;continue
-        lits.append(H[i]);cur+=1;i+=1
-    if cur: vals.append(cur)
-    return lits,vals
-def nib(h): return {(h>>s)&15 for s in (0,4,8,12)}
-def codec2(L):
-    N=len(L);INF=1<<60
-    ns=[nib(h) for h in L]
-    best=[INF]*(N+1);ch=[None]*N;best[N]=0
-    for i in range(N-1,-1,-1):
-        b=16+9+best[i+1];c=('l',)
-        # mode2
-        s=set();g=0;j=i
-        while g<256 and j+4<=N:
-            s|=ns[j]|ns[j+1]|ns[j+2]|ns[j+3]
-            if len(s)>2: break
-            g+=1;j+=4
-            v=2+16+16*(g+1)+16*g+best[j]  # bits: C+D flags(2) + fp(16) + g*16
-            v=18+16*g+best[j]
-            if v<b: b=v;c=('2',g,frozenset(s))
-        # mode3
-        if i<N:
-            s=set(ns[i]);g=0;j=i+1
-            if len(s)<=4:
-                while g<256 and j+2<=N:
-                    s|=ns[j]|ns[j+1]
-                    if len(s)>4: break
-                    g+=1;j+=2
-                    v=2+32+16*g+best[j]
-                    if v<b: b=v;c=('3',g,frozenset(s))
-        best[i]=b;ch[i]=c
-    A=bytearray();cbits=[];dbits=[];i=0;ops=0
-    while i<N:
-        c=ch[i];ops+=1
-        if c[0]=='l':
-            A+=struct.pack('<H',L[i]);cbits.append(0);i+=1
-        elif c[0]=='2':
-            g=c[1];cols=sorted(c[2])+[0]*(2-len(c[2]));cols=cols[:2]
-            idx={v:k for k,v in enumerate(cols)}
-            A+=struct.pack('<H',cols[0]|cols[1]<<4|(g-1)<<8)
-            for q in range(g):
-                ip=0
-                for t in range(4):
-                    h=L[i+4*q+t]
-                    for j in range(4): ip|=idx[(h>>(4*j))&15]<<(t*4+j)
-                A+=struct.pack('<H',ip)
-            cbits.append(1);dbits.append(0);i+=4*g
-        else:
-            g=c[1];cols=sorted(c[2])+[0]*(4-len(c[2]));cols=cols[:4]
-            idx={v:k for k,v in enumerate(cols)}
-            A+=struct.pack('<H',cols[0]|cols[1]<<4|cols[2]<<8|cols[3]<<12)
-            h=L[i];x=(g-1)
-            for j in range(4): x|=idx[(h>>(4*j))&15]<<(8+2*j)
-            A+=struct.pack('<H',x)
-            for q in range(g):
-                ip=0
-                for t in range(2):
-                    h=L[i+1+2*q+t]
-                    for j in range(4): ip|=idx[(h>>(4*j))&15]<<(t*8+2*j)
-                A+=struct.pack('<H',ip)
-            cbits.append(1);dbits.append(1);i+=1+2*g
-    def words(bits):
-        w=bytearray()
-        for k in range(0,max(len(bits),1)+31,32):
-            v=0
-            for j,b in enumerate(bits[k:k+32]): v|=b<<j
-            w+=struct.pack('<I',v)
-            if k+32>len(bits): break
-        return bytes(w)
-    return bytes(A),words(cbits),words(dbits),ops
-
 
 def ww_scan(rom):
     r = bytes(rom)
@@ -306,6 +217,113 @@ def unpack(rom, e):
     return (x, e[2]) if x else None
 
 
+# ---- кодувальник (оптимальний розбір блоків, кілька порогів RLE — береться найкоротший) ----
+def nib_enc(lit):
+    """-> (data halfwords, Pbits, Qbits, n2)"""
+    N = len(lit)
+    nibs = [frozenset((v & 15, v >> 4 & 15, v >> 8 & 15, v >> 12)) for v in lit]
+    def maxend(lim):
+        me = [0] * N; cnt = {}; j = 0
+        for i in range(N):
+            if j < i: j = i; cnt = {}
+            while j < N:
+                new = [x for x in nibs[j] if x not in cnt]
+                if len(cnt) + len(new) > lim: break
+                for x in nibs[j]: cnt[x] = cnt.get(x, 0) + 1
+                j += 1
+            me[i] = j
+            if j > i:
+                for x in nibs[i]:
+                    cnt[x] -= 1
+                    if not cnt[x]: del cnt[x]
+        return me
+    m2 = maxend(2); m4 = maxend(4)
+    INF = 1 << 60
+    best = [INF] * (N + 1); ch = [None] * (N + 1); best[N] = 0
+    for i in range(N - 1, -1, -1):
+        b = 17 + best[i + 1]; c = ('r',)
+        kmax = min(256, (m2[i] - i) // 4)
+        for k in range(1, kmax + 1):
+            v = 18 + 16 * k + best[i + 4 * k]
+            if v < b: b, c = v, ('a', k)
+        gmax = min(256, (m4[i] - i - 1) // 2)
+        for g in range(1, gmax + 1):
+            v = 34 + 16 * g + best[i + 1 + 2 * g]
+            if v < b: b, c = v, ('b', g)
+        best[i] = b; ch[i] = c
+    data = []; P = []; Q = []; i = 0; n2 = 0
+    while i < N:
+        c = ch[i]; n2 += 1
+        if c[0] == 'r':
+            P.append(0); data.append(lit[i]); i += 1
+        elif c[0] == 'a':
+            k = c[1]; seg = lit[i:i + 4 * k]
+            cols = sorted(set().union(*[nibs[i + t] for t in range(4 * k)]))
+            if len(cols) == 1: cols = cols * 2
+            ix = {cols[0]: 0, cols[1]: 1}
+            P.append(1); Q.append(0)
+            data.append(cols[0] | cols[1] << 4 | (k - 1) << 8)
+            for g in range(k):
+                w = 0
+                for h in range(4):
+                    v = seg[4 * g + h]
+                    for t in range(4): w |= ix[v >> (4 * t) & 15] << (4 * h + t)
+                data.append(w)
+            i += 4 * k
+        else:
+            g = c[1]; seg = lit[i:i + 1 + 2 * g]
+            cols = sorted(set().union(*[nibs[i + t] for t in range(1 + 2 * g)]))
+            while len(cols) < 4: cols.append(cols[0])
+            ix = {}
+            for t, x in enumerate(cols): ix.setdefault(x, t)
+            P.append(1); Q.append(1)
+            data.append(cols[0] | cols[1] << 4 | cols[2] << 8 | cols[3] << 12)
+            w = g - 1
+            for t in range(4): w |= ix[seg[0] >> (4 * t) & 15] << (8 + 2 * t)
+            data.append(w)
+            for q in range(g):
+                w = 0
+                for h in range(2):
+                    v = seg[1 + 2 * q + h]
+                    for t in range(4): w |= ix[v >> (4 * t) & 15] << (8 * h + 2 * t)
+                data.append(w)
+            i += 1 + 2 * g
+    return data, P, Q, n2
+
+def _bits(b):
+    out = bytearray()
+    for i in range(0, max(len(b), 1), 32):
+        w = 0
+        for k, x in enumerate(b[i:i + 32]): w |= x << k
+        out += struct.pack('<I', w)
+    return bytes(out)
+
+def _cnt(v):
+    out = bytearray(); z = (v - 1) // 255
+    out += b'\0' * z; out.append(v - 255 * z); return out
+
+def rle_enc(h, T):
+    """-> (lit list, control bytes, n runs)"""
+    N = len(h); lit = []; ctl = bytearray(); n = 0; i = 0
+    while i < N:
+        # copy run from i: find first j>=i such that h[j]==h[j+1]==... run len >= T+1
+        j = i
+        while True:
+            if j >= N: break
+            k = j + 1
+            while k < N and h[k] == h[j]: k += 1
+            if k - j - 1 >= T: break
+            j = k
+        if j >= N:
+            lit += h[i:N]; ctl += _cnt(N - i); n += 1; break
+        k = j + 1
+        while k < N and h[k] == h[j]: k += 1
+        lit += h[i:j + 1]; ctl += _cnt(j + 1 - i); n += 1
+        ctl += _cnt(k - j - 1); n += 1
+        i = k
+    return lit, bytes(ctl), n
+
+
 def pack(data, kind, meta):
     data = bytes(data)
     if len(data) % 2:
@@ -313,23 +331,36 @@ def pack(data, kind, meta):
     if len(data) // 2 > 0xFFFF:
         raise ValueError('Забагато даних: максимум 65535 півслів.')
     H = list(struct.unpack('<%dH' % (len(data) // 2), data))
-    lits, vals = rle_split(H)
-    blob = bytearray(ctrl_bytes(vals))
-    if (meta or {}).get('fl'):
-        A, C, D, ops = codec2(lits)
+    fl = (meta or {}).get('fl')
+    best = None
+    for T in ((2, 3, 4, 6, 8) if fl else (1, 2, 3)):
+        lits, ctl, nseg = rle_enc(H, T)
+        if nseg > 0xFFFF:
+            continue
+        blob = bytearray(ctl)
+        if fl:
+            d, P, Q, ops = nib_enc(lits)
+            if ops > 0xFFFF:
+                continue
+            A = struct.pack('<%dH' % len(d), *d)
+            C = _bits(P)
+            D = _bits(Q) if Q else b''
+            blob += b'\0' * (-len(blob) % 4)
+            offA = len(blob) + 16
+            offC = offA + len(A) + (-(offA + len(A)) % 4)
+            offD = offC + len(C) if D else offC      # бітів D немає — вказівник може бути будь-яким
+            blob += struct.pack('<IHHII', offA, len(lits), ops, offC, offD)     # відносні — див. update_table_entry
+            blob += A + b'\0' * (-len(A) % 4)
+            blob += C + D
+        else:
+            blob += b'\0' * (len(blob) % 2)
+            blob += struct.pack('<%dH' % len(lits), *lits)
         blob += b'\0' * (-len(blob) % 4)
-        q = len(blob)
-        offA = q + 16
-        offC = offA + len(A) + (-(offA + len(A)) % 4)
-        offD = offC + len(C)
-        blob += struct.pack('<IHHII', offA, len(lits), ops, offC, offD)     # відносні — див. update_table_entry
-        blob += A + b'\0' * (-len(A) % 4)
-        blob += C + D
-    else:
-        blob += b'\0' * (len(blob) % 2)
-        blob += struct.pack('<%dH' % len(lits), *lits)
-    blob += b'\0' * (-len(blob) % 4)
-    return bytes(blob)
+        if best is None or len(blob) < len(best):
+            best = bytes(blob)
+    if best is None:
+        raise ValueError('Забагато сегментів для формату гри (максимум 65535).')
+    return best
 
 
 def probe_block(rom, off, kind, max_size, strict):

@@ -150,9 +150,10 @@
   tales_phantasia_gba.py Tales of Phantasia (GBA): блоки BIOS у контейнерах [F0][шари] (Huffman → LZ77, RLE →
                    Huffman → LZ77…; тайли й карти локацій, фони, портрети — 989), а також LZ77 і Huffman із
                    вказівниками, які відкидає стандартний фільтр (362); блок можна переносити
-  warioware_gba.py WarioWare, Inc.: Mega Microgame$! / Minigame Mania (GBA): власне стиснення за описами — RLE
-                   півслів і блоки на 2/4 кольори (тайли, карти, спрайти; 1070 блоків); блок можна переносити
-                   (плагін переписує опис)
+  warioware_gba.py WarioWare, Inc.: Mega Microgame$! / Minigame Mania і WarioWare: Twisted! (GBA): власне
+                   стиснення за описами — RLE півслів і блоки на 2/4 кольори (тайли, карти, спрайти, кадри
+                   заставок; Mega Microgame$ — 1066 блоків, Twisted — 2493); стискач коротший за оригінальний,
+                   тож змінений блок зазвичай влазить на місце; блок можна переносити (плагін переписує опис)
   konami.py        Konami LZ (SNES, у т.ч. Dracula X, The Adventures of Batman & Robin і Batman Returns, Super Castlevania IV, TMNT: Tournament Fighters, Tiny Toon Adventures: Buster Busts Loose), Konami LZ Sunset Riders (SNES, з повторами за абсолютною позицією), LZ з бітами-прапорцями Axelay (SNES), Konami LZSS і LZ (Mega Drive, у т.ч. Castlevania: Bloodlines,
                    TMNT: Tournament Fighters, Tiny Toon Adventures: Acme All-Stars і Animaniacs), Metal Gear Solid GBC,
                    Castlevania Legends / TMNT III, TMNT: Back from the Sewers (GB, RLE: тайли і карти),
