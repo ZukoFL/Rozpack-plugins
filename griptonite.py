@@ -14,7 +14,8 @@ FORMATS = {'pucr': 'Griptonite: Pucrunch (LZ + RLE з гамма-кодами)',
            'hpgb': 'Griptonite: бітовий LZ (гамма-коди, RLE з таблицею байтів)',
            'hpgs': 'Griptonite: бітовий LZ без заголовка ресурсу (фони; лише заміна на місці)',
            'hpga': 'Griptonite: байтовий LZ/RLE (кадри спрайтів)',
-           'hpfs': 'Griptonite: набір кадрів спрайта (байтовий LZ/RLE, RLE BIOS, сирі)'}
+           'hpfs': 'Griptonite: набір кадрів спрайта (байтовий LZ/RLE, RLE BIOS, сирі)',
+           'hpgt': 'Griptonite: набір тайлів з кодами Хаффмана (The Third Age)'}
 
 # ============================== Pucrunch (The Two Towers) ==============================
 # =====================================================================
@@ -922,6 +923,199 @@ def hpga_pack(data, meta):
     return struct.pack('<I', len(d) << 8 | 0x70 | fl) + z
 
 
+# =====================================================================
+#  Набори тайлів з кодами Хаффмана (The Lord of the Rings: The Third Age — тайли полів бою).
+#  Ресурс: [a, 2][N, 2][список довжин — ресурс hpgb, a байтів][4 байти][таблиця 124h][біти].
+#  Список: [N, 2] і для кожного тайла байт b — довжина коду тайла = b + 32 біти (FFh — далі
+#  16-бітна довжина, старший байт першим); гра за ним рахує, з якого біта починається кожен
+#  тайл. Таблиця: кількості кодів довжин 1..18, початки груп (18 байтів), символи (байти
+#  тайла). Тайл — 32 символи; біти читаються зі слів, молодший першим; канонічні коди.
+#  Розпаковувач — ARM у IWRAM (копія в ROM). Стискач будує нову таблицю для своїх даних.
+# =====================================================================
+_TP_REV = [format(i, '08b')[::-1] for i in range(256)]
+
+
+def tp_parse(r, R):
+    n = len(r)
+    if R + 0x140 > n:
+        return None
+    a, N = struct.unpack_from('<HH', r, R)
+    if not N or a < 8 or a & 3 or R + a + 8 + 0x124 > n or r[R + 4] not in (0x60, 0x70, 0xE0, 0xF0):
+        return None
+    x = hp_unpack(r, R + 4)
+    if not x:
+        return None
+    lst = x[0]
+    if len(lst) < 2 or (lst[0] | lst[1] << 8) != N:
+        return None
+    L = []
+    i = 2
+    while i < len(lst):
+        b = lst[i]
+        i += 1
+        if b == 0xFF:
+            if i + 2 > len(lst):
+                return None
+            L.append(lst[i] << 8 | lst[i + 1])
+            i += 2
+        else:
+            L.append(b + 32)
+    if len(L) < N:
+        return None
+    T = R + a + 8
+    tab = r[T:T + 0x124]
+    s = 0
+    for l in range(18):
+        if tab[0x12 + l] != s & 0xFF:
+            return None
+        s += tab[l]
+    if not 1 <= s <= 256:
+        return None
+    nbits = sum(L[:N])
+    if (T + 0x124) * 8 + nbits > n * 8:
+        return None
+    return a, N, L, T, x[2], x[3], nbits
+
+
+def tp_decode(r, R, info=None):
+    p = info or tp_parse(r, R)
+    if not p:
+        return None
+    a, N, L, T, kind, par, nbits = p
+    tab = r[T:T + 0x124]
+    d0 = T + 0x124
+    bits = ''.join([_TP_REV[b] for b in r[d0:d0 + (nbits + 7) // 8 + 4]])
+    # таблиця кодів: рядок бітів → символ
+    codes = {}
+    code = 0
+    k = 0
+    for l in range(18):
+        for j in range(tab[l]):
+            codes[format(code + j, '0%db' % (l + 1))] = tab[0x24 + k]
+            k += 1
+        code = (code + tab[l]) << 1
+    out = bytearray()
+    pos = 0
+    for t in range(N):
+        st = pos
+        for _ in range(32):
+            l = 1
+            while True:
+                c = codes.get(bits[pos:pos + l])
+                if c is not None:
+                    break
+                l += 1
+                if l > 18:
+                    return None
+            out.append(c)
+            pos += l
+        if pos - st != L[t]:
+            return None
+    return bytes(out), (d0 - R) + (pos + 7) // 8
+
+
+def _tp_lens(freq, maxlen=18):
+    import heapq
+    syms = [s for s in range(256) if freq[s]]
+    if len(syms) == 1:
+        return {syms[0]: 1}
+    f = list(freq)
+    while True:
+        h = [(f[s], i, [s]) for i, s in enumerate(syms)]
+        heapq.heapify(h)
+        Ln = dict.fromkeys(syms, 0)
+        c = len(h)
+        while len(h) > 1:
+            x = heapq.heappop(h)
+            y = heapq.heappop(h)
+            for s in x[2] + y[2]:
+                Ln[s] += 1
+            c += 1
+            heapq.heappush(h, (x[0] + y[0], c, x[2] + y[2]))
+        if max(Ln.values()) <= maxlen:
+            return Ln
+        f = [(v >> 1) + 1 if v else 0 for v in f]
+
+
+def tp_pack(data, meta):
+    d = bytes(data)
+    m = meta or {}
+    N = m['N']
+    if len(d) != N * 32:
+        raise ValueError('Розмір має бути рівно %d байтів (%d тайлів по 32).' % (N * 32, N))
+    freq = [0] * 256
+    for c in d:
+        freq[c] += 1
+    Ln = _tp_lens(freq)
+    order = sorted(Ln, key=lambda s: (Ln[s], s))
+    cnt = [0] * 18
+    for s in order:
+        cnt[Ln[s] - 1] += 1
+    tab = bytearray(0x124)
+    tab[0:18] = bytes(cnt)
+    acc = 0
+    for l in range(18):
+        tab[0x12 + l] = acc & 0xFF
+        acc += cnt[l]
+    for i, s in enumerate(order):
+        tab[0x24 + i] = s
+    code = {}
+    c = 0
+    k = 0
+    for l in range(18):
+        for j in range(cnt[l]):
+            code[order[k]] = format(c + j, '0%db' % (l + 1))
+            k += 1
+        c = (c + cnt[l]) << 1
+    parts = []
+    lens = []
+    for t in range(N):
+        sbits = ''.join([code[x] for x in d[32 * t:32 * t + 32]])
+        parts.append(sbits)
+        lens.append(len(sbits))
+    bits = ''.join(parts)
+    bits += '0' * (-len(bits) % 32)
+    stream = bytes(int(bits[i:i + 8][::-1], 2) for i in range(0, len(bits), 8))
+    lst = bytearray(struct.pack('<H', N))
+    for v in lens + m.get('extra', []):
+        if v - 32 < 0xFF:
+            lst.append(v - 32)
+        else:
+            lst += bytes((0xFF, v >> 8, v & 0xFF))
+    if m.get('lk') == 'hpga':
+        z = hpga_pack(bytes(lst), {'fl': 0})
+    else:
+        z = hpgb_pack(bytes(lst), {'fl': 0, 'hint': m.get('hint'), 'T': m.get('T', '')})
+    z += bytes(-len(z) % 4)
+    if len(z) > 0xFFFF:
+        raise ValueError('Список довжин завеликий')
+    return struct.pack('<HH', len(z), N) + z + bytes.fromhex(m.get('x', '00000000')) + bytes(tab) + stream
+
+
+def tp_scan(r, targets):
+    out = []
+    for R in targets:
+        if R + 8 > len(r):
+            continue
+        a, N = struct.unpack_from('<HH', r, R)
+        if not N or a < 8 or a & 3 or r[R + 4] not in (0x60, 0x70, 0xE0, 0xF0):
+            continue
+        p = tp_parse(r, R)
+        if not p:
+            continue
+        a, N, L, T, kind, par, nbits = p
+        # швидка перевірка: перші тайли мають розпакуватися рівно у свої довжини
+        q = tp_decode(r, R, (a, min(N, 4), L, T, kind, par, sum(L[:min(N, 4)])))
+        if not q:
+            continue
+        cl = (T + 0x124 - R) + (nbits + 7) // 8
+        cl = (cl + 3) & ~3
+        out.append([R, N * 32, min(cl, len(r) - R), 'hpgt',
+                    {'N': N, 'extra': L[N:], 'x': r[R + a + 4:R + a + 8].hex(), 'lk': kind,
+                     'hint': par.get('hint'), 'T': par.get('T', '')}])
+    return out
+
+
 def hp_scan(rom):
     r = bytes(rom)
     n = len(r)
@@ -931,8 +1125,12 @@ def hp_scan(rom):
         a.byteswap()
     out = []
     res_streams = set()
-    for t in sorted({w - 0x08000000 for w in a if 0x08000000 <= w < 0x08000000 + n and not w & 3}):
-        if t + 8 > n:
+    targets = sorted({w - 0x08000000 for w in a if 0x08000000 <= w < 0x08000000 + n and not w & 3})
+    tps = tp_scan(r, targets)
+    tpo = {e[0] for e in tps}
+    out += tps
+    for t in targets:
+        if t + 8 > n or t in tpo:
             continue
         b0 = r[t]
         typ = (b0 >> 4) & 7
@@ -1177,8 +1375,18 @@ class FSFmt(Fmt):
 
 
 
+def _eeprom16(rom):
+    """ROM до 16 МБ із збереженнями EEPROM: рости далі не можна — там адреси EEPROM."""
+    return len(rom) <= 0x1000000 and bytes(rom).find(b'EEPROM_V') >= 0
+
+
 class HPFmt(Fmt):
     WARN_BIGGER = True
+
+    def rom_limit(self, dlg):
+        if _eeprom16(dlg.app.rom):
+            return 0x1000000, '16 МБ (вище — адреси збережень EEPROM)'
+        return None
 
     def in_place(self, dlg):
         return dlg.entry[3] == 'hpgs'
@@ -1214,6 +1422,8 @@ def hp_scan_full(rom, platform, opt):
 
 
 def hp_unpack_e(rom, e):
+    if e[3] == 'hpgt':
+        return tp_decode(bytes(rom), e[0])
     if e[3] == 'hpfs':
         return fs_unpack(rom, e)
     if e[3] == 'hpgs':
@@ -1226,6 +1436,8 @@ def hp_unpack_e(rom, e):
 
 
 def hp_pack(data, kind, meta):
+    if kind == 'hpgt':
+        return tp_pack(data, meta)
     if kind == 'hpfs':
         return fs_pack(data, meta)
     n = (meta or {}).get('n')
@@ -1239,6 +1451,9 @@ def hp_pack(data, kind, meta):
 
 
 def hp_probe_block(rom, off, kind, max_size, strict):
+    if kind == 'hpgt':
+        x = tp_decode(bytes(rom), off)
+        return (len(x[0]), x[1]) if x else None
     if kind == 'hpfs':
         return None
     if kind == 'hpgs':
@@ -1282,4 +1497,4 @@ def probe_block(rom, off, kind, max_size, strict):
     return hp_probe_block(rom, off, kind, max_size, strict)
 
 
-BEHAVIORS = {'pucr': PUFmt, 'hpgb': HPFmt, 'hpgs': HPFmt, 'hpga': HPFmt, 'hpfs': FSFmt}
+BEHAVIORS = {'pucr': PUFmt, 'hpgb': HPFmt, 'hpgs': HPFmt, 'hpga': HPFmt, 'hpfs': FSFmt, 'hpgt': HPFmt}
