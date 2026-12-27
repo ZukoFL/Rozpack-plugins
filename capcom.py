@@ -10,7 +10,8 @@ NAME = 'Capcom'
 PLATFORMS = ('gba', 'nds', 'snes', 'gb', 'md')
 ORDER = 10
 FORMATS = {'capcom': 'Capcom LZ', 'mmx': 'Capcom MMX', 'bofm': 'Capcom BoF', 'bof2': 'Capcom BoF2', 'cap8': 'Capcom 8', 'gbcap': 'Capcom GB', 'oosz': 'Capcom GBC', 'dwrl': 'Capcom RLE з маркером', 'cff3': 'Capcom LZ (Final Fight 3)', 'dcbg': "Capcom, тайли фонів (Demon's Crest)", 'dcsp': "Capcom, спрайти (Demon's Crest)", 'cff2': 'Capcom LZ (Final Fight 2)', 'wglz': 'Capcom LZ (War of the Gems)', 'wgtl': 'Capcom, тайли з масками (War of the Gems, Bonkers)', 'wgsz': 'Capcom LZSS 2 КБ (War of the Gems)', 'ssf2': 'Capcom, групи з масками (Super Street Fighter II)', 'krlz': 'Capcom LZSS (Knights of the Round)', 'sgng': "Capcom LZ (Super Ghouls'n Ghosts, GBA)", 'kdpl': 'Capcom, тайли по площинах (The King of Dragons)',
-           'mmww': 'Capcom LZSS (Mega Man: The Wily Wars, MD)'}
+           'mmww': 'Capcom LZSS (Mega Man: The Wily Wars, MD)',
+           'bnlz': 'LZ77 BIOS (Mega Man Battle Network, вказівники зі старшим бітом)'}
 
 
 _CAPCOM_SIG = _re.compile(
@@ -4470,13 +4471,157 @@ class CapcomWWFmt(Fmt):
         x = ww_decode(app.rom, target)
         return [[target, len(x[0]), x[1], 'mmww', entry[4]]] if x else []
 
+# =====================================================================
+#  Mega Man Battle Network (GBA): звичайний LZ77 BIOS, але вказівники на стиснені дані
+#  позначені старшим бітом (88xxxxxxh), а частина блоків лежить в описах карт за 32-бітовими
+#  зсувами від початку опису. Стандартне сканування таких блоків не бачить (вказівник не
+#  схожий на адресу, розмір не кратний 32). Блоки з вказівником можна переносити (Rozpack
+#  перепише вказівник, зберігши старший біт), блоки за зсувами — лише заміна на місці.
+# =====================================================================
+def _bn_lz_opt(d, mind=2, depth=4096):
+    """Оптимальний LZ77 BIOS, безпечний для VRAM (відстань ≥ 2), без вирівнювання в кінці."""
+    n=len(d);head={};prev=[-1]*n;M=[None]*n
+    for i in range(n):
+        if i+3<=n:
+            k=d[i:i+3];j=head.get(k,-1);bl=2;cnt=0;lim=min(18,n-i);lst=[]
+            while j>=0 and i-j<=4096 and cnt<depth:
+                if i-j>=mind and bl<lim and d[j+bl]==d[i+bl]:
+                    l=3
+                    while l<lim and d[j+l]==d[i+l]: l+=1
+                    if l>bl:
+                        bl=l;lst.append((l,i-j))
+                        if l==lim: break
+                j=prev[j];cnt+=1
+            M[i]=lst;prev[i]=head.get(k,-1);head[k]=i
+    cost=[0]*(n+1);ch=[None]*n
+    for i in range(n-1,-1,-1):
+        best=9+cost[i+1];b=None;lo=3
+        for L,dd in (M[i] or ()):
+            for l in range(lo,L+1):
+                v=17+cost[i+l]
+                if v<best: best,b=v,(l,dd)
+            lo=L+1
+        cost[i]=best;ch[i]=b
+    out=bytearray((0x10,n&255,n>>8&255,n>>16&255));i=0
+    while i<n:
+        fp=len(out);out.append(0);f=0
+        for k in range(8):
+            if i>=n: break
+            c=ch[i]
+            if c is None: out.append(d[i]);i+=1
+            else:
+                l,dd=c;x=dd-1;f|=0x80>>k;out.append(((l-3)<<4)|(x>>8));out.append(x&255);i+=l
+        out[fp]=f
+    return bytes(out)
+
+
+_BN_CODES = (b'AE2', b'A6B', b'A3X', b'B4W', b'B4B', b'BRB', b'BRK', b'BR5', b'BR6')
+
+
+def bn_scan(rom):
+    r = bytes(rom)
+    n = len(r)
+    if bytes(r[0xAC:0xAF]) not in _BN_CODES:
+        return []
+    refs = {}
+    hi = 0
+    for i, w in enumerate(struct.unpack('<%dI' % (n >> 2), r[:n & ~3])):
+        a = w & 0x7FFFFFFF
+        if 0x08000000 <= a < 0x08000000 + n:
+            refs.setdefault(a - 0x08000000, []).append((4 * i, w >> 31))
+            if w >> 31 and r[a - 0x08000000] == 0x10:
+                hi += 1
+    found = {}
+
+    def lz(t):
+        if t + 8 > n or r[t] != 0x10 or t & 3:
+            return None
+        p = probe(r, t)
+        if not p or p[0] < 32:
+            return None
+        cl = p[1]
+        e = (cl + 3) & ~3
+        if t + e <= n and not any(r[t + cl:t + e]):
+            cl = e
+        return p[0], cl
+
+    for t, rl in refs.items():
+        if not any(h for _q, h in rl) and t in found:
+            continue
+        x = lz(t)
+        if x:
+            found[t] = [t, x[0], x[1], 'bnlz', {'refs': [q for q, _h in rl], 'hi': [h for _q, h in rl]}]
+    for B in list(refs):
+        if B & 3:
+            continue
+        for k in range(64):
+            q = B + 4 * k
+            if q + 4 > n:
+                break
+            w = struct.unpack_from('<I', r, q)[0] & 0x7FFFFFFF
+            if not 4 <= w < 0x100000:
+                continue
+            t = B + w
+            if t in found:
+                continue
+            x = lz(t)
+            if x:
+                found[t] = [t, x[0], x[1], 'bnlz', {'arc': B}]
+    out = []
+    last = 0
+    for t in sorted(found):
+        if t < last:
+            continue
+        out.append(found[t])
+        last = t + found[t][2]
+    return out
+
+
+class CapcomBNFmt(Fmt):
+    WARN_BIGGER = True
+
+    def in_place(self, dlg):
+        return 'arc' in (dlg.entry[4] or {})
+
+    def in_place_why(self, dlg):
+        return 'на блок указує зсув усередині опису карти, а не вказівник'
+
+    def pointers(self, app, e):
+        return list((e[4] or {}).get('refs', ()))
+
+    def dialog_pointers(self, dlg):
+        return self.pointers(dlg.app, dlg.entry)
+
+    def pack_for(self, rom, e, data):
+        return bn_pack(data)
+
+    def target_problem(self, dlg, tgt):
+        if tgt & 3:
+            return ('BIOS читає ці дані словами: адреса має бути кратна 4.', True)
+        return None
+
+    def repoint(self, app, entry, target, ptrs):
+        m = entry[4] or {}
+        k = 0
+        for q, h in zip(m.get('refs', ()), m.get('hi', ())):
+            if q in ptrs:
+                struct.pack_into('<I', app.rom, q, (0x08000000 + target) | (h << 31))
+                k += 1
+        return k
+
+
+def bn_pack(data):
+    z = _bn_lz_opt(bytes(data), mind=2)
+    return z + bytes(-len(z) % 4)
+
+
 def scan_tables(rom, platform):
     if platform == 'snes':
         return mmx_scan(rom) + capsnes_scan(rom) + bofm_scan(rom) + bof2_scan(rom) + dc_scan(rom) + ff2_scan(rom) + wg_scan(rom) + sf_scan(rom) + kr_scan(rom) + bk_scan(rom) + kd_scan(rom)
     if platform == 'gb':
         return oosz_scan(rom) + dwrl_scan(rom)
     if platform in ('gba', 'nds'):
-        return capcom_scan(rom) + (sg_scan(rom) if platform == 'gba' else [])
+        return capcom_scan(rom) + (sg_scan(rom) + bn_scan(rom) if platform == 'gba' else [])
     if platform == 'md':
         return ww_scan(rom)
     return []
@@ -4484,6 +4629,9 @@ def scan_tables(rom, platform):
 
 def unpack(rom, e):
     f = e[3]
+    if f == 'bnlz':
+        p = probe(rom, e[0])
+        return (decompress(rom, e[0]), max(p[1], e[2])) if p else None
     if f == 'mmww':
         return ww_decode(rom, e[0])
     if f in ('dcbg', 'dcsp'):
@@ -4525,6 +4673,8 @@ def unpack(rom, e):
 
 
 def pack(data, kind, meta):
+    if kind == 'bnlz':
+        return bn_pack(data)
     if kind == 'mmww':
         return ww_encode(data)
     if kind in ('dcbg', 'dcsp'):
@@ -4573,6 +4723,9 @@ def pack(data, kind, meta):
 
 
 def probe_block(rom, off, kind, max_size, strict):
+    if kind == 'bnlz':
+        p = probe(rom, off)
+        return (p[0], p[1]) if p else None
     if kind == 'mmww':
         r = ww_decode(rom, off)
         return (len(r[0]), r[1]) if r else None
@@ -4588,4 +4741,4 @@ def probe_block(rom, off, kind, max_size, strict):
 BEHAVIORS = {'capcom': CapcomTableFmt, 'mmx': CapcomTableFmt, 'bofm': CapcomBoFFmt, 'bof2': CapcomBoFFmt,
              'cap8': Capcom8Fmt, 'gbcap': CapcomGBFmt, 'oosz': CapcomOraFmt, 'dwrl': CapcomDWFmt,
              'cff3': CapcomFF3Fmt, 'dcbg': CapcomDCFmt, 'dcsp': CapcomDCFmt, 'cff2': CapcomFF2Fmt,
-             'wglz': CapcomWGFmt, 'wgsz': CapcomWGFmt, 'wgtl': CapcomWGFmt, 'ssf2': CapcomSFFmt, 'krlz': CapcomKRFmt, 'sgng': CapcomSGFmt, 'kdpl': CapcomKDFmt, 'mmww': CapcomWWFmt}
+             'wglz': CapcomWGFmt, 'wgsz': CapcomWGFmt, 'wgtl': CapcomWGFmt, 'ssf2': CapcomSFFmt, 'krlz': CapcomKRFmt, 'sgng': CapcomSGFmt, 'kdpl': CapcomKDFmt, 'mmww': CapcomWWFmt, 'bnlz': CapcomBNFmt}
