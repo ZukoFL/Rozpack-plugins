@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Плагін Rozpack. Software Creations: ресурси Spider-Man and Venom: Maximum Carnage (Mega Drive і SNES) —
+"""Плагін Rozpack. Software Creations: ресурси Spider-Man and Venom: Maximum Carnage (Mega Drive і SNES), Double Dragon 3 і Blaster Master 2 (Mega Drive) —
 таблиця ресурсів із методами стиснення: RLE (набір маркерів, один маркер, повтор слів), кодек блоків
 тайлів по 16 байтів і кодек карт; LZ тайлів кімнат The Simpsons: Night of the Living Treehouse of
 Horror (GBC).
@@ -8,7 +8,7 @@ Horror (GBC).
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Software Creations (Maximum Carnage, Simpsons Treehouse of Horror)'
+NAME = 'Software Creations (Maximum Carnage, Double Dragon 3, Blaster Master 2, Simpsons Treehouse of Horror)'
 PLATFORMS = ('md', 'gb', 'snes')
 ORDER = 80
 FORMATS = {'scb': 'SC RLE (набір маркерів)', 'scr': 'SC RLE (маркер)', 'scw': 'SC RLE слів',
@@ -361,23 +361,18 @@ def enc4b(d, maxcand=64):
 
 
 def sc_tables(r):
-    m = _SC_TAB.search(r)
-    if not m:
-        return None
-    tm, ts, tp = (int.from_bytes(m.group(k), 'big') for k in (1, 2, 3))
-    n = (tp - tm) // 2
-    if n <= 0 or ts - tp != 4 * n or ts + 2 * n > len(r):
-        return None
-    return tm, tp, ts, n
-
-
-def sc_base(r):
-    """Зсув, який код додає до адреси з таблиці (ADDI.L #база,D1 після SWAP; Double Dragon 3 — не нуль)."""
-    m = _SC_TAB.search(r)
-    e = m.end() if m else -1
-    if m and r[e:e + 2] == b'\x06\x81':
-        return int.from_bytes(r[e + 2:e + 6], 'big')
-    return 0
+    """Усі таблиці ресурсів у ромі: [(метод, адреса, розмір, к-сть, база)]. У Blaster Master 2 їх дві
+    (загальна й таблиця рівнів зі своєю базою адрес)."""
+    out = []
+    for m in _SC_TAB.finditer(r):
+        tm, ts, tp = (int.from_bytes(m.group(k), 'big') for k in (1, 2, 3))
+        n = (tp - tm) // 2
+        if n <= 0 or ts - tp != 4 * n or ts + 2 * n > len(r):
+            continue
+        e = m.end()
+        base = int.from_bytes(r[e + 2:e + 6], 'big') if r[e:e + 2] == b'\x06\x81' else 0
+        out.append((tm, tp, ts, n, base))
+    return out
 
 
 def sc_decode(r, kind, o, s):
@@ -390,35 +385,36 @@ def sc_decode(r, kind, o, s):
 
 def sc_scan(rom):
     r = bytes(rom)
-    t = sc_tables(r)
-    if not t:
-        return []
-    tm, tp, ts, n = t
-    base = sc_base(r)
-    groups = {}
-    for i in range(n):
-        meth = r[tm + 2 * i] << 8 | r[tm + 2 * i + 1]
-        kind = _SC_KIND.get(meth)
-        if not kind:
-            continue
-        p = (r[tp + 4 * i + 2] << 24 | r[tp + 4 * i + 3] << 16 | r[tp + 4 * i] << 8 | r[tp + 4 * i + 1]) + base
-        s = r[ts + 2 * i] << 8 | r[ts + 2 * i + 1]
-        if not s or p + s > len(r):
-            continue
-        g = groups.setdefault((p, kind, s), [])
-        g.append(i)
     res = []
-    for (p, kind, s), ids in sorted(groups.items()):
-        try:
-            x = sc_decode(r, kind, p, s)
-        except (IndexError, ValueError):
-            x = None
-        if x:
-            m = {'ids': tuple(ids), 'tabs': (tm, tp, ts)}
-            if base:
-                m['base'] = base
-            res.append([p, len(x), s, kind, m])
-    return res
+    seen = set()
+    for tm, tp, ts, n, base in sc_tables(r):
+        groups = {}
+        for i in range(n):
+            meth = r[tm + 2 * i] << 8 | r[tm + 2 * i + 1]
+            kind = _SC_KIND.get(meth)
+            if not kind:
+                continue
+            p = ((r[tp + 4 * i + 2] << 24 | r[tp + 4 * i + 3] << 16 | r[tp + 4 * i] << 8 | r[tp + 4 * i + 1])
+                 + base) & 0xFFFFFFFF
+            s = r[ts + 2 * i] << 8 | r[ts + 2 * i + 1]
+            if not s or p + s > len(r):
+                continue
+            g = groups.setdefault((p, kind, s), [])
+            g.append(i)
+        for (p, kind, s), ids in sorted(groups.items()):
+            if p in seen:
+                continue
+            try:
+                x = sc_decode(r, kind, p, s)
+            except (IndexError, ValueError):
+                x = None
+            if x:
+                m = {'ids': tuple(ids), 'tabs': (tm, tp, ts)}
+                if base:
+                    m['base'] = base
+                res.append([p, len(x), s, kind, m])
+                seen.add(p)
+    return sorted(res)
 
 
 def sc_unpack(rom, e):
@@ -445,7 +441,7 @@ class SCFmt(MDGameFmt):
 
     def update_table_entry(self, app, entry, target, data_len, mode2):
         tm, tp, ts = entry[4]['tabs']
-        v = target - entry[4].get('base', 0)
+        v = (target - entry[4].get('base', 0)) & 0xFFFFFFFF
         for i in entry[4]['ids']:
             struct.pack_into('>HH', app.rom, tp + 4 * i, v & 0xFFFF, v >> 16)
         return ', оновлено записи %s у таблиці ресурсів' % ', '.join('#%d' % i for i in entry[4]['ids'])
@@ -845,7 +841,7 @@ def detect(rom, platform):
         return _SG_SIG.search(bytes(rom), 0, 0x4000) is not None
     if platform == 'snes':
         return scs_tables(bytes(rom)) is not None
-    return platform == 'md' and sc_tables(bytes(rom)) is not None
+    return platform == 'md' and bool(sc_tables(bytes(rom)))
 
 
 def scan_tables(rom, platform):
