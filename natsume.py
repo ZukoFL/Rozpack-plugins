@@ -6,7 +6,7 @@ from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, до
 import bisect as _bisect
 
 API = 1
-NAME = 'Natsume (Action Man: Search for Base X, Croc 2, Ninja Gaiden Shadow, The Ninja Warriors)'
+NAME = 'Natsume (Action Man: Search for Base X, Croc 2, Ninja Gaiden Shadow, The Ninja Warriors, Wild Guns)'
 PLATFORMS = ('gb', 'snes')
 ORDER = 79
 FORMATS = {'natlz': 'Natsume LZSS', 'ngsc': 'Natsume: повтори з 7 відстаней (Ninja Gaiden Shadow)',
@@ -964,7 +964,7 @@ class NinjaWarriorsFmt(Fmt):
                 app.rom[x[1]:x[1] + 2] = bytes((a & 0xFF, a >> 8 & 0xFF))
                 app.rom[x[2]] = a >> 16
             n += 1
-        if target != entry[0] and n == len(self._refs(entry)):
+        if target != entry[0] and n == len(self._refs(entry)) and not entry[4].get('keep'):
             # старий блок більше ніхто не читає — затираємо, щоб сканер не показував його вдруге
             app.rom[entry[0]:entry[0] + entry[2]] = b'\xff' * entry[2]
         return n
@@ -978,6 +978,108 @@ class NinjaWarriorsFmt(Fmt):
             return []
         x = nw_decode(app.rom, target)
         return [[target, len(x[0]), x[1], 'nwlz', entry[4]]] if x else []
+
+
+# =====================================================================
+#  Wild Guns (SNES, LoROM): той самий формат блоків, що й у The Ninja Warriors ([01][u16 розмір] + LZSS),
+#  але інший розпаковувач (тип блоку — індекс у таблиці переходів: 0 — без стиснення, 1 — LZSS, 2 — RLE слів
+#  для карт). Адреси — 3-байтні вказівники в таблицях і в коді (LDA #lo / STA $E0 / LDA #банк / STA $E2).
+#  Вказівники беремо лише з таблиць (кілька вказівників на блоки поспіль) поза стисненими даними й з коду;
+#  блоки без вказівника (щільно поруч зі знайденими) — лише заміна на місці.
+# =====================================================================
+_WG_DEC = _re.compile(rb'\x8b\x4b\xab\xa7\xe0\x29\xff\x00\x0a\xaa\xfc..\xab\x6b', _re.S)
+
+
+def wg_scan(rom):
+    r = bytes(rom)
+    if snes_copier_header(r) or not _WG_DEC.search(r):
+        return []
+    n = len(r)
+    nb = n >> 15
+    cache = {}
+
+    def dec(o):
+        if o not in cache:
+            x = nw_decode(r, o) if r[o] == 1 else None
+            cache[o] = x if x and len(x[0]) >= 16 else None
+        return cache[o]
+    ptr = {}
+    for i in range(n - 3):
+        a = r[i] | r[i + 1] << 8
+        b = r[i + 2]
+        if a < 0x8000 or (b & 0x7F) >= nb:
+            continue
+        o = _nw_f2s(b << 16 | a)
+        if r[o] == 1 and dec(o):
+            ptr[i] = o
+    code = {}
+    for m in _NW_CODE.finditer(r):
+        a = m.group(1)[0] | m.group(1)[1] << 8
+        b = m.group(2)[0]
+        if a < 0x8000 or (b & 0x7F) >= nb:
+            continue
+        o = _nw_f2s(b << 16 | a)
+        if r[o] == 1 and dec(o):
+            code.setdefault(o, []).append(('c', m.start() + 1, m.start() + 6))
+    blocks = set(ptr.values()) | set(code)
+    spans = sorted((o, o + dec(o)[1]) for o in blocks)
+    starts = [a for a, _b in spans]
+    import bisect
+
+    def inside(i):
+        k = bisect.bisect_right(starts, i) - 1
+        return k >= 0 and i < spans[k][1]
+    refs = {o: list(code.get(o, ())) for o in blocks}
+    for i, o in ptr.items():
+        if (i - 3 in ptr or i + 3 in ptr) and not inside(i) and not inside(i + 2):
+            refs[o].append(('t', i))
+    # блоки без знайдених вказівників, що лежать щільно поруч зі знайденими (лише заміна на місці)
+    cand = {}
+    o = r.find(b'\x01')
+    while 0 <= o < n - 3:
+        if o not in blocks and (r[o + 1] | r[o + 2] << 8) >= 64 and not inside(o):
+            x = dec(o)
+            if x and x[1] < len(x[0]):
+                cand[o] = o + x[1]
+        o = r.find(b'\x01', o + 1)
+    known = {a: b for a, b in spans}
+
+    def pad(e):            # після заміни на місці залишок старого блоку заповнено $FF
+        while e < n and r[e] == 0xFF:
+            e += 1
+        return e
+    # ланцюжки суміжних потоків: беремо ті, що торкаються знайденого блоку або мають ≥3 ланки
+    allb = dict(cand)
+    allb.update(known)
+    nxt = {}
+    for c, ce in allb.items():
+        for e2 in (ce, pad(ce)):
+            if e2 in allb and e2 != c:
+                nxt[c] = e2
+                break
+    prv = {v: k for k, v in nxt.items()}
+    seen = set()
+    for c in sorted(allb):
+        if c in seen or c in prv:
+            continue
+        chain = [c]
+        while chain[-1] in nxt and nxt[chain[-1]] not in seen and len(chain) < 4096:
+            chain.append(nxt[chain[-1]])
+        seen.update(chain)
+        if len(chain) >= 3 or any(x in known for x in chain):
+            for x in chain:
+                if x in cand:
+                    blocks.add(x)
+                    refs[x] = []
+    res = []
+    end = -1
+    for o in sorted(blocks):
+        x = dec(o)
+        if o < end:
+            continue
+        res.append([o, len(x[0]), x[1], 'nwlz', {'refs': tuple(refs[o]), 'keep': 1}])
+        end = o + x[1]
+    return res
 
 
 # =====================================================================
@@ -1150,14 +1252,14 @@ class C2Fmt(Fmt):
 
 def detect(rom, platform):
     if platform == 'snes':
-        return _NW_DEC.search(bytes(rom)) is not None
+        return _NW_DEC.search(bytes(rom)) is not None or _WG_DEC.search(bytes(rom)) is not None
     r = bytes(rom)
     return platform == 'gb' and (nat_detect(rom) or r.find(_NGS_SIG) >= 0 or r.find(_C2_SIG) >= 0)
 
 
 def scan_tables(rom, platform):
     if platform == 'snes':
-        return nw_scan(rom)
+        return nw_scan(rom) or wg_scan(rom)
     if platform != 'gb':
         return []
     nat = nat_scan(rom)

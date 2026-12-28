@@ -318,7 +318,9 @@
   brainware.py     Recreational Brainware: коди змінної довжини для пікселів (Taz-Mania, X-Men 2, Spider-Man vs
                    The Kingpin, MD): ресурси спрайтів, ресурси кадрів $13 і блоки тайлів
   natsume.py       Natsume LZSS (Action Man: Search for Base X, Croc 2, GBC; у Croc 2 — лише заміна на місці); повтори з 7 відстаней (Ninja Gaiden Shadow, GB)
-                   LZSS із 16-бітними прапорцями (The Ninja Warriors, SNES)
+                   LZSS із 16-бітними прапорцями (The Ninja Warriors, SNES); той самий формат у Wild Guns (SNES) —
+                   167 блоків (персонажі, рівні, заставки, меню); блоки з адресою в таблицях чи коді (94) можна переносити
+                   в межах банку 32 КБ, решту — лише заміна на місці
   tose.py          Tose LZ (Dragon Warrior I & II, Dragon Warrior III, Dragon Warrior Monsters 1–2, GBC)
   griptonite.py    Griptonite Games (GBA) (раніше ще й harry_potter_gba.py — старий файл видаліть):
                    The Lord of the Rings: The Two Towers — стиснення Pucrunch (фони, екрани, портрети, 1091 блок;
