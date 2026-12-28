@@ -1,20 +1,22 @@
 # -*- coding: utf-8 -*-
 """Плагін Rozpack. Kemco (Game Boy Color): LZSS ресурсів Batman Beyond: Return of the Joker;
-LZSS і RLE тайлів, карт екранів та рівнів Bugs Bunny Crazy Castle 3 і 4; RLE екранів Crazy Castle II (GB).
+LZSS і RLE тайлів, карт екранів та рівнів Bugs Bunny Crazy Castle 3 і 4; RLE екранів Crazy Castle II (GB);
+Huffman BIOS з нестандартним деревом у Top Gear GT Championship (GBA).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Kemco (Batman Beyond, Bugs Bunny Crazy Castle II / 3 / 4)'
-PLATFORMS = ('gb',)
+NAME = 'Kemco (Batman Beyond, Bugs Bunny Crazy Castle II / 3 / 4, Top Gear GT Championship)'
+PLATFORMS = ('gb', 'gba')
 ORDER = 80
 FORMATS = {'kmrs': 'Kemco LZ: ресурс тайлів', 'kmmp': 'Kemco LZ: карта 2 КБ',
            'cclz': 'Crazy Castle 3 LZ: тайли', 'ccrl': 'Crazy Castle 3 RLE: тайли (по площинах)',
            'ccml': 'Crazy Castle 3 RLE: карта екрана', 'cclr': 'Crazy Castle 3 RLE: рівень',
            'ccll': 'Crazy Castle 3 LZ: рівень',
            'ccsl': 'Crazy Castle 4 LZ: карта 2 КБ', 'ccsr': 'Crazy Castle 4 RLE: карта 2 КБ',
-           'cc2s': 'Crazy Castle II RLE: екран 20×18'}
+           'cc2s': 'Crazy Castle II RLE: екран 20×18',
+           'kmhf': 'Huffman BIOS (дерево зі спільними вузлами)'}
 
 
 # =====================================================================
@@ -501,6 +503,8 @@ def cc_pack(data, kind, meta):
 
 
 def km_unpack(rom, e):
+    if e[3] == 'kmhf':
+        return huff_decompress(bytes(rom), e[0], 0x40000, strict=False)
     if e[3] == 'cc2s':
         x = c2s_decode(rom, e[0] + 1)
         return (x[0], x[1] - e[0]) if x else None
@@ -705,13 +709,74 @@ class CCFmt(Fmt):
         return []
 
 
+# =====================================================================
+#  Top Gear GT Championship (GBA): графіка — Huffman BIOS (4 і 8 біт), але пакувальник Kemco будує
+#  дерево, у якому кілька вузлів указують на ту саму пару нащадків. BIOS це розпаковує, а стандартний
+#  суворий пошук Rozpack такі блоки відкидає. Плагін бере блоки Huffman, на які є 32-бітний вказівник,
+#  і що чисто розпаковуються. Пакування — звичайне дерево Huffman; блок можна переносити.
+# =====================================================================
+_KH_CODES = (b'ATC',)
+
+
+def kh_scan(rom):
+    r = bytes(rom)
+    if r[0xAC:0xAF] not in _KH_CODES:
+        return []
+    n = len(r)
+    targets = set()
+    for i in range(0, n - 3, 4):
+        v = r[i] | r[i + 1] << 8 | r[i + 2] << 16 | r[i + 3] << 24
+        if 0x08000000 <= v < 0x08000000 + n and not v & 3 and r[v - 0x08000000] in (0x24, 0x28):
+            targets.add(v - 0x08000000)
+    out = []
+    for o in sorted(targets):
+        size = r[o + 1] | r[o + 2] << 8 | r[o + 3] << 16
+        if size < 32 or size > 0x40000:
+            continue
+        bits = r[o] & 15
+        tree = o + 4
+        if _huff_tree_ok(r, tree, (r[tree] + 1) * 2, bits):
+            continue        # такі знаходить стандартний пошук
+        x = huff_decompress(r, o, 0x40000, strict=False)
+        if not x or len(x[0]) != size or x[1] > size * 2:
+            continue
+        out.append([o, size, x[1], 'kmhf', {'bits': bits}])
+    return out
+
+
+class KHFmt(Fmt):
+    """Блок Huffman за 32-бітним вказівником: можна переносити (Rozpack перепише вказівники)."""
+
+    def pack_for(self, rom, e, data):
+        m = e[4] if len(e) > 4 and isinstance(e[4], dict) else {}
+        return huff_compress(bytes(data), m.get('bits', 4))
+
+    def reprobe(self, app, e):
+        x = huff_decompress(bytes(app.rom), e[0], 0x40000, strict=False)
+        return [e[0], len(x[0]), x[1], 'kmhf', e[4]] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(x[0] == target for x in found):
+            return []
+        x = huff_decompress(bytes(app.rom), target, 0x40000, strict=False)
+        if not x:
+            return []
+        m = dict(entry[4]) if len(entry) > 4 and isinstance(entry[4], dict) else {}
+        m['bits'] = app.rom[target] & 15
+        return [[target, len(x[0]), x[1], 'kmhf', m]]
+
+
 def detect(rom, platform):
     r = bytes(rom)
+    if platform == 'gba':
+        return r[0xAC:0xAF] in _KH_CODES
     return platform == 'gb' and (r.find(_KM_SIG) >= 0 or (r.find(_CC_SIG) >= 0 and r.find(_CC_SIG2) >= 0)
                                  or r.find(_C2S_SIG, 0, 0x4000) >= 0)
 
 
 def scan_tables(rom, platform):
+    if platform == 'gba':
+        return kh_scan(rom)
     return (km_scan(rom) + cc_scan(rom) + c2s_scan(rom)) if platform == 'gb' else []
 
 
@@ -724,6 +789,8 @@ def unpack(rom, e):
 
 
 def pack(data, kind, meta):
+    if kind == 'kmhf':
+        return huff_compress(bytes(data), (meta or {}).get('bits', 4))
     if kind == 'cc2s':
         if len(data) != 360:
             raise ValueError('Екран — рівно 360 байтів (20 × 18 тайлів).')
@@ -745,4 +812,4 @@ def probe_block(rom, off, kind, max_size, strict):
     return None
 
 
-BEHAVIORS = {k: (KMFmt if k.startswith('km') or k == 'cc2s' else CCFmt) for k in FORMATS}
+BEHAVIORS = {k: (KHFmt if k == 'kmhf' else KMFmt if k.startswith('km') or k == 'cc2s' else CCFmt) for k in FORMATS}
