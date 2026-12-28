@@ -6,7 +6,7 @@
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Recreational Brainware (Taz-Mania)'
+NAME = 'Recreational Brainware (Taz-Mania, X-Men 2, Chakan)'
 PLATFORMS = ('md',)
 ORDER = 80
 FORMATS = {'rbs': 'Taz-Mania: ресурс спрайтів', 'rb13': 'Brainware: ресурс кадрів ($13)', 'rbt': 'Taz-Mania: блок тайлів'}
@@ -90,7 +90,9 @@ def rb_decode(r, q, tab, rows):
         out = bytearray()
         for i in range(0, need, 2):
             out.append(pix[i] << 4 | pix[i + 1])
-        return bytes(out), q
+        # D6 бітів у вікні ще не прочитано: цілі байти з них уже не належать потоку (розпаковувач лише
+        # підвантажив їх наперед), за ними можуть лежати інші дані гри
+        return bytes(out), q - D6 // 8
     except IndexError:
         return None
 
@@ -101,7 +103,12 @@ def rb_encode(data, tab):
     s = 0
     for p in range(252):
         e = tab[p]
-        if e and e[1] not in codes and (p & ((1 << (8 - e[0])) - 1)) == 0:
+        if not e or e[1] in codes:
+            continue
+        n = 1 << (8 - e[0])
+        # код придатний, лише якщо всі 8-бітні вікна з його префіксом дають той самий запис (коди в
+        # таблиці розподіляються підряд і можуть бути не вирівняні)
+        if p % n == 0 and p + n <= 256 and all(tab[p + j] == e for j in range(n)):
             codes[e[1]] = (p >> (8 - e[0]), e[0])
     pix = []
     for b in data:

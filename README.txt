@@ -316,7 +316,7 @@
   baby_felix.py    бітовий LZ «ZY» (Baby Felix: Halloween, GBC: тайли й карти — лише заміна на місці)
   taz_mania.py     зворотний RLE/LZ (Taz-Mania, GB: тайли й карти рівнів — лише заміна на місці)
   brainware.py     Recreational Brainware: коди змінної довжини для пікселів (Taz-Mania, X-Men 2, Spider-Man vs
-                   The Kingpin, MD): ресурси спрайтів, ресурси кадрів $13 і блоки тайлів
+                   The Kingpin, Chakan, MD): ресурси спрайтів, ресурси кадрів $13 і блоки тайлів
   natsume.py       Natsume LZSS (Action Man: Search for Base X, Croc 2, GBC; у Croc 2 — лише заміна на місці); повтори з 7 відстаней (Ninja Gaiden Shadow, GB)
                    LZSS із 16-бітними прапорцями (The Ninja Warriors, SNES); той самий формат у Wild Guns (SNES) —
                    167 блоків (персонажі, рівні, заставки, меню); блоки з адресою в таблицях чи коді (94) можна переносити
