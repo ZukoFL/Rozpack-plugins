@@ -437,6 +437,9 @@
                    і Blaster Master 2 (Mega Drive; дві таблиці — загальна й рівнів, 121 блок): три види RLE,
                    кодек блоків тайлів по 16 байтів, кодек карт; LZ тайлів кімнат The Simpsons: Night of
                    the Living Treehouse of Horror (GBC)
+  chuanpu.py       ChuanPu Technology: тайлсети з масками повторів Brave Battle Saga — Legend of the Magic Warrior
+                   (Mega Drive) — 20 тайлсетів місць; блок можна переносити (Rozpack перепише вказівники), але
+                   лише нижче $200000 — далі картридж відображає SRAM збережень
   core_design.py   Core Design: RNC ProPack 2 без заголовка (Tomb Raider, Tomb Raider: Curse of the Sword, GBC):
                    тайли, карти, повноекранні картинки; лише заміна на місці
   ocean.py         Ocean: LZW The Addams Family (GB): тайли, карти; лише заміна на місці
