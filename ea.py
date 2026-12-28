@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """Плагін Rozpack. Electronic Arts: EA LZSS (Road Rash 3, Mega Drive) і той самий алгоритм у Shantae (GBC);
-LZSS 2 КБ і маска нулів (Desert Strike, Jungle Strike, Urban Strike, Mega Drive); EA LZSS у Desert Strike (SNES); байт-коди Jungle Strike (SNES); у Urban Strike ще й тайли «зміни щодо
+LZSS 2 КБ і маска нулів (Desert Strike, Jungle Strike, Urban Strike, Mega Drive); EA LZSS у Desert Strike (SNES); байт-коди Jungle Strike (SNES); ресурси Urban Strike (SNES); у Urban Strike ще й тайли «зміни щодо
 попереднього» та карти тайлів (PackBits слів і словник з бітовими індексами); EA Гаффман (Haunting Starring Polterguy)
 і логотип EA (LZSS із розміром LE); EA LZSS у молодших байтах слів (Road Rash).
 
@@ -18,7 +18,9 @@ FORMATS = {'ealz': 'EA LZSS', 'shlz': 'WayForward LZSS (GBC)', 'eads': 'EA LZSS 
            'eahf': 'EA Гаффман (Haunting)', 'ealg': 'Логотип EA (LZSS)',
            'ealw': 'EA LZSS у молодших байтах слів (Road Rash)', 'easy': 'EA LZSS з довжиною потоку (Syndicate)',
            'jslz': 'Jungle Strike (SNES): байт-коди з повторами й серіями',
-           'jsmd': 'Jungle Strike (SNES): тайли Mega Drive (показано як SNES 4bpp)'}
+           'jsmd': 'Jungle Strike (SNES): тайли Mega Drive (показано як SNES 4bpp)',
+           'usds': 'Urban Strike (SNES): EA LZSS 2 КБ', 'uszm': 'Urban Strike (SNES): маска нулів',
+           'usdt': 'Urban Strike (SNES): тайли «зміни»'}
 
 
 # =====================================================================
@@ -2678,16 +2680,147 @@ class JSFmt(Fmt):
 
 
 
+# =====================================================================
+#  Urban Strike (SNES): ресурси з версії Mega Drive. Записи по 16 байтів (LE):
+#  [u32 прапорці][розмір розпакованого u16][тип u16][довжина u32][адреса lo hi банк 00].
+#  Тип 6 — EA LZSS 2 КБ ([розмір u32 BE][потік], довжина — стиснена), $16 — маска нулів, $12 — тайли
+#  «зміни щодо попереднього» (усе як у Mega Drive). Тайли лишилися у форматі Mega Drive (лівий піксель —
+#  старший ніббл), гра перетворює їх у тайли SNES; Rozpack показує вже перетвореними.
+#  Розпаковувач читає потік через [dp] з 16-бітним зсувом — блок має лежати в одному банку 32 КБ.
+#  Адреса й довжини переписуються в усіх записах, тож блок можна переносити.
+# =====================================================================
+_USS_SIG = bytes.fromhex('a9ee07851ca90000850ca90000850ea900008518a90000851ac60c1014a72ce62c')
+_USS_T = {6: 'usds', 0x16: 'uszm', 0x12: 'usdt'}
+
+
+def _uss_dec(rom, kind, off, size):
+    if kind == 'usds':
+        return eads_decode(rom, off)
+    if kind == 'uszm':
+        return eazm_decode(rom, off, size)
+    return eadt_decode(rom, off)
+
+
+def uss_scan(rom):
+    r = bytes(rom)
+    if r.find(_USS_SIG) < 0 or snes_copier_header(rom):
+        return []
+    n = len(r)
+    recs = {}
+    for i in range(0, n - 16):
+        if r[i + 1] or r[i + 2] or r[i + 3] or r[i + 15] or r[i + 7]:
+            continue
+        kind = _USS_T.get(r[i + 6])
+        if not kind:
+            continue
+        a = r[i + 12] | r[i + 13] << 8
+        b = r[i + 14]
+        if b < 0x80 or a < 0x8000:
+            continue
+        size = r[i + 4] | r[i + 5] << 8
+        ln = int.from_bytes(r[i + 8:i + 12], 'little')
+        if not size or size & 31 or not 0 < ln <= 0x10000:
+            continue
+        recs.setdefault((((b & 0x7F) << 15) | (a & 0x7FFF), kind), []).append((i, size, ln))
+    out = []
+    for (off, kind), lst in sorted(recs.items()):
+        size = lst[0][1]
+        x = _uss_dec(r, kind, off, size)
+        if not x or len(x[0]) != size or (off + x[1] - 1) >> 15 != off >> 15:
+            continue
+        ok = [i for i, sz, ln in lst if sz == size and (ln == x[1] or (kind == 'uszm' and ln in (size, x[1] + 2)))]
+        if not ok:
+            continue
+        lmode = {i: ('s' if kind == 'uszm' and lst_ln == size else '2' if kind == 'uszm' and lst_ln == x[1] + 2 else 'c')
+                 for i, sz, lst_ln in lst if i in ok}
+        out.append([off, size, x[1], kind, {'recs': ok, 'lm': lmode, 'size': size}])
+    return out
+
+
+class USSFmt(Fmt):
+    """Urban Strike (SNES): адреса й довжини — у записах ресурсів; блок у межах банку 32 КБ."""
+    WARN_BIGGER = True
+    SNES_POINTERS = True
+
+    def pointers(self, app, e):
+        return [p + 12 for p in e[4]['recs']]
+
+    def dialog_pointers(self, dlg):
+        return [p + 12 for p in dlg.entry[4]['recs']]
+
+    def bank_size(self, dlg):
+        return 0x8000
+
+    def pack_for(self, rom, e, data):
+        return pack(data, e[3], e[4])
+
+    def extra_warnings(self, dlg, d):
+        if len(d) != dlg.entry[1]:
+            return [('Розмір розпакованих даних (%d) не такий, як в оригіналу (%d): гра виділяє під них '
+                     'стільки ж місця.' % (len(d), dlg.entry[1]), True)]
+        return []
+
+    def go_check(self, dlg, tgt, blob):
+        if (tgt & 0x7FFF) + len(blob) > 0x8000:
+            return ('Не поміщається в банк', 'Блок має вміститися в один банк 32 КБ (до зсуву 0x%X).'
+                    % ((tgt | 0x7FFF) + 1))
+        return None
+
+    def repoint(self, app, entry, target, ptrs):
+        a = 0x8000 | (target & 0x7FFF)
+        k = 0
+        for p in entry[4]['recs']:
+            if p + 12 not in ptrs:
+                continue
+            app.rom[p + 12] = a & 0xFF
+            app.rom[p + 13] = a >> 8
+            app.rom[p + 14] = (target >> 15) | (app.rom[p + 14] & 0x80)
+            k += 1
+        return k
+
+    def update_tables(self, app, entry, blob, data_len):
+        size = data_len or entry[1]
+        if entry[3] == 'usds':
+            x = eads_decode(bytes(blob) + bytes(4), 0)
+            ln = x[1] if x else len(blob)
+        else:
+            ln = len(blob)
+        lm = entry[4].get('lm', {})
+        for p in entry[4]['recs']:
+            m = lm.get(p, 'c')
+            struct.pack_into('<H', app.rom, p + 4, size)
+            struct.pack_into('<I', app.rom, p + 8, size if m == 's' else ln + 2 if m == '2' else ln)
+
+    def _dec(self, rom, off, e):
+        return _uss_dec(bytes(rom), e[3], off, e[4]['size'])
+
+    def reprobe(self, app, e):
+        x = self._dec(app.rom, e[0], e)
+        return [e[0], len(x[0]), x[1], e[3], e[4]] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        m = dict(entry[4])
+        if data_len:
+            m['size'] = data_len
+        x = _uss_dec(bytes(app.rom), entry[3], target, m['size'])
+        return [[target, len(x[0]), x[1], entry[3], m]] if x else []
+
+
 def scan_tables(rom, platform):
     if platform == 'md':
         return eads_scan(rom) + ea_us_scan(rom) + eahf_scan(rom) + ealg_scan(rom) + ealw_scan(rom) + easy_scan(rom)
     if platform == 'snes':
-        return easn_scan(rom) + mj_scan(rom) + js_scan(rom)
+        return easn_scan(rom) + mj_scan(rom) + js_scan(rom) + uss_scan(rom)
     return shlz_scan(rom) if platform == 'gb' else []
 
 
 def unpack(rom, e):
     k = e[3]
+    if k in ('usds', 'uszm', 'usdt'):
+        x = _uss_dec(bytes(rom), k, e[0], e[4]['size'] if len(e) > 4 and isinstance(e[4], dict) else e[1])
+        return (js_c2p(x[0]), x[1]) if x else None
     if k in ('jslz', 'jsmd'):
         x = js_decode(bytes(rom), e[0])
         if not x:
@@ -2732,6 +2865,12 @@ def unpack(rom, e):
 
 
 def pack(data, kind, meta):
+    if kind in ('usds', 'uszm', 'usdt'):
+        data = bytes(data)
+        if not data or len(data) % 32:
+            raise ValueError('Розмір даних має бути кратним 32 байтам (цілі тайли).')
+        md = js_p2c(data)
+        return eads_compress(md) if kind == 'usds' else eazm_compress(md) if kind == 'uszm' else eadt_compress(md)
     if kind in ('jslz', 'jsmd'):
         return js_encode(js_p2c(data) if kind == 'jsmd' else data)
     if kind == 'easy':
@@ -2788,4 +2927,4 @@ def probe_block(rom, off, kind, max_size, strict):
 BEHAVIORS = {'ealz': EALZFmt, 'shlz': ShantaeFmt, 'eads': EADSFmt, 'eazm': EADSFmt, 'eadt': EADSFmt,
              'eapb': EAMapFmt, 'eabm': EAMapFmt, 'easn': EASnesFmt, 'mjlz': MJFmt, 'mjhf': MJHFFmt,
              'eahf': EAHFFmt, 'ealg': EALogoFmt, 'ealw': EALWFmt, 'easy': EASyFmt,
-             'jslz': JSFmt, 'jsmd': JSFmt}
+             'jslz': JSFmt, 'jsmd': JSFmt, 'usds': USSFmt, 'uszm': USSFmt, 'usdt': USSFmt}
