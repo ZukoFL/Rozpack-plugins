@@ -1,17 +1,18 @@
 """Плагін Rozpack. Ubisoft (GBA): Prince of Persia: The Sands of Time, TMNT (за фільмом 2007 року),
-Batman: Rise of Sin Tzu, Rayman: Raving Rabbids.
+Batman: Rise of Sin Tzu, Rayman: Raving Rabbids, Open Season.
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 import math as _math
 
 API = 1
-NAME = 'Ubisoft GBA: Prince of Persia SoT, TMNT (2007), Batman: Rise of Sin Tzu, Rayman: Raving Rabbids'
+NAME = 'Ubisoft GBA: Prince of Persia SoT, TMNT (2007), Batman: Rise of Sin Tzu, Rayman: Raving Rabbids, Open Season'
 PLATFORMS = ('gba',)
 ORDER = 80
 FORMATS = {'ubhl': 'Ubisoft GBA: Huffman 4 біти поверх LZ77 (лише заміна на місці)',
            'ublz': 'Ubisoft GBA: LZ77 без вказівника (лише заміна на місці)',
-           'ublr': 'Rayman: Raving Rabbids: LZSS у таблиці ресурсів'}
+           'ublr': 'Rayman: Raving Rabbids: LZSS у таблиці ресурсів',
+           'ubos': 'Open Season: LZ77 у ресурсі спрайтів (номер ресурсу замість вказівника)'}
 
 # =====================================================================
 #  Графіка лежить у ресурсах гри, на які немає прямих вказівників (лише зсуви всередині ресурсів),
@@ -486,8 +487,128 @@ class RRFmt(Fmt):
         d = rr_dec(app.rom, target + 4, sz)
         return [[target, len(d), sz + 4, 'ublr', m]] if d else []
 
+
+# =====================================================================
+#  Open Season: тайли спрайтів (персонажі в заставках і на рівнях) — ресурси [кількість тайлів u16][1][0]
+#  і далі LZ77 BIOS (гра робить SWI 12 — прямо у VRAM). Вказівника на ресурс немає: в анімаціях записано номер w,
+#  адреса = база + 4·w (база — константа в коді гри). Плагін шукає ресурси з номерами, при перенесенні
+#  переписує номери; розмір даних має лишитися тим самим.
+# =====================================================================
+_OS_CODES = (b'BOAE', b'BOAP', b'BOAJ', b'BOAD', b'BOAF', b'BOAS', b'BOAI', b'BOAX', b'BOAY')
+_OS_SIG = bytes.fromhex('021f1268033204235b421a40801889004018')
+
+
+def os_base(r):
+    k = r.find(_OS_SIG, 0, 0x200000)
+    if k < 0 or k + 0x20 > len(r):
+        return None
+    b = struct.unpack_from('<I', r, k + 0x1C)[0] - 0x08000000
+    return b if 0 <= b < len(r) else None
+
+
+def os_scan(rom):
+    r = bytes(rom)
+    B = os_base(r)
+    if B is None:
+        return []
+    a = array('I')
+    a.frombytes(r[:len(r) & ~3])
+    if sys.byteorder == 'big':
+        a.byteswap()
+    want = {}
+    for p in range(B, len(r) - 8, 4):
+        if r[p + 4] != 0x10 or r[p + 2] != 1 or r[p + 3]:
+            continue
+        n = r[p] | r[p + 1] << 8
+        if not n or (r[p + 5] | r[p + 6] << 8 | r[p + 7] << 16) != n * 32:
+            continue
+        want[(p - B) >> 2] = (p, n)
+    refs = {}
+    for i, w in enumerate(a):
+        if w in want:
+            refs.setdefault(w, []).append(4 * i)
+    out = []
+    for w in sorted(refs):
+        p, n = want[w]
+        b = bios_probe(r, p + 4, 0x40000, strict=True)
+        if not b or b[2] != 'lz77' or b[0] != n * 32:
+            continue
+        m = {'n': n * 32, 'B': B, 'refs': refs[w]}
+        if b[1] & 3:
+            m['room'] = (4 + b[1] + 3) & ~3      # потоки доповнені нулями до межі 4 байтів
+        out.append([p, n * 32, 4 + b[1], 'ubos', m])
+    out.sort(key=lambda e: e[0])
+    res = []
+    for e in out:
+        if res and res[-1][0] + res[-1][2] > e[0]:
+            continue
+        res.append(e)
+    return res
+
+
+def os_unpack(rom, e):
+    b = bios_probe(bytes(rom[e[0] + 4:e[0] + 0x40014]), 0, 0x40000, strict=False)
+    if not b or b[2] != 'lz77':
+        return None
+    d = decompress(rom, e[0] + 4)
+    if isinstance(d, tuple):
+        d = d[0]
+    return bytes(d[:b[0]]), max(4 + b[1], e[2])
+
+
+class OSFmt(Fmt):
+    """Ресурс спрайтів Open Season: можна переносити (номери ресурсу в анімаціях переписуються)."""
+    WARN_BIGGER = True
+
+    def pointers(self, app, e):
+        return list(e[4]['refs'])
+
+    def dialog_pointers(self, dlg):
+        return self.pointers(dlg.app, dlg.entry)
+
+    def go_check(self, dlg, tgt, blob):
+        B = dlg.entry[4]['B']
+        if tgt < B or (tgt - B) & 3:
+            return ('Не можна вставити', 'Ресурс має лежати за адресою $%X або далі й на межі 4 байтів '
+                    '(гра рахує адресу як базу + 4 × номер).' % B)
+        return None
+
+    def repoint(self, app, entry, target, ptrs):
+        B = entry[4]['B']
+        if target < B or (target - B) & 3:
+            raise ValueError('Ресурс має лежати не раніше $%X і на межі 4 байтів.' % B)
+        k = 0
+        for p in ptrs:
+            struct.pack_into('<I', app.rom, p, (target - B) >> 2)
+            k += 1
+        return k
+
+    def reprobe(self, app, e):
+        x = os_unpack(app.rom, e)
+        if not x or len(x[0]) != e[4]['n']:
+            return None
+        m = dict(e[4])
+        m['room'] = max(m.get('room', 0), (x[1] + 3) & ~3)
+        return [e[0], len(x[0]), x[1], 'ubos', m]
+
+    def room(self, app, entry):
+        return max(entry[2], entry[4].get('room', 0))
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        e = [target, entry[1], compressed, 'ubos', dict(entry[4])]
+        x = os_unpack(app.rom, e)
+        if not x:
+            return []
+        e[4]['room'] = (x[1] + 3) & ~3
+        e[4]['refs'] = list(ptrs) if ptrs else (list(entry[4]['refs']) if target == entry[0] else [])
+        e[2] = x[1]
+        return [e]
+
+
 def detect(rom, platform):
-    return platform == 'gba' and (bytes(rom[0xA0:0xAC]) in _UB_TITLES or bytes(rom[0xAC:0xB0]) in _RR_CODES or
+    return platform == 'gba' and (bytes(rom[0xAC:0xB0]) in _OS_CODES or bytes(rom[0xA0:0xAC]) in _UB_TITLES or bytes(rom[0xAC:0xB0]) in _RR_CODES or
                                   (bytes(rom[0xAC:0xB0]) in _UB_CODES and bytes(rom[0xA0:0xA4]) == b'TMNT') or
                                   (bytes(rom[0xAC:0xB0]) in _UB_CODES2 and bytes(rom[0xA0:0xA6]) == b'BATMAN'))
 
@@ -495,6 +616,8 @@ def detect(rom, platform):
 def scan_tables(rom, platform):
     if platform == 'gba' and bytes(rom[0xAC:0xB0]) in _RR_CODES:
         return rr_scan(rom)
+    if platform == 'gba' and bytes(rom[0xAC:0xB0]) in _OS_CODES:
+        return os_scan(rom)
     return ub_scan(rom) if detect(rom, platform) else []
 
 
@@ -503,6 +626,8 @@ def scan_full(rom, platform, opt):
 
 
 def unpack(rom, e):
+    if e[3] == 'ubos':
+        return os_unpack(rom, e)
     if e[3] == 'ublr':
         sz = e[2] - 4
         m = e[4] or {}
@@ -531,13 +656,17 @@ def pack(data, kind, meta):
         raise ValueError('Розмір має бути рівно %d байтів: його задає гра.' % n)
     if kind == 'ublr':
         return _RR_MAGIC + rr_enc(data)
+    if kind == 'ubos':
+        z = compress(data, True)        # гра розпаковує прямо у VRAM (SWI 12): без повторів із відстані 1
+        z = z + bytes(-len(z) % 4)
+        return struct.pack('<HBB', len(data) // 32, 1, 0) + z
     if kind == 'ubhl':
         return ph_compress(data, (meta or {}).get('room'), (meta or {}).get('vs', False))
     return compress(data, True)
 
 
 def probe_block(rom, off, kind, max_size, strict):
-    if kind == 'ublr':
+    if kind in ('ublr', 'ubos'):
         return None
     if kind == 'ubhl':
         x = ph_dec(rom, off)
@@ -546,4 +675,4 @@ def probe_block(rom, off, kind, max_size, strict):
     return (b[0], b[1]) if b and b[2] == 'lz77' else None
 
 
-BEHAVIORS = {'ubhl': UBFmt, 'ublz': UBFmt, 'ublr': RRFmt}
+BEHAVIORS = {'ubhl': UBFmt, 'ublz': UBFmt, 'ublr': RRFmt, 'ubos': OSFmt}
