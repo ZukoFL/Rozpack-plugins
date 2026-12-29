@@ -3858,7 +3858,7 @@ class CapcomMQFmt(Fmt):
 
 
 # =====================================================================
-#  Goof Troop (SNES): той самий формат «групи по 8 байтів із байтом заповнення й маскою», що й у
+#  Goof Troop, The Great Circus Mystery (SNES): той самий формат «групи по 8 байтів із байтом заповнення й маскою», що й у
 #  Magical Quest 2 (GBA, вище). Таблиці записів: по 5 байтів [адреса LoROM 24 біти][розмір u16]
 #  (дві таблиці, адреси — у коді завантажувача: lda $таблиця,x / tay / … / adc $34) і таблиця по 6 байтів
 #  [?][сторінка призначення][адреса 24 біти][розмір u16]. Беруться записи з розміром, кратним 32 (до 64 КБ).
@@ -3868,33 +3868,53 @@ _GT_T5 = _re.compile(rb'\xbf(..)([\x80-\xff])\xa8\xbf..\2\x85\x32\xbf..\2\x18\x6
 _GT_T6 = _re.compile(rb'\xbd(..)\x29\x00\xff\x85\x34\xbd..\xa8\xbd..\x85\x32\xbd..\x18\x65\x34', _re.S)
 
 
-def _gt_lo(a):
-    if (a & 0xFFFF) < 0x8000 or a >> 16 < 0x80:
+def _gt_lo(a, n=0, hi=False):
+    b = a >> 16
+    if hi:                              # HiROM: банки по 64 КБ
+        if 0x7E <= b < 0x80 or (b & 0x40 == 0 and (a & 0xFFFF) < 0x8000):
+            return None
+        o = (b & 0x3F) << 16 | (a & 0xFFFF)
+    elif (a & 0xFFFF) < 0x8000 or b < 0x80:
         return None
-    return ((a >> 16) & 0x7F) * 0x8000 + (a & 0x7FFF)
+    else:
+        o = (b & 0x7F) * 0x8000 + (a & 0x7FFF)
+    return None if n and o >= n else o
 
 
-def _gt_cands(r, T, st, lim):
+def _gt_hirom(r):
+    """Заголовок HiROM ($FFC0): назва з друкованих символів і режим $21/$31."""
+    if len(r) < 0x10000:
+        return False
+    t = r[0xFFC0:0xFFD5]
+    return all(0x20 <= c < 0x7F for c in t) and r[0xFFD5] & 0xEF == 0x21
+
+
+def _gt_cands(r, T, st, lim, hi=False):
+    """Записи таблиці. Спершу — суцільна серія правильних записів (розмір кратний 32); далі за таблицею
+    може бути текст і сміття, тож пізніші записи беруться лише з банків тієї ж серії."""
     out = []
     i = 0
+    banks = None
     while T + st * i + st <= lim and i < 256:
         p = T + st * i
         i += 1
         so = 0 if st == 5 else 2
         a = r[p + so] | r[p + so + 1] << 8 | r[p + so + 2] << 16
         n = r[p + so + 3] | r[p + so + 4] << 8
-        o = _gt_lo(a)
-        if o is None or o >= len(r) or not n:
-            if st == 6:
-                break
-            continue
-        x = mq_decode(r, o, n)
+        o = _gt_lo(a, len(r), hi)
+        ok = o is not None and n and not n % 32
+        if ok and banks is not None and not banks[0] - 1 <= a >> 16 <= banks[1] + 1:
+            ok = False
+        x = mq_decode(r, o, n) if ok else None
         if not x:
             if st == 6:
                 break
+            if banks is None and out:
+                bs = [c[4] for c in out]
+                banks = (min(bs), max(bs))
             continue
-        out.append((o, n, x[1], p + so))
-    return out
+        out.append((o, n, x[1], p + so, a >> 16))
+    return [c[:4] for c in out]
 
 
 def gt_scan(rom):
@@ -3902,21 +3922,22 @@ def gt_scan(rom):
     if not _GT_DEC.search(r):
         return []
     cand = {}
+    hi = _gt_hirom(r)
     for m in _GT_T5.finditer(r):
         a = int.from_bytes(m.group(1) + m.group(2), 'little')
-        T = _gt_lo(a)
+        T = _gt_lo(a, len(r), hi)
         if T is None:
             continue
-        for c in _gt_cands(r, T, 5, (T | 0x7FFF) + 1):
+        for c in _gt_cands(r, T, 5, min(len(r), (T | (0xFFFF if hi else 0x7FFF)) + 1), hi):
             cand.setdefault(c[0], []).append(c)
     for m in _GT_T6.finditer(r):
         lo16 = int.from_bytes(m.group(1), 'little')
         best = None
         for bank in range(0x80, 0x80 + len(r) // 0x8000):
-            T = _gt_lo(bank << 16 | lo16)
-            if T is None:
+            T = _gt_lo(bank << 16 | lo16, 0, hi)
+            if T is None or T + 7 > len(r):
                 continue
-            cs = _gt_cands(r, T, 6, len(r))
+            cs = _gt_cands(r, T, 6, len(r), hi)
             cs = [c for c in cs if not c[1] % 32]
             if len(cs) >= 2 and (best is None or len(cs) > len(best)):
                 best = cs
@@ -3929,7 +3950,7 @@ def gt_scan(rom):
         if n % 32 or n > 0x10000:          # графіка: розмір кратний 32
             continue
         refs = sorted({c[3] for c in v})
-        out.append([o, n, cl, 'gtgm', {'n': n, 'refs': refs}])
+        out.append([o, n, cl, 'gtgm', {'n': n, 'refs': refs, 'hi': hi}])
     # потік може заходити на початок наступного блоку — місце для вставки обмежуємо ним
     for a, b in zip(out, out[1:]):
         if a[0] + a[2] > b[0]:
@@ -3949,7 +3970,10 @@ class CapcomGTFmt(Fmt):
         return self.pointers(dlg.app, dlg.entry)
 
     def repoint(self, app, entry, target, ptrs):
-        a = 0x800000 | (target // 0x8000) << 16 | 0x8000 | (target & 0x7FFF)
+        if entry[4].get('hi'):
+            a = 0xC00000 | target
+        else:
+            a = 0x800000 | (target // 0x8000) << 16 | 0x8000 | (target & 0x7FFF)
         k = 0
         for p in ptrs:
             app.rom[p:p + 3] = bytes((a & 255, a >> 8 & 255, a >> 16))
