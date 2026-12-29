@@ -2,19 +2,20 @@
 """Плагін Rozpack. Sega: Comix Zone (LZSS тайлів і карт, словниковий формат), Sonic the Hedgehog 2
 (Kosinski з таблиці 16-бітних зсувів і з коду гри), Streets of Rage (Kosinski і Enigma з таблиць рівнів),
 Golden Axe II (RLE клітинок рівня), Shinobi III (LZ групами по 8 елементів), Batman Returns (LZ бітовим потоком),
-Ghouls'n Ghosts (Nemesis з таблиці 16-бітних зсувів).
+Ghouls'n Ghosts (Nemesis з таблиці 16-бітних зсувів), Home Alone 2 (рядки тайлів і кадри спрайтів).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Sega (Comix Zone, Sonic the Hedgehog 2, Sonic Compilation, Sonic Crackers, Streets of Rage, Golden Axe II, Shinobi III, Batman Returns, Ghouls\'n Ghosts)'
+NAME = 'Sega (Comix Zone, Sonic the Hedgehog 2, Sonic Compilation, Sonic Crackers, Streets of Rage, Golden Axe II, Shinobi III, Batman Returns, Ghouls\'n Ghosts, Home Alone 2)'
 PLATFORMS = ('md',)
 ORDER = 62
 FORMATS = {'czl': 'Sega LZSS (тайли)', 'czm': 'Sega LZSS (карта)', 'czb': 'Sega, словник',
            'kosw': 'Kosinski (16-бітна таблиця)', 'garl': 'Sega RLE клітинок рівня (Golden Axe II)',
            'shr': 'Shinobi III LZ (запис із заголовком)', 'sht': 'Shinobi III LZ (таблиця)', 'shl': 'Shinobi III LZ',
            'brlz': 'Batman Returns LZ (бітовий)', 'nemw': 'Nemesis (16-бітна таблиця)',
+           'h2rw': 'Home Alone 2: рядки тайлів', 'h2sp': 'Home Alone 2: кадри спрайтів',
            'shp': 'Shinobi III LZ (Sonic Crackers, блок)', 'shc': 'Shinobi III LZ (Sonic Crackers, запис списку)'}
 
 
@@ -1855,8 +1856,869 @@ class CrackersFmt(MDGameFmt):
         return []
 
 
+
+# =====================================================================
+#  Mega Drive: Home Alone 2: Lost in New York (Sega). Ресурси — у списку записів по 8 байтів:
+#  [тип (слово)][адреса (u32)][розмір (слово)]; список знаходимо за кодом lea T,a0 / cmpi.w #$14,(a0,d0.w).
+#  Тип $1C — рядки тайлів (довгі слова), бітовий потік MSB-first з довгих слів; 4-бітна команда на рядок:
+#  0 n — n+1 нульових рядків; 1 — рядок перед попереднім; 2 — попередній; 3/4 — попередній, зсунутий на
+#  піксель ліворуч/праворуч (крайній піксель повторюється); 5 n — рядок кольору n; 6/7 n — зсув і новий
+#  піксель n справа/зліва; 8 n — рядок n+3 назад; 9 b — зсув ліворуч і новий молодший байт; 10 b — рядок
+#  b+19 назад; 11 b — байт b чотири рази; 12 b — новий молодший байт; 13 b — новий старший байт;
+#  14 n — n+1 рядків по 8 пікселів кодом «перенести наперед» (унарний номер у списку 16 кольорів);
+#  15 n m — рядок n+3 назад, зсунутий ліворуч, і піксель m. Розмір — із запису (кількість рядків × 4).
+#  Тип $14 — набір кадрів спрайта: [кількість][для кожного кадру — зсуви: команди, слова, слова-2]
+#  [4 байти][словник слів]; байт-команди пишуть слова: нулі, слова зі словника (дві половини),
+#  слова як є з окремого потоку, пари «0, слово»; $FF — кінець кадру. Кожен кадр розпаковується окремо.
+# =====================================================================
+_H2_TAB = _re.compile(rb'\x41\xf9(\x00[\x00-\x3f]..)\x0c\x70\x00\x14\x00\x00', _re.S)
+_H2_ROWSIG = bytes.fromhex('d040d0404efb0002')
+_H2_SPRSIG = bytes.fromhex('7200122030411d40')
+_M32 = 0xFFFFFFFF
+
+
+def h2rw_decode(rom, p, size):
+    """(дані, стиснений_розмір) або None; посилання до початку потоку — помилка."""
+    if size <= 0 or size & 3 or p & 1:
+        return None
+    rows = size >> 2
+    r = rom
+    n = len(r)
+    out = []
+    ap = out.append
+    acc = nb = 0
+    q = p
+    d5 = d6 = 0
+    mtf = list(range(16))
+
+    def need(k):
+        nonlocal acc, nb, q
+        while nb < k:
+            if q + 4 > n:
+                raise IndexError
+            acc = (acc << 32) | int.from_bytes(r[q:q + 4], 'big')
+            q += 4
+            nb += 32
+
+    try:
+        while len(out) < rows:
+            if nb < 4:
+                need(4)
+            nb -= 4
+            op = (acc >> nb) & 15
+            if op == 14:
+                need(4)
+                nb -= 4
+                k = ((acc >> nb) & 15) + 1
+                for _ in range(k):
+                    v = 0
+                    for _ in range(8):
+                        z = 0
+                        while True:
+                            if not nb:
+                                need(1)
+                            nb -= 1
+                            if (acc >> nb) & 1:
+                                break
+                            z += 1
+                            if z > 15:
+                                return None
+                        x = mtf.pop(z)
+                        mtf.insert(0, x)
+                        v = (v << 4) | x
+                    d6, d5 = d5, v
+                    ap(v)
+                acc &= (1 << nb) - 1
+                continue
+            if op in (5, 6, 7, 8, 0, 15):
+                need(4)
+                nb -= 4
+                a = (acc >> nb) & 15
+            elif op in (9, 10, 11, 12, 13):
+                need(8)
+                nb -= 8
+                a = (acc >> nb) & 255
+            acc &= (1 << nb) - 1
+            if op == 0:
+                for _ in range(a + 1):
+                    d6, d5 = d5, 0
+                    ap(0)
+                continue
+            if op == 1:
+                v = d6
+            elif op == 2:
+                v = d5
+            elif op == 3:
+                v = ((d5 << 4) & _M32) | (d5 & 15)
+            elif op == 4:
+                v = (d5 >> 4) | (d5 & 0xF0000000)
+            elif op == 5:
+                v = a * 0x11111111
+            elif op == 6:
+                v = ((d5 << 4) & _M32) | a
+            elif op == 7:
+                v = (d5 >> 4) | (a << 28)
+            elif op == 8 or op == 10 or op == 15:
+                dist = a + (19 if op == 10 else 3)
+                if dist > len(out):
+                    return None
+                v = out[-dist]
+                if op == 15:
+                    need(4)
+                    nb -= 4
+                    v = ((v << 4) & _M32) | ((acc >> nb) & 15)
+                    acc &= (1 << nb) - 1
+            elif op == 9:
+                v = ((d5 << 4) & 0xFFFFFF00) | a
+            elif op == 11:
+                v = a * 0x01010101
+            elif op == 12:
+                v = (d5 & 0xFFFFFF00) | a
+            else:
+                v = (a << 24) | (d5 & 0xFFFFFF)
+            d6, d5 = d5, v
+            ap(v)
+    except IndexError:
+        return None
+    return struct.pack('>%dI' % rows, *out[:rows]), q - p
+
+
+def _h2_mtf_cost(mtf, v):
+    m = list(mtf)
+    c = 0
+    for sh in range(28, -4, -4):
+        x = (v >> sh) & 15
+        k = m.index(x)
+        c += k + 1
+        del m[k]
+        m.insert(0, x)
+    return c, m
+
+
+def h2rw_encode(data):
+    data = bytes(data)
+    if not data or len(data) & 3:
+        raise ValueError('Розмір даних має бути кратним 4 байтам (рядки тайлів).')
+    rows = list(struct.unpack('>%dI' % (len(data) // 4), data))
+    N = len(rows)
+    out = bytearray()
+    st = [0, 0]                               # бітовий акумулятор і кількість бітів
+
+    def put(v, k):
+        st[0] = (st[0] << k) | (v & ((1 << k) - 1))
+        st[1] += k
+        while st[1] >= 8:
+            st[1] -= 8
+            out.append((st[0] >> st[1]) & 255)
+        st[0] &= (1 << st[1]) - 1
+
+    last = {}                                 # значення → останній індекс (для копій здалеку)
+
+    def opts(v, i, d5, d6):
+        o = []
+        if v == d5:
+            return [(4, (2,))]
+        if v == d6:
+            return [(4, (1,))]
+        if v == ((d5 << 4) & _M32) | (d5 & 15):
+            return [(4, (3,))]
+        if v == (d5 >> 4) | (d5 & 0xF0000000):
+            return [(4, (4,))]
+        if v == (v & 15) * 0x11111111:
+            o.append((8, (5, v & 15)))
+        if v >> 4 == d5 & 0x0FFFFFFF:
+            o.append((8, (6, v & 15)))
+        if v & 0x0FFFFFFF == d5 >> 4:
+            o.append((8, (7, v >> 28)))
+        j = last.get(v)
+        if j is not None:
+            dd = i - j
+            if 3 <= dd <= 18:
+                o.append((8, (8, dd - 3)))
+            elif 19 <= dd <= 274:
+                o.append((12, (10, dd - 19)))
+            elif dd > 18:
+                for dd in range(3, 19):
+                    if rows[i - dd] == v:
+                        o.append((8, (8, dd - 3)))
+                        break
+        if o and o[0][0] == 8:
+            return o
+        if v & 0xFFFFFF00 == (d5 << 4) & 0xFFFFFF00:
+            o.append((12, (9, v & 255)))
+        if v == (v & 255) * 0x01010101:
+            o.append((12, (11, v & 255)))
+        if v & 0xFFFFFF00 == d5 & 0xFFFFFF00:
+            o.append((12, (12, v & 255)))
+        if v & 0xFFFFFF == d5 & 0xFFFFFF:
+            o.append((12, (13, v >> 24)))
+        for dd in range(3, min(18, i) + 1):
+            if ((rows[i - dd] << 4) & _M32) | (v & 15) == v:
+                o.append((12, (15, dd - 3, v & 15)))
+                break
+        return o
+
+    d5 = d6 = 0
+    mtf = list(range(16))
+    i = 0
+    while i < N:
+        v = rows[i]
+        if v == 0:
+            j = i
+            while j < N and rows[j] == 0 and j - i < 16:
+                j += 1
+            if j - i >= 2 or d5 != 0 and d6 != 0:
+                put(0, 4)
+                put(j - i - 1, 4)
+                for q in range(i, j):
+                    last[0] = q
+                d6, d5 = (0, 0) if j - i >= 2 else (d5, 0)
+                i = j
+                continue
+        o = opts(v, i, d5, d6)
+        mc = _h2_mtf_cost(mtf, v)[0]
+        best = min(o) if o else None
+        if best and best[0] <= mc + 8:
+            b = best[1]
+            put(b[0], 4)
+            if b[0] in (5, 6, 7, 8):
+                put(b[1], 4)
+            elif b[0] in (9, 10, 11, 12, 13):
+                put(b[1], 8)
+            elif b[0] == 15:
+                put(b[1], 4)
+                put(b[2], 4)
+            d6, d5 = d5, v
+            last[v] = i
+            i += 1
+            continue
+        grp = [i]
+        m2 = _h2_mtf_cost(mtf, v)[1]
+        x5, x6 = v, d5
+        j = i + 1
+        while j < N and len(grp) < 16:
+            vv = rows[j]
+            if vv == 0 and j + 1 < N and rows[j + 1] == 0:
+                break
+            oo = opts(vv, j, x5, x6)
+            c2, mm = _h2_mtf_cost(m2, vv)
+            if oo and min(oo)[0] <= c2:
+                break
+            grp.append(j)
+            m2 = mm
+            x6, x5 = x5, vv
+            last[vv] = j
+            j += 1
+        last[v] = i
+        put(14, 4)
+        put(len(grp) - 1, 4)
+        for k in grp:
+            vv = rows[k]
+            for sh in range(28, -4, -4):
+                x = (vv >> sh) & 15
+                idx = mtf.index(x)
+                put(1, idx + 1)
+                del mtf[idx]
+                mtf.insert(0, x)
+            d6, d5 = d5, vv
+        i = j
+    if st[1]:
+        put(0, 8 - st[1])
+    while len(out) & 3:
+        out.append(0)
+    return bytes(out)
+
+
+# --- набори кадрів спрайтів (тип $14) ---
+def _h2_ops():
+    o = [None] * 256
+    for k in range(31):
+        o[k] = ('z', k + 1)
+    for k in range(48):
+        o[31 + k] = ('lo', k + 1)
+    for k in range(8):
+        o[79 + k] = ('a3', k + 1)
+    for k in range(4):
+        o[87 + k] = ('hi', k + 1)
+    for k in range(24):
+        o[91 + k] = ('lol', k + 1)
+    for k in range(8):
+        o[115 + k] = ('a3l', k + 1)
+    for k in range(3):
+        o[123 + k] = ('hil', k + 1)
+    for op in range(126, 158):
+        o[op] = ('c1', op - 95)
+    for op in range(158, 188):
+        o[op] = ('c2', op - 127)
+    for op in range(188, 218):
+        o[op] = ('c3', op - 157)
+    for k in range(16):
+        o[218 + k] = ('a4', k + 1)
+        o[234 + k] = ('a4l', k + 1)
+    for op in range(250, 255):
+        o[op] = ('lolx', op - 248)
+    o[255] = ('end', 0)
+    return o
+
+
+_H2_OPS = _h2_ops()
+
+
+def h2sp_frame(r, base, i, maxw=0x4000):
+    """Слова кадру i (bytes) і кінець потоку команд або None."""
+    n = int.from_bytes(r[base:base + 2], 'big')
+    if i >= n:
+        return None
+    e = base + 2 + 6 * i
+    p = base + int.from_bytes(r[e:e + 2], 'big')
+    st = [base + int.from_bytes(r[e + 2:e + 4], 'big'), base + int.from_bytes(r[e + 4:e + 6], 'big')]
+    a2 = base + 6 * n + 6
+    out = []
+    W = lambda q: (r[q] << 8) | r[q + 1]
+
+    def do(op):
+        nonlocal p
+        k, c = _H2_OPS[op]
+        if k == 'z':
+            out.extend([0] * c)
+        elif k in ('lo', 'hi', 'lol', 'hil', 'lolx'):
+            h = 0x200 if k[0] == 'h' else 0
+            pair = k not in ('lo', 'hi')
+            for _ in range(c):
+                if pair:
+                    out.append(0)
+                out.append(W(a2 + h + 2 * r[p]))
+                p += 1
+        elif k in ('a3', 'a4', 'a3l', 'a4l'):
+            j = 0 if k[1] == '3' else 1
+            for _ in range(c):
+                if len(k) == 3:
+                    out.append(0)
+                out.append(W(st[j]))
+                st[j] += 2
+        elif k == 'c1':
+            out.append(W(st[0]))
+            st[0] += 2
+            do(c)
+        elif k == 'c2':
+            out.append(W(a2 + 0x200 + 2 * r[p]))
+            p += 1
+            do(c)
+        elif k == 'c3':
+            out.append(W(st[0]))
+            out.append(W(a2 + 2 * r[p + 0]))
+            out.append(W(st[0] + 2))
+            st[0] += 4
+            p += 1
+            do(c)
+        else:
+            raise ValueError
+
+    try:
+        while True:
+            op = r[p]
+            p += 1
+            if op == 255:
+                break
+            do(op)
+            if len(out) > maxw:
+                return None
+    except (IndexError, ValueError):
+        return None
+    return struct.pack('>%dH' % len(out), *out), max(p, st[0], st[1])
+
+
+def h2sp_decode(rom, base):
+    """(дані — кадри, кожен доповнений нулями до цілих тайлів; розміри кадрів; кінець даних) або None."""
+    r = bytes(rom)
+    if base + 8 > len(r):
+        return None
+    n = int.from_bytes(r[base:base + 2], 'big')
+    if not 0 < n <= 64:
+        return None
+    out = bytearray()
+    fs = []
+    end = base + 6 * n + 6
+    for i in range(n):
+        x = h2sp_frame(r, base, i)
+        if not x or not x[0]:
+            return None
+        fs.append(len(x[0]))
+        out += x[0] + bytes(-len(x[0]) & 31)
+        end = max(end, x[1])
+    return bytes(out), fs, end
+
+
+def _h2sp_frame_ops(fr, li, hix, st4, st3, mt=None, cuts=()):
+    """Найкоротші команди для кадру (динамічне програмування). Нові слова дописуються в st4/st3.
+    mt — позначки слів, які курсор a4 читає підряд із уже записаних (тоді a4 лише для них).
+    Повертає (команди, довжина з урахуванням нових слів)."""
+    N = len(fr)
+    if mt is None:
+        MT = None
+    else:
+        MT = [0] * (N + 1)
+        for i in range(N - 1, -1, -1):
+            MT[i] = MT[i + 1] + 1 if mt[i] else 0
+    Z = [0] * (N + 1)
+    L = [0] * (N + 1)
+    NZ = [0] * (N + 1)
+    for i in range(N - 1, -1, -1):
+        w = fr[i]
+        Z[i] = Z[i + 1] + 1 if w == 0 else 0
+        NZ[i] = NZ[i + 1] + 1 if w else 0
+        L[i] = L[i + 1] + 1 if w in li else 0
+    isH = [w in hix for w in fr] + [False]
+    INF = 1 << 30
+    cutset = sorted(set(c for c in cuts if 0 < c < N))
+    CUT = [N] * (N + 1)                          # найближча межа після позиції i
+    nxtc = N
+    ci = len(cutset) - 1
+    for i in range(N, -1, -1):
+        while ci >= 0 and cutset[ci] > i:
+            nxtc = cutset[ci]
+            ci -= 1
+        CUT[i] = nxtc
+    cost = [INF] * (N + 1)
+    ch = [None] * (N + 1)
+    cost[N] = 0
+    for i in range(N - 1, -1, -1):
+        best = INF
+        bc = None
+        cc = CUT[i]
+        if cc < N:
+            # не переходити межу: тимчасово «обрізаємо» кадр
+            ce = min(N + 1, cc + 72)
+            sv = cost[cc + 1:ce]
+            for j in range(cc + 1, ce):
+                cost[j] = INF
+        if Z[i]:
+            for k in range(1, min(31, Z[i]) + 1):
+                c = 1 + cost[i + k]
+                if c < best:
+                    best, bc = c, ('z', k)
+            # пари «0, слово»
+            k = 0
+            jl = jh = j4 = j3 = True
+            if MT is None:
+                j3 = False
+            while i + 2 * k + 1 < N and fr[i + 2 * k] == 0 and fr[i + 2 * k + 1]:
+                w = fr[i + 2 * k + 1]
+                k += 1
+                nxt = cost[i + 2 * k]
+                m = MT is not None and MT[i + 2 * k - 1] > 0
+                if MT is not None:
+                    if not m:
+                        j4 = False
+                    else:
+                        jl = jh = j3 = False
+                if jl and w in li and k <= 24:
+                    c = 1 + k + nxt
+                    if c < best:
+                        best, bc = c, ('pL', k)
+                else:
+                    jl = False
+                if jh and isH[i + 2 * k - 1] and k <= 3:
+                    c = 1 + k + nxt
+                    if c < best:
+                        best, bc = c, ('pH', k)
+                else:
+                    jh = False
+                if j4 and k <= 16:
+                    c = 1 + (0 if MT is not None else 2 * k) + nxt
+                    if c < best:
+                        best, bc = c, ('p4', k)
+                else:
+                    j4 = False
+                if j3 and k <= 8:
+                    c = 1 + 2 * k + nxt
+                    if c < best:
+                        best, bc = c, ('p3', k)
+                else:
+                    j3 = False
+                if not (jl or jh or j4 or j3):
+                    break
+        elif MT is not None and MT[i]:
+            for k in range(1, min(16, MT[i]) + 1):
+                c = 1 + cost[i + k]
+                if c < best:
+                    best, bc = c, ('4', k)
+        else:
+            lim = N if MT is None else i + (NZ[i] if MT is None else 0)
+            if MT is not None:
+                j = i
+                while j < N and fr[j] and not MT[j]:
+                    j += 1
+                lim = j
+                for k in range(1, min(8, j - i) + 1):
+                    c = 1 + 2 * k + cost[i + k]
+                    if c < best:
+                        best, bc = c, ('3', k)
+            for k in range(1, min(48, L[i], lim - i) + 1):
+                c = 1 + k + cost[i + k]
+                if c < best:
+                    best, bc = c, ('L', k)
+            k = 0
+            while k < 4 and i + k < lim and isH[i + k]:
+                k += 1
+                c = 1 + k + cost[i + k]
+                if c < best:
+                    best, bc = c, ('H', k)
+            if MT is None:
+                for k in range(1, min(16, NZ[i]) + 1):
+                    c = 1 + 2 * k + cost[i + k]
+                    if c < best:
+                        best, bc = c, ('4', k)
+            for m in range(1, min(32, L[i + 1], lim - i - 1) + 1):
+                c = 3 + m + cost[i + 1 + m]
+                if c < best:
+                    best, bc = c, ('c1', m)
+            if isH[i]:
+                for m in range(1, min(30, L[i + 1], lim - i - 1) + 1):
+                    c = 2 + m + cost[i + 1 + m]
+                    if c < best:
+                        best, bc = c, ('c2', m)
+            if i + 3 < lim and fr[i + 1] in li and fr[i + 2]:
+                for m in range(1, min(30, L[i + 3], lim - i - 3) + 1):
+                    c = 6 + m + cost[i + 3 + m]
+                    if c < best:
+                        best, bc = c, ('c3', m)
+        if cc < N:
+            cost[cc + 1:ce] = sv
+        cost[i] = best
+        ch[i] = bc
+    ops = bytearray()
+    states = {}
+    n4 = 0
+    i = 0
+    while i < N:
+        if i in cutset or i == 0:
+            states[i] = (len(ops), len(st3), len(st4) if MT is None else n4)
+        t, k = ch[i]
+        if t in ('4', 'p4') and MT is not None:
+            n4 += k
+        if t == 'z':
+            ops.append(k - 1)
+            i += k
+        elif t[0] == 'p':
+            ws = [fr[i + 2 * q + 1] for q in range(k)]
+            if t == 'pL':
+                ops.append(90 + k)
+                ops.extend(li[w] for w in ws)
+            elif t == 'pH':
+                ops.append(122 + k)
+                ops.extend(hix[w] for w in ws)
+            elif t == 'p3':
+                ops.append(114 + k)
+                st3.extend(ws)
+            else:
+                ops.append(233 + k)
+                if MT is None:
+                    st4.extend(ws)
+            i += 2 * k
+        elif t == '3':
+            ops.append(78 + k)
+            st3.extend(fr[i:i + k])
+            i += k
+        elif t == 'L':
+            ops.append(30 + k)
+            ops.extend(li[w] for w in fr[i:i + k])
+            i += k
+        elif t == 'H':
+            ops.append(86 + k)
+            ops.extend(hix[w] for w in fr[i:i + k])
+            i += k
+        elif t == '4':
+            ops.append(217 + k)
+            if MT is None:
+                st4.extend(fr[i:i + k])
+            i += k
+        elif t == 'c1':
+            ops.append(95 + 30 + k)
+            st3.append(fr[i])
+            ops.extend(li[w] for w in fr[i + 1:i + 1 + k])
+            i += 1 + k
+        elif t == 'c2':
+            ops.append(127 + 30 + k)
+            ops.append(hix[fr[i]])
+            ops.extend(li[w] for w in fr[i + 1:i + 1 + k])
+            i += 1 + k
+        else:
+            ops.append(157 + 30 + k)
+            st3.append(fr[i])
+            ops.append(li[fr[i + 1]])
+            st3.append(fr[i + 2])
+            ops.extend(li[w] for w in fr[i + 3:i + 3 + k])
+            i += 3 + k
+    ops.append(255)
+    return bytes(ops), cost[0] + 1, states
+
+
+def h2sp_encode(data, fs, x4):
+    """Словник (256 + 256 слів за байтом) від a2, далі слова для курсора a4, слова для курсора a3, команди."""
+    data = bytes(data)
+    n = len(fs)
+    if len(data) != sum(f + (-f & 31) for f in fs):
+        raise ValueError('Розмір даних не збігається з набором кадрів (%d байт).' % sum(f + (-f & 31) for f in fs))
+    frames = []
+    q = 0
+    for f in fs:
+        frames.append(list(struct.unpack('>%dH' % (f // 2), data[q:q + f])))
+        q += f + (-f & 31)
+    cnt = {}
+    for fr in frames:
+        for w in fr:
+            if w:
+                cnt[w] = cnt.get(w, 0) + 1
+    words = [w for w in sorted(cnt, key=lambda w: (-cnt[w], w)) if cnt[w] >= 3]
+    lo = words[:256]
+    hi = words[256:512] if len(lo) == 256 else []
+    li = {w: k for k, w in enumerate(lo)}
+    hix = {w: k for k, w in enumerate(hi)}
+    st4 = []
+    st3 = []
+    streams = []
+    curs = []
+    dic = lo + hi
+    # кадр, що є кінцем довшого кадру, читає ту саму послідовність команд із середини
+    host = {}
+    for f, fr in enumerate(frames):
+        bh = None
+        for g, gr in enumerate(frames):
+            if g != f and len(gr) > len(fr) and tuple(gr[len(gr) - len(fr):]) == tuple(fr):
+                if bh is None or len(frames[bh]) < len(gr):
+                    bh = g
+        if bh is not None:
+            host[f] = bh
+    while True:                                   # ланцюжки: господар господаря
+        ch_ = False
+        for f in list(host):
+            if host[f] in host:
+                host[f] = host[host[f]]
+                ch_ = True
+        if not ch_:
+            break
+    cutsof = {}
+    for f, g in host.items():
+        cutsof.setdefault(g, set()).add(len(frames[g]) - len(frames[f]))
+    fstate = {}
+    for fi, fr in enumerate(frames):
+        if fi in host:
+            streams.append(b'')
+            curs.append(None)
+            continue
+        cuts = cutsof.get(fi, ())
+        c4, c3 = len(st4), len(st3)
+        a4, a3 = [], []
+        ops, cA, stA = _h2sp_frame_ops(fr, li, hix, a4, a3, None, cuts)
+        # другий варіант: курсор a4 читає підряд уже записані слова (словник і попередні кадри)
+        store = dic + st4
+        nz = [(i, w) for i, w in enumerate(fr) if w]
+        bestB = None
+        if store and nz:
+            pos = {}
+            for j, w in enumerate(store):
+                pos.setdefault(w, []).append(j)
+            cand = set()
+            for _, w in nz[:32]:
+                cand.update(pos.get(w, ())[:32])
+            sc = []
+            for s0 in cand:
+                j = s0
+                g = 0
+                for _, w in nz:
+                    if j < len(store) and store[j] == w:
+                        j += 1
+                        g += 1
+                sc.append((g, s0))
+            sc.sort(reverse=True)
+            for g, s0 in sc[:3]:
+                if g < 8:
+                    break
+                mt = [False] * len(fr)
+                j = s0
+                for i, w in nz:
+                    if j < len(store) and store[j] == w:
+                        mt[i] = True
+                        j += 1
+                b4, b3 = [], []
+                opsB, cB, stB = _h2sp_frame_ops(fr, li, hix, b4, b3, mt, cuts)
+                if bestB is None or cB < bestB[1]:
+                    bestB = (opsB, cB, s0, b3, stB)
+        if bestB and bestB[1] < cA:
+            streams.append(bestB[0])
+            st3.extend(bestB[3])
+            curs.append((c3, ('abs', bestB[2])))
+            fstate[fi] = (bestB[4], c3, ('abs', bestB[2]))
+        else:
+            streams.append(ops)
+            st4.extend(a4)
+            st3.extend(a3)
+            curs.append((c3, c4))
+            fstate[fi] = (stA, c3, c4)
+    a2 = 6 * n + 6
+    body = bytearray()
+    for w in lo + hi:
+        body += w.to_bytes(2, 'big')
+    o4 = a2 + len(body)
+    for w in st4:
+        body += w.to_bytes(2, 'big')
+    o3 = a2 + len(body)
+    for w in st3:
+        body += w.to_bytes(2, 'big')
+    offs = [None] * n
+    sbase = {}
+    for k, st in enumerate(streams):
+        if curs[k] is None:
+            continue
+        c4 = curs[k][1]
+        p4 = a2 + 2 * c4[1] if isinstance(c4, tuple) else o4 + 2 * c4
+        sbase[k] = a2 + len(body)
+        offs[k] = (a2 + len(body), o3 + 2 * curs[k][0], p4)
+        body += st
+    for f, g in host.items():
+        stt, c3, c4 = fstate[g]
+        ob, n3, n4 = stt[len(frames[g]) - len(frames[f])]
+        p4 = a2 + 2 * (c4[1] + n4) if isinstance(c4, tuple) else o4 + 2 * (c4 + n4)
+        offs[f] = (sbase[g] + ob, o3 + 2 * (c3 + n3), p4)
+    if a2 + len(body) >= 0x8000:
+        raise ValueError('Набір кадрів завеликий (зсуви понад 32 КБ).')
+    out = bytearray(n.to_bytes(2, 'big'))
+    for o in offs:
+        out += struct.pack('>3H', *o)
+    out += bytes(x4[:4]).ljust(4, b'\0')
+    out += body
+    if len(out) & 1:
+        out.append(0)
+    return bytes(out)
+
+
+def h2_records(rom):
+    r = bytes(rom)
+    if r.find(_H2_ROWSIG) < 0:
+        return None
+    m = _H2_TAB.search(r)
+    if not m:
+        return None
+    T = int.from_bytes(m.group(1), 'big')
+    recs = []
+    i = T
+    while i + 8 <= len(r):
+        t, a, sz = struct.unpack_from('>HIH', r, i)
+        if t > 0x1C or t & 3 or a >= len(r):
+            break
+        recs.append((i, t, a, sz))
+        i += 8
+    return recs if len(recs) >= 4 else None
+
+
+def h2_scan(rom):
+    recs = h2_records(rom)
+    if not recs:
+        return []
+    r = bytes(rom)
+    starts = sorted(set(a for _, t, a, _ in recs if a))
+    nxt = lambda a: next((b for b in starts if b > a), len(r))
+    res = {}
+    for pos, t, a, sz in recs:
+        if not a:
+            continue
+        if a in res:
+            if t == res[a][4].get('t'):
+                res[a][4]['refs'].append(pos)
+            continue
+        if t == 0x1C:
+            x = h2rw_decode(r, a, sz)
+            if not x:
+                continue
+            room = nxt(a) - a
+            m = {'t': t, 'refs': [pos], 'size': sz}
+            if x[1] <= room < x[1] + 64:
+                m['room'] = room
+            res[a] = [a, len(x[0]), x[1], 'h2rw', m]
+        elif t == 0x14:
+            x = h2sp_decode(r, a)
+            if not x:
+                continue
+            cl = x[2] - a
+            room = nxt(a) - a
+            if cl > room:
+                cl = room                 # кадр-«хвіст» читає далі, ніж межа запису (дані наступних ресурсів)
+            m = {'t': t, 'refs': [pos], 'fs': x[1], 'x4': list(r[a + 2 + 6 * len(x[1]):a + 6 + 6 * len(x[1])])}
+            if cl <= room < cl + 64:
+                m['room'] = room
+            res[a] = [a, len(x[0]), cl, 'h2sp', m]
+    return [res[a] for a in sorted(res)]
+
+
+def h2_unpack(rom, e):
+    if e[3] == 'h2rw':
+        return h2rw_decode(bytes(rom), e[0], e[4]['size'])
+    x = h2sp_decode(rom, e[0])
+    return (x[0], x[2] - e[0]) if x else None
+
+
+class H2Fmt(MDGameFmt):
+    """Home Alone 2: адреса — у списку ресурсів, тож блок можна переносити."""
+    WARN_BIGGER = True
+
+    def pointers(self, app, e):
+        return list(e[4]['refs']) if len(e) > 4 and isinstance(e[4], dict) else []
+
+    def dialog_pointers(self, dlg):
+        return self.pointers(dlg.app, dlg.entry)
+
+    def room(self, app, entry):
+        m = entry[4] if len(entry) > 4 and isinstance(entry[4], dict) else {}
+        return max(entry[2], m.get('room', 0))
+
+    def pack_for(self, rom, e, data):
+        m = e[4]
+        if e[3] == 'h2rw':
+            if len(data) != m['size']:
+                raise ValueError('Розмір має лишитися %d байт (гра відводить під блок місце у відеопам\'яті).'
+                                 % m['size'])
+            return h2rw_encode(data)
+        return h2sp_encode(data, m['fs'], m['x4'])
+
+    def bank_size(self, dlg):
+        return 0
+
+    def repoint(self, app, entry, target, ptrs):
+        k = 0
+        for p in entry[4]['refs']:
+            if p in ptrs:
+                struct.pack_into('>I', app.rom, p + 2, target)
+                k += 1
+        return k
+
+    def _re(self, rom, off, e, keep_room):
+        m = dict(e[4])
+        if not keep_room:
+            m.pop('room', None)
+        if e[3] == 'h2rw':
+            x = h2rw_decode(bytes(rom), off, m['size'])
+            return [off, len(x[0]), x[1], 'h2rw', m] if x else None
+        x = h2sp_decode(rom, off)
+        if not x or x[1] != m['fs']:
+            return None
+        if x[2] - off > m.get('room', 0):
+            m.pop('room', None)
+        return [off, len(x[0]), x[2] - off, 'h2sp', m]
+
+    def reprobe(self, app, e):
+        return self._re(app.rom, e[0], e, True)
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        x = self._re(app.rom, target, entry, False)
+        return [x] if x else []
+
 def scan_tables(rom, platform):
-    return cz_scan(rom) + s2_scan(rom) + ga_scan(rom) + sh_scan(rom) + br_scan(rom) + nemw_scan(rom) if platform == 'md' else []
+    if platform != 'md':
+        return []
+    return cz_scan(rom) + s2_scan(rom) + ga_scan(rom) + sh_scan(rom) + br_scan(rom) + nemw_scan(rom) + h2_scan(rom)
 
 
 def unpack(rom, e):
@@ -1878,6 +2740,8 @@ def unpack(rom, e):
     if f == 'brlz':
         x = br_decode(rom, e[0])
         return (x[0], x[1]) if x else None
+    if f in ('h2rw', 'h2sp'):
+        return h2_unpack(rom, e)
     return None
 
 
@@ -1896,6 +2760,12 @@ def pack(data, kind, meta):
         return ga_rle_encode(data)
     if kind == 'brlz':
         return br_encode(data)
+    if kind == 'h2rw':
+        return h2rw_encode(data)
+    if kind == 'h2sp':
+        if not isinstance(meta, dict) or 'fs' not in meta:
+            raise ValueError('Невідомі розміри кадрів.')
+        return h2sp_encode(data, meta['fs'], meta.get('x4', [0, 0, 0, 0]))
     if kind in ('shp', 'shc'):
         meta = meta or {}
         st = _sh_pad(sh_encode(data), meta.get('room', 0) - (4 if kind == 'shc' else 0))
@@ -1926,4 +2796,4 @@ def probe_block(rom, off, kind, max_size, strict):
 
 BEHAVIORS = {'czl': ComixChainFmt, 'czm': ComixChainFmt, 'czb': ComixDictFmt,
              'kosw': KosTabFmt, 'nemw': KosTabFmt, 'garl': GaRleFmt, 'shr': ShinobiFmt, 'sht': ShinobiFmt, 'shl': ShinobiFmt,
-             'brlz': BatmanReturnsFmt, 'shp': CrackersFmt, 'shc': CrackersFmt}
+             'brlz': BatmanReturnsFmt, 'shp': CrackersFmt, 'shc': CrackersFmt, 'h2rw': H2Fmt, 'h2sp': H2Fmt}
