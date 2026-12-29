@@ -480,15 +480,17 @@ class TreasureFmt(Fmt):
 #  Списки завантаження (Alien Soldier та ін.): записи по 8 байтів [слово прапорців 0–7][лонг джерела]
 #  [слово адреси], кінець — слово зі старшим бітом. Біт 1 — стиснено (біт 2: Treasure LZ, інакше
 #  Treasure Tiles), біт 0 — у відеопам'ять (інакше в RAM $FFxxxx). Так знаходяться й блоки, які
-#  перебір відкидає (інший пакувальник ставить поспіль короткі серії літералів).
+#  перебір відкидає (інший пакувальник ставить поспіль короткі серії літералів). Так само в Light Crusader.
 # =====================================================================
 _TRE_LIST_SIG = _re.compile(rb'\x30\x18\x6b\x00..\x08\xc0\x00\x0f\x31\xc0..\x22\x58\x08\x00\x00\x00', _re.S)
+# Light Crusader: той самий список, обробник за таблицею переходів (move.w (a0)+,d0 / bmi / lsl #2 / jsr)
+_TRE_LIST_SIG2 = _re.compile(rb'\x30\x18\x6b\x00..\xe5\x48\x22\x7b\x00.\x4e\x91\x60', _re.S)
 
 
 def tre_list_scan(rom):
     r = bytes(rom)
     n = len(r)
-    if not _TRE_LIST_SIG.search(r, 0, min(n, 0x100000)):
+    if not (_TRE_LIST_SIG.search(r, 0, min(n, 0x100000)) or _TRE_LIST_SIG2.search(r, 0, min(n, 0x100000))):
         return []
     W = lambda i: (r[i] << 8) | r[i + 1]
     found = {}
@@ -523,9 +525,11 @@ def tre_list_scan(rom):
                 continue
             if f & 4:
                 x = tlz_decompress(r, s)
-                if not x or len(x[0]) < 16:
+                if not x:
                     good = None
                     break
+                if len(x[0]) < 16:
+                    continue                 # крихітні дані (кілька байтів у RAM) — не графіка
                 good.append([s, len(x[0]), x[1], 'tlz', {'chunk': True} if _TLZ_CHUNK_SIG.search(r, 0, min(n, 0x100000)) else None])
             else:
                 x = tbit_probe(r, s)
