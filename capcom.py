@@ -9,7 +9,7 @@ API = 1
 NAME = 'Capcom'
 PLATFORMS = ('gba', 'nds', 'snes', 'gb', 'md')
 ORDER = 10
-FORMATS = {'capcom': 'Capcom LZ', 'mmx': 'Capcom MMX', 'bofm': 'Capcom BoF', 'bof2': 'Capcom BoF2', 'cap8': 'Capcom 8', 'gbcap': 'Capcom GB', 'oosz': 'Capcom GBC', 'dwrl': 'Capcom RLE з маркером', 'cff3': 'Capcom LZ (Final Fight 3)', 'dcbg': "Capcom, тайли фонів (Demon's Crest)", 'dcsp': "Capcom, спрайти (Demon's Crest)", 'cff2': 'Capcom LZ (Final Fight 2)', 'wglz': 'Capcom LZ (War of the Gems)', 'wgtl': 'Capcom, тайли з масками (War of the Gems, Bonkers)', 'wgsz': 'Capcom LZSS 2 КБ (War of the Gems)', 'ssf2': 'Capcom, групи з масками (Super Street Fighter II)', 'krlz': 'Capcom LZSS (Knights of the Round)', 'sgng': "Capcom LZ (Super Ghouls'n Ghosts, GBA)", 'mqgm': 'Capcom, групи по 8 байтів (Magical Quest 2, GBA)', 'kdpl': 'Capcom, тайли по площинах (The King of Dragons)',
+FORMATS = {'capcom': 'Capcom LZ', 'mmx': 'Capcom MMX', 'bofm': 'Capcom BoF', 'bof2': 'Capcom BoF2', 'cap8': 'Capcom 8', 'gbcap': 'Capcom GB', 'oosz': 'Capcom GBC', 'dwrl': 'Capcom RLE з маркером', 'cff3': 'Capcom LZ (Final Fight 3)', 'dcbg': "Capcom, тайли фонів (Demon's Crest)", 'dcsp': "Capcom, спрайти (Demon's Crest)", 'cff2': 'Capcom LZ (Final Fight 2)', 'wglz': 'Capcom LZ (War of the Gems)', 'wgtl': 'Capcom, тайли з масками (War of the Gems, Bonkers)', 'wgsz': 'Capcom LZSS 2 КБ (War of the Gems)', 'ssf2': 'Capcom, групи з масками (Super Street Fighter II)', 'krlz': 'Capcom LZSS (Knights of the Round)', 'sgng': "Capcom LZ (Super Ghouls'n Ghosts, GBA)", 'mqgm': 'Capcom, групи по 8 байтів (Magical Quest 2, GBA)', 'gtgm': 'Capcom, групи по 8 байтів (Goof Troop, SNES)', 'kdpl': 'Capcom, тайли по площинах (The King of Dragons)',
            'mmww': 'Capcom LZSS (Mega Man: The Wily Wars, MD)',
            'bnlz': 'LZ77 BIOS (Mega Man Battle Network, вказівники зі старшим бітом)'}
 
@@ -3857,6 +3857,131 @@ class CapcomMQFmt(Fmt):
         return [[target, len(x[0]), x[1], 'mqgm', m]]
 
 
+# =====================================================================
+#  Goof Troop (SNES): той самий формат «групи по 8 байтів із байтом заповнення й маскою», що й у
+#  Magical Quest 2 (GBA, вище). Таблиці записів: по 5 байтів [адреса LoROM 24 біти][розмір u16]
+#  (дві таблиці, адреси — у коді завантажувача: lda $таблиця,x / tay / … / adc $34) і таблиця по 6 байтів
+#  [?][сторінка призначення][адреса 24 біти][розмір u16]. Беруться записи з розміром, кратним 32 (до 64 КБ).
+# =====================================================================
+_GT_DEC = _re.compile(rb'\xb7\x30\x85\x3c\xb0.\xc8\xc9\x7f\xf0.\xb7\x30\xc8\x85\x38', _re.S)
+_GT_T5 = _re.compile(rb'\xbf(..)([\x80-\xff])\xa8\xbf..\2\x85\x32\xbf..\2\x18\x65\x34', _re.S)
+_GT_T6 = _re.compile(rb'\xbd(..)\x29\x00\xff\x85\x34\xbd..\xa8\xbd..\x85\x32\xbd..\x18\x65\x34', _re.S)
+
+
+def _gt_lo(a):
+    if (a & 0xFFFF) < 0x8000 or a >> 16 < 0x80:
+        return None
+    return ((a >> 16) & 0x7F) * 0x8000 + (a & 0x7FFF)
+
+
+def _gt_cands(r, T, st, lim):
+    out = []
+    i = 0
+    while T + st * i + st <= lim and i < 256:
+        p = T + st * i
+        i += 1
+        so = 0 if st == 5 else 2
+        a = r[p + so] | r[p + so + 1] << 8 | r[p + so + 2] << 16
+        n = r[p + so + 3] | r[p + so + 4] << 8
+        o = _gt_lo(a)
+        if o is None or o >= len(r) or not n:
+            if st == 6:
+                break
+            continue
+        x = mq_decode(r, o, n)
+        if not x:
+            if st == 6:
+                break
+            continue
+        out.append((o, n, x[1], p + so))
+    return out
+
+
+def gt_scan(rom):
+    r = bytes(rom)
+    if not _GT_DEC.search(r):
+        return []
+    cand = {}
+    for m in _GT_T5.finditer(r):
+        a = int.from_bytes(m.group(1) + m.group(2), 'little')
+        T = _gt_lo(a)
+        if T is None:
+            continue
+        for c in _gt_cands(r, T, 5, (T | 0x7FFF) + 1):
+            cand.setdefault(c[0], []).append(c)
+    for m in _GT_T6.finditer(r):
+        lo16 = int.from_bytes(m.group(1), 'little')
+        best = None
+        for bank in range(0x80, 0x80 + len(r) // 0x8000):
+            T = _gt_lo(bank << 16 | lo16)
+            if T is None:
+                continue
+            cs = _gt_cands(r, T, 6, len(r))
+            cs = [c for c in cs if not c[1] % 32]
+            if len(cs) >= 2 and (best is None or len(cs) > len(best)):
+                best = cs
+        for c in best or []:
+            cand.setdefault(c[0], []).append(c)
+    out = []
+    for o in sorted(cand):
+        v = cand[o]
+        n, cl = v[0][1], v[0][2]
+        if n % 32 or n > 0x10000:          # графіка: розмір кратний 32
+            continue
+        refs = sorted({c[3] for c in v})
+        out.append([o, n, cl, 'gtgm', {'n': n, 'refs': refs}])
+    # потік може заходити на початок наступного блоку — місце для вставки обмежуємо ним
+    for a, b in zip(out, out[1:]):
+        if a[0] + a[2] > b[0]:
+            a[2] = b[0] - a[0]
+            a[4]['cut'] = 1
+    return out
+
+
+class CapcomGTFmt(Fmt):
+    """Блок із таблиці записів [адреса LoROM][розмір]: можна переносити (адреса в записі переписується)."""
+    WARN_BIGGER = True
+
+    def pointers(self, app, e):
+        return list(e[4]['refs'])
+
+    def dialog_pointers(self, dlg):
+        return self.pointers(dlg.app, dlg.entry)
+
+    def repoint(self, app, entry, target, ptrs):
+        a = 0x800000 | (target // 0x8000) << 16 | 0x8000 | (target & 0x7FFF)
+        k = 0
+        for p in ptrs:
+            app.rom[p:p + 3] = bytes((a & 255, a >> 8 & 255, a >> 16))
+            k += 1
+        return k
+
+    def reprobe(self, app, e):
+        x = mq_decode(app.rom, e[0], e[4]['n'])
+        if not x:
+            return None
+        m = dict(e[4])
+        cl = x[1]
+        if m.get('cut'):
+            cl = min(cl, e[2])
+        m['room'] = max(m.get('room', 0), e[2])
+        return [e[0], len(x[0]), cl, 'gtgm', m]
+
+    def room(self, app, entry):
+        return max(entry[2], entry[4].get('room', 0))
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        x = mq_decode(app.rom, target, entry[4]['n'])
+        if not x:
+            return []
+        m = dict(entry[4])
+        m.pop('room', None)
+        m['refs'] = list(ptrs) if ptrs else (list(m['refs']) if target == entry[0] else [])
+        return [[target, len(x[0]), x[1], 'gtgm', m]]
+
+
 def scan_full(rom, platform, opt):
     if platform == 'snes':
         return cap8_scan(rom) + cff3_scan(rom)
@@ -4785,7 +4910,7 @@ def bn_pack(data):
 
 def scan_tables(rom, platform):
     if platform == 'snes':
-        return mmx_scan(rom) + capsnes_scan(rom) + bofm_scan(rom) + bof2_scan(rom) + dc_scan(rom) + ff2_scan(rom) + wg_scan(rom) + sf_scan(rom) + kr_scan(rom) + bk_scan(rom) + kd_scan(rom)
+        return mmx_scan(rom) + capsnes_scan(rom) + bofm_scan(rom) + bof2_scan(rom) + dc_scan(rom) + ff2_scan(rom) + wg_scan(rom) + sf_scan(rom) + kr_scan(rom) + bk_scan(rom) + kd_scan(rom) + gt_scan(rom)
     if platform == 'gb':
         return oosz_scan(rom) + dwrl_scan(rom)
     if platform in ('gba', 'nds'):
@@ -4834,8 +4959,10 @@ def unpack(rom, e):
         return (x[0], x[1] - e[0]) if x else None
     if f == 'kdpl':
         return kd_decode(rom, e[0])
-    if f == 'mqgm':
+    if f in ('mqgm', 'gtgm'):
         x = mq_decode(rom, e[0], e[4]['n'])
+        if x and e[4].get('cut'):
+            return x[0], e[2]
         return (x[0], max(x[1], e[2])) if x else None
     if f == 'sgng':
         x = sg_decode(rom, e[0])
@@ -4885,7 +5012,7 @@ def pack(data, kind, meta):
         if n is not None and len(data) != n:
             raise ValueError('Розмір має бути рівно %d байтів (стільки тайлів чекає гра).' % n)
         return kd_encode(data, (meta or {}).get('mode', 0x11))
-    if kind == 'mqgm':
+    if kind in ('mqgm', 'gtgm'):
         n = (meta or {}).get('n')
         if n is not None and len(data) != n:
             raise ValueError('Розмір має бути рівно %d байтів (стільки записано в таблиці гри).' % n)
@@ -4917,4 +5044,4 @@ def probe_block(rom, off, kind, max_size, strict):
 BEHAVIORS = {'capcom': CapcomTableFmt, 'mmx': CapcomTableFmt, 'bofm': CapcomBoFFmt, 'bof2': CapcomBoFFmt,
              'cap8': Capcom8Fmt, 'gbcap': CapcomGBFmt, 'oosz': CapcomOraFmt, 'dwrl': CapcomDWFmt,
              'cff3': CapcomFF3Fmt, 'dcbg': CapcomDCFmt, 'dcsp': CapcomDCFmt, 'cff2': CapcomFF2Fmt,
-             'wglz': CapcomWGFmt, 'wgsz': CapcomWGFmt, 'wgtl': CapcomWGFmt, 'ssf2': CapcomSFFmt, 'krlz': CapcomKRFmt, 'sgng': CapcomSGFmt, 'mqgm': CapcomMQFmt, 'kdpl': CapcomKDFmt, 'mmww': CapcomWWFmt, 'bnlz': CapcomBNFmt}
+             'wglz': CapcomWGFmt, 'wgsz': CapcomWGFmt, 'wgtl': CapcomWGFmt, 'ssf2': CapcomSFFmt, 'krlz': CapcomKRFmt, 'sgng': CapcomSGFmt, 'mqgm': CapcomMQFmt, 'gtgm': CapcomGTFmt, 'kdpl': CapcomKDFmt, 'mmww': CapcomWWFmt, 'bnlz': CapcomBNFmt}
