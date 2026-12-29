@@ -1,11 +1,11 @@
-"""Плагін Rozpack. Magic Pockets (GBA): Baldur's Gate: Dark Alliance, Action Man: Robot Atak — EZ00 і спрайти PACK.
+"""Плагін Rozpack. Magic Pockets (GBA): Baldur's Gate: Dark Alliance, Action Man: Robot Atak, Harry Potter and the Goblet of Fire — EZ00 і спрайти PACK.
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 import heapq
 
 API = 1
-NAME = "Magic Pockets (GBA): Baldur's Gate: Dark Alliance, Action Man: Robot Atak"
+NAME = "Magic Pockets (GBA): Baldur's Gate: Dark Alliance, Action Man: Robot Atak, Harry Potter and the Goblet of Fire"
 PLATFORMS = ('gba',)
 ORDER = 80
 FORMATS = {'ez00': 'Magic Pockets EZ00: LZ із кодами Хаффмана', 'mppk': 'Magic Pockets: спрайти PACK (RLE, Action Man)'}
@@ -508,6 +508,8 @@ def pk_scan(rom):
                     nxt = p + starts[k] if k < len(starts) else None
                     last = i == len(offs) - 1
                     x = pk_dec(r, a, None if last else 2048)
+                    if last and not x and i > 1:
+                        break                 # Goblet of Fire: останній зсув — лише кінець даних
                     if not x or (nxt is not None and a + x[1] > nxt):
                         ok = False
                         break

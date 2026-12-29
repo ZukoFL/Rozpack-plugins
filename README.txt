@@ -81,6 +81,8 @@
                    файлової таблиці: екрани, зображення; блок можна переносити (зсув і розмір у таблиці переписуються)
                    Action Man: Robot Atak: EZ00 (135 блоків) і спрайти у файлі PACK — шматки по
                    64 тайли з RLE (1100 шматків; у Baldur's Gate — 2455); шматки йдуть впритул, тож лише заміна на місці
+                   Harry Potter and the Goblet of Fire: EZ00 (860 блоків) і спрайти PACK (7137 шматків),
+                   лише заміна на місці
   driver3.py       Driv3r (GBA, Reflections): стиснення «VC» (LZ з гамма-кодами): карти міст, екрани, спрайти;
                    блок можна переносити
   zelda_lttp_gba.py The Legend of Zelda: A Link to the Past & Four Swords (GBA): LZ77 за зсувом від двох баз даних
