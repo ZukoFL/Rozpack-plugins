@@ -3,12 +3,13 @@ Pokémon (Ruby, Sapphire, Emerald, FireRed, LeafGreen), Final Fantasy I & II: Da
 Final Fantasy IV і V Advance, Advance Wars 1–2, Super Street Fighter II Turbo Revival,
 Kirby & The Amazing Mirror, Kirby: Nightmare in Dream Land, Riviera: The Promised Land,
 TMNT 2: Battle Nexus, Batman Begins, Spider-Man: Mysterio's Menace, Spider-Man 3.
+Monster Rancher Advance: Хаффман BIOS зі спільними вузлами дерева.
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'GBA: LZ77 із розміром, не кратним 32 (Pokémon, FF Advance, Advance Wars 1–2, SSF2T, Kirby, Riviera, TMNT 2, Batman Begins, Spider-Man MM, Spider-Man 3)'
+NAME = 'GBA: LZ77 із розміром, не кратним 32 (Pokémon, FF Advance, Advance Wars 1–2, SSF2T, Kirby, Riviera, TMNT 2, Batman Begins, Spider-Man MM, Spider-Man 3); Хаффман зі спільними вузлами (Monster Rancher Advance)'
 PLATFORMS = ('gba',)
 ORDER = 80
 FORMATS = {}
@@ -21,6 +22,10 @@ FORMATS = {}
 #  розпаковуються. Формати — звичайні ядрові ('lz77', 'rle', 'huff4', 'huff8'), тож вставка
 #  й перенесення працюють як для решти блоків.
 #  Правила для кожної гри — у таблиці _GAMES нижче (коди гри в заголовку ROM).
+#  Monster Rancher Advance: Хаффман BIOS (тайли меню й екранів), у дереві якого кілька вузлів мають
+#  спільну пару дітей. Гра розпаковує такі блоки без проблем, а сувора перевірка ядра (кожна пара
+#  дерева — рівно один раз) їх відкидає. Тут вони додаються будь-якого розміру; під час вставки
+#  ядро пакує звичайне дерево.
 # =====================================================================
 _KINDS = {0x10: 'lz77', 0x30: 'rle', 0x24: 'huff4', 0x28: 'huff8'}
 
@@ -47,6 +52,8 @@ _GAMES = (
     ((b'ASEE', b'ASEP', b'ASEJ'), (0x10,), 16, 0x40000, True),
     # Spider-Man 3: графіка рівнів, екранів і меню (розпаковує власний потоковий LZ77 у WRAM)
     ((b'BI3E', b'BI3P', b'BI3J', b'BI3D', b'BI3F', b'BI3S', b'BI3I'), (0x10,), 16, 0x40000, False),
+    # Monster Rancher Advance: Хаффман зі спільними вузлами дерева (будь-якого розміру)
+    ((b'AMFE', b'AMFP', b'AMFJ'), (0x24, 0x28), 64, 0x40000, False, 'dag'),
 )
 
 
@@ -58,8 +65,55 @@ def _game(rom):
     return None
 
 
+def _huff_dag_ok(r, off):
+    """Дерево Хаффмана, де вузли можуть ділити пару дітей: усі посилання в межах таблиці,
+    використано всі пари (крім, можливо, однієї порожньої в кінці)."""
+    bits = r[off] & 15
+    tree = off + 4
+    tsize = (r[tree] + 1) * 2
+    tend = tree + tsize
+    if tend > len(r) or tsize < 4:
+        return False
+    npairs = (tsize - 2) // 2
+    seen = set()
+    stack = [tree + 1]
+    while stack:
+        node = stack.pop()
+        v = r[node]
+        child = (node & ~1) + (v & 0x3F) * 2 + 2
+        if child + 1 >= tend:
+            return False
+        if child in seen:
+            continue
+        seen.add(child)
+        for k, leafbit in ((0, 0x80), (1, 0x40)):
+            if v & leafbit:
+                if bits == 4 and r[child + k] > 15:
+                    return False
+            else:
+                stack.append(child + k)
+    return npairs - 1 <= len(seen) <= npairs
+
+
+def _dag_scan(r, offs, heads, mn, mx):
+    out = []
+    for o in offs:
+        if o + 8 > len(r) or r[o] not in heads:
+            continue
+        sz = r[o + 1] | r[o + 2] << 8 | r[o + 3] << 16
+        if sz < mn or sz > mx or sz % 32 == 0 and bios_probe(r, o, 0x40000, strict=True):
+            continue            # звичайні блоки ядро знаходить саме (розмір, кратний 32)
+        if not _huff_dag_ok(r, o):
+            continue
+        x = huff_decompress(r, o, 0x40000, False)
+        if not x or len(x[0]) != sz or x[1] > sz + 0x400:
+            continue
+        out.append([o, sz, x[1], _KINDS[r[o]], None])
+    return out
+
+
 def ex_scan(rom, g):
-    _codes, heads, mn, mx, even = g
+    _codes, heads, mn, mx, even = g[:5]
     r = bytes(rom)
     n = len(r)
     a = array('I')
@@ -68,6 +122,8 @@ def ex_scan(rom, g):
         a.byteswap()
     base = 0x08000000
     offs = sorted({w - base for w in a if base <= w < base + n and not w & 3})
+    if g[5:] == ('dag',):
+        return _dag_scan(r, offs, heads, mn, mx)
     out = []
     for o in offs:
         if o + 4 > n or r[o] not in heads:

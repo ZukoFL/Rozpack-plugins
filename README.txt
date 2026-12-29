@@ -71,6 +71,8 @@
                    Dawn of Souls, FF IV і V Advance, Advance Wars 1–2, Super Street Fighter II Turbo Revival,
                    Kirby & The Amazing Mirror, Kirby: Nightmare in Dream Land, Riviera: The Promised Land,
                    TMNT 2: Battle Nexus, Batman Begins, Spider-Man: Mysterio's Menace, Spider-Man 3 (GBA)
+                   Monster Rancher Advance: Хаффман BIOS зі спільними вузлами дерева (9 блоків — екран введення
+                   імені, меню); сувора перевірка ядра їх відкидає. Вставка й перенесення — як для звичайних блоків
   gba_lz77_inplace.py LZ77 без вказівників (тайли, карти, фони, спрайти): Mario Kart: Super Circuit,
                    GT Advance 3: Pro Concept Racing, Mario vs. Donkey Kong, Mega Man Battle Network,
                    Boktai 1–2 (GBA; у Boktai 2 — 495 карт рівнів і екранів), The King of Fighters EX2 (3920 кадрів
