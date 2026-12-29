@@ -1,15 +1,16 @@
 # -*- coding: utf-8 -*-
 """Плагін Rozpack. Hudson Soft: LZ з кільцем 256 байт (Pokémon Trading Card Game, GBC) та інші формати Hudson
-(Felix the Cat, Bomberman, Super Adventure Island II, Bonk's Adventure, Fievel Goes West).
+(Felix the Cat, Bomberman, Super Adventure Island II, Bonk's Adventure, Fievel Goes West, Mega Bomberman).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Hudson Soft (Pokémon Trading Card Game 1–2, Felix the Cat, Bomberman GB 3, Super Bomberman, Super Bomberman 3, Super Bomberman 5, Super Adventure Island II, Bonk\'s Adventure, Bonk\'s Revenge, DoReMi Fantasy, An American Tail: Fievel Goes West, Super Adventure Island)'
-PLATFORMS = ('gb', 'snes')
+NAME = 'Hudson Soft (Pokémon Trading Card Game 1–2, Felix the Cat, Bomberman GB 3, Super Bomberman, Super Bomberman 3, Super Bomberman 5, Super Adventure Island II, Bonk\'s Adventure, Bonk\'s Revenge, DoReMi Fantasy, An American Tail: Fievel Goes West, Super Adventure Island, Mega Bomberman)'
+PLATFORMS = ('gb', 'snes', 'md')
 ORDER = 82
-FORMATS = {'tcgmap': 'Hudson LZ: карта тайлів',
+FORMATS = {'mbz': 'Hudson LZSS бітовий (Mega Bomberman)', 'mbm': 'Hudson: маски повторів (Mega Bomberman)',
+           'tcgmap': 'Hudson LZ: карта тайлів',
            'tcgprm': 'Hudson LZ: прохідність карти',
            'tcgsgb': 'Hudson LZ: рамка й палітри SGB',
            'fxtl': 'Hudson: тайли з масками рядків (Felix the Cat, Bomberman GB 3)',
@@ -2814,8 +2815,340 @@ class FvFmt(Fmt):
 
 
 
+
+# =====================================================================
+#  Mega Drive: Mega Bomberman. Ресурси в 4 таблицях записів по 6 байтів: [адреса (u32, біт 31 — формат)]
+#  [кількість слів]; список таблиць іде за кодом move.l tab(pc,d0.w),$9302. Розпаковані слова гра
+#  бере по одному, тож кінця в потоці немає — розмір із запису.
+#  Біт 31 = 0: LZSS бітовим потоком (старший біт першим): 1 + 8 біт — байт як є; 0 + 8 біт позиції в кільці
+#  256 байт (спочатку нулі, запис з $EF) + 4 біти (довжина − 2).
+#  Біт 31 = 1: групи по 16 байтів: байт-маска для парних байтів (старший біт першим: 1 — повторити
+#  попередній парний байт, 0 — новий байт із потоку), за ним нові байти; так само для непарних.
+# =====================================================================
+from bisect import bisect_right as _bisect_right
+_MB_TABS = _re.compile(rb'\x42\x40\x10\x1c\xd0\x40\xd0\x40\x21\xfb\x00\x06..\x60.', _re.S)
+_MB_BITS = bytes.fromhex('424010389318d04053389319')
+
+
+def mbz_decode(r, p, n):
+    ring = bytearray(256)
+    w = 0xEF
+    out = bytearray()
+    q = p
+    b = k = 0
+    try:
+        def bits(c):
+            nonlocal q, b, k
+            v = 0
+            for _ in range(c):
+                if not k:
+                    b = r[q]
+                    q += 1
+                    k = 8
+                v = (v << 1) | (b >> 7)
+                b = (b << 1) & 255
+                k -= 1
+            return v
+        while len(out) < n:
+            if bits(1):
+                c = bits(8)
+                ring[w] = c
+                w = (w + 1) & 255
+                out.append(c)
+            else:
+                pos = bits(8)
+                L = bits(4) + 2
+                for _ in range(L):
+                    if len(out) >= n:
+                        break
+                    c = ring[pos]
+                    pos = (pos + 1) & 255
+                    ring[w] = c
+                    w = (w + 1) & 255
+                    out.append(c)
+    except IndexError:
+        return None
+    return bytes(out), q - p
+
+
+def mbz_encode(data):
+    """Оптимальний розбір: історія — 256 нулів кільця перед даними, відстань 1–256 (позиція = запис − відстань)."""
+    d = bytes(data)
+    n = len(d)
+    if not n:
+        raise ValueError('Порожні дані.')
+    H = bytes(256) + d
+    N = len(H)
+    INF = 1 << 30
+    cost = [INF] * (n + 1)
+    ch = [None] * (n + 1)
+    cost[n] = 0
+    # кандидати збігів: для кожної позиції — найдовший збіг для кожної відстані (перебір вікна через словник пар)
+    pos2 = {}
+    best = [None] * n
+    for i in range(N):
+        if i >= 256:
+            j = i - 256
+            bl, bd = 0, 0
+            mxl = min(17, n - j)
+            if mxl >= 2:
+                for s in pos2.get(H[i:i + 2], ()):
+                    D = i - s
+                    if D > 256:
+                        continue
+                    L = 2
+                    while L < mxl and H[s + L] == H[i + L]:
+                        L += 1
+                    if L > bl:
+                        bl, bd = L, D
+                        if L == mxl:
+                            break
+            best[j] = (bl, bd)
+        if i + 1 < N:
+            lst = pos2.setdefault(H[i:i + 2], [])
+            lst.insert(0, i)
+            while lst and i - lst[-1] >= 256:
+                lst.pop()
+    for i in range(n - 1, -1, -1):
+        c = 9 + cost[i + 1]
+        bc = None
+        bl, bd = best[i]
+        for L in range(2, bl + 1):
+            cc = 13 + cost[i + L]
+            if cc < c:
+                c, bc = cc, (L, bd)
+        cost[i] = c
+        ch[i] = bc
+    out = bytearray()
+    acc = nb = 0
+
+    def put(v, k):
+        nonlocal acc, nb
+        acc = (acc << k) | v
+        nb += k
+        while nb >= 8:
+            nb -= 8
+            out.append((acc >> nb) & 255)
+        acc &= (1 << nb) - 1
+    i = 0
+    w = 0xEF
+    while i < n:
+        t = ch[i]
+        if t is None:
+            put(1, 1)
+            put(d[i], 8)
+            i += 1
+            w = (w + 1) & 255
+        else:
+            L, D = t
+            put(0, 1)
+            put((w - D) & 255, 8)
+            put(L - 2, 4)
+            i += L
+            w = (w + L) & 255
+    if nb:
+        put(0, 8 - nb)
+    return bytes(out)
+
+
+def mbm_decode(r, p, n):
+    out = bytearray()
+    q = p
+    pe = po = 0
+    try:
+        while len(out) < n:
+            g = bytearray(16)
+            m = r[q]
+            q += 1
+            for k in range(0, 16, 2):
+                if not m & 0x80:
+                    pe = r[q]
+                    q += 1
+                m = (m << 1) & 255
+                g[k] = pe
+            m = r[q]
+            q += 1
+            for k in range(1, 16, 2):
+                if not m & 0x80:
+                    po = r[q]
+                    q += 1
+                m = (m << 1) & 255
+                g[k] = po
+            out += g
+    except IndexError:
+        return None
+    return bytes(out[:n]), q - p
+
+
+def mbm_encode(data):
+    d = bytes(data)
+    if not d:
+        raise ValueError('Порожні дані.')
+    d = bytearray(d)
+    while len(d) % 16:                      # останню групу добиваємо повторами (гра їх не бере)
+        d.append(d[-2] if len(d) >= 2 else 0)
+    out = bytearray()
+    pe = po = 0
+    for g in range(0, len(d), 16):
+        for par in (0, 1):
+            prev = pe if par == 0 else po
+            m = 0
+            nb = bytearray()
+            for k in range(8):
+                v = d[g + 2 * k + par]
+                m <<= 1
+                if v == prev:
+                    m |= 1
+                else:
+                    nb.append(v)
+                    prev = v
+            out.append(m)
+            out += nb
+            if par == 0:
+                pe = prev
+            else:
+                po = prev
+    return bytes(out)
+
+
+def mb_tables(rom):
+    r = bytes(rom)
+    if r.find(_MB_BITS) < 0:
+        return []
+    m = _MB_TABS.search(r)
+    if not m:
+        return []
+    tabs = []
+    q = m.end()
+    while q + 4 <= len(r):
+        t = int.from_bytes(r[q:q + 4], 'big')
+        if not 0x200 <= t < len(r) - 6 or t & 1:
+            break
+        tabs.append(t)
+        q += 4
+    return tabs
+
+
+def mb_scan(rom):
+    r = bytes(rom)
+    tabs = mb_tables(r)
+    if not tabs:
+        return []
+    found = {}
+    for t in tabs:
+        i = t
+        while i + 6 <= len(r):
+            a = int.from_bytes(r[i:i + 4], 'big')
+            w = int.from_bytes(r[i + 4:i + 6], 'big')
+            md = a >> 31
+            if a & 0x7F000000:
+                break
+            a &= 0xFFFFFF
+            if a < 0x200 or a >= len(r) or not 0 < w <= 0x8000:
+                break
+            key = (a, md)
+            if key in found:
+                found[key][1].append(i)
+                found[key][2] = max(found[key][2], w)
+            else:
+                found[key] = [a, [i], w]
+            i += 6
+    res = []
+    starts = sorted(a for a, md in found) + [len(r)]
+    for (a, md), (_, refs, w) in sorted(found.items()):
+        nxt = starts[_bisect_right(starts, a)]
+        dec = mbm_decode if md else mbz_decode
+        # кількість слів — для тайлів; для карт тайлів у ній ширина й висота (байти). Стиснений потік
+        # закінчується рівно перед наступним ресурсом (або далі лише $FF — місце після вставки);
+        # інакше це дані, які гра читає як є (блоки 2×2, палітри), або спільні з іншим ресурсом
+        best = None
+        for n in (2 * w, 2 * (w >> 8) * (w & 255)):
+            x = dec(r, a, n) if n else None
+            if not x:
+                continue
+            end = a + x[1]
+            if end > nxt or (nxt - end > 1 and r[end:nxt - 1].count(0xFF) != nxt - 1 - end):
+                continue
+            if best is None or end < best[0]:
+                best = (end, n, x)
+        if best is None:
+            continue
+        _, n, x = best
+        res.append([a, len(x[0]), x[1], 'mbm' if md else 'mbz', {'refs': refs, 'n': n, 'room': nxt - a}])
+    return res
+
+
+class MbFmt(Fmt):
+    """Mega Bomberman: адреса — у таблиці ресурсів (біт формату зберігається), розмір — рівно як був."""
+    MD_LIMIT = True
+    WARN_BIGGER = True
+
+    def pointers(self, app, e):
+        return list(e[4]['refs'])
+
+    def dialog_pointers(self, dlg):
+        return self.pointers(dlg.app, dlg.entry)
+
+    def room(self, app, entry):
+        return max(entry[2], entry[4].get('room', 0) if entry[4].get('room', 0) < entry[2] + 64 else 0)
+
+    def pack_for(self, rom, e, data):
+        n = e[4]['n']
+        if len(data) != n:
+            raise ValueError('Розмір має бути рівно %d байтів (стільки слів записано в таблиці гри).' % n)
+        return mbm_encode(data) if e[3] == 'mbm' else mbz_encode(data)
+
+    def repoint(self, app, entry, target, ptrs):
+        k = 0
+        for p in entry[4]['refs']:
+            if p in ptrs:
+                v = int.from_bytes(app.rom[p:p + 4], 'big')
+                struct.pack_into('>I', app.rom, p, (v & 0x80000000) | target)
+                k += 1
+        if k == len(entry[4]['refs']) and target != entry[0]:
+            self._wipe_old(app, entry)
+        return k
+
+    def _wipe_old(self, app, entry):
+        """Старе місце перенесеного блоку заповнюємо $FF (так сусідній блок і далі видно як стиснений),
+        якщо жоден інший запис таблиць не читає звідти (у грі є ресурси зі спільними даними)."""
+        r = app.rom
+        a0, a1 = entry[0], entry[0] + entry[2]
+        for t in mb_tables(r):
+            i = t
+            while i + 6 <= len(r):
+                a = int.from_bytes(r[i:i + 4], 'big')
+                w = int.from_bytes(r[i + 4:i + 6], 'big')
+                if a & 0x7F000000 or (a & 0xFFFFFF) >= len(r) or not 0 < w <= 0x8000:
+                    break
+                md = a >> 31
+                a &= 0xFFFFFF
+                if a < a1 and a != a0:
+                    x = (mbm_decode if md else mbz_decode)(bytes(r[a:min(len(r), a + 0x20000)]), 0, 2 * w)
+                    if x is None or a + x[1] > a0:
+                        return
+                i += 6
+        r[a0:a1] = b'\xff' * (a1 - a0)
+
+    def reprobe(self, app, e):
+        x = (mbm_decode if e[3] == 'mbm' else mbz_decode)(bytes(app.rom), e[0], e[4]['n'])
+        return [e[0], len(x[0]), x[1], e[3], e[4]] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        x = (mbm_decode if entry[3] == 'mbm' else mbz_decode)(bytes(app.rom), target, entry[4]['n'])
+        if not x:
+            return []
+        m = dict(entry[4])
+        m.pop('room', None)
+        return [[target, len(x[0]), x[1], entry[3], m]]
+
+
 def detect(rom, platform):
     r = bytes(rom)
+    if platform == 'md':
+        return r.find(_MB_BITS) >= 0
     if platform == 'snes':
         return (_SB_GET.search(r, 0, 0x10000) is not None or _HS_DEC.search(r) is not None or _SBT_DEC.search(r) is not None
                 or r.find(_DM_GET, 0, 0x20200) >= 0 or r.find(_FV_SUB) >= 0
@@ -2825,6 +3158,8 @@ def detect(rom, platform):
 
 
 def scan_tables(rom, platform):
+    if platform == 'md':
+        return mb_scan(rom)
     if platform == 'snes':
         return (sb_scan(rom) or sb3_scan(rom)) + hs_scan(rom) + sbt_scan(rom) + dm_scan(rom) + fv_scan(rom) + sai_scan(rom)
     if platform != 'gb':
@@ -2844,6 +3179,8 @@ def _size_of(rom, e):
 
 
 def unpack(rom, e):
+    if e[3] in ('mbz', 'mbm'):
+        return (mbm_decode if e[3] == 'mbm' else mbz_decode)(bytes(rom), e[0], e[4]['n'])
     if e[3] == 'saiu':
         return sbt_unit_decode(rom, e[0])
     if e[3] == 'saim':
@@ -2875,6 +3212,10 @@ def unpack(rom, e):
 
 
 def pack(data, kind, meta):
+    if kind == 'mbz':
+        return mbz_encode(data)
+    if kind == 'mbm':
+        return mbm_encode(data)
     if kind == 'saiu':
         return sbt_unit_encode(data)
     if kind == 'saim':
@@ -2937,4 +3278,4 @@ def probe_block(rom, off, kind, max_size, strict):
     return (n, r[1] - off) if r else None
 
 
-BEHAVIORS = {'tcgmap': TcgFmt, 'tcgprm': TcgFmt, 'tcgsgb': TcgFmt, 'fxtl': FxFmt, 'sbrl': SbFmt, 'hslz': HsFmt, 'sbtu': SbtFmt, 'sbtm': SbtFmt, 'sbch': SbchFmt, 'bkrl': BkFmt, 'bkmk': BmFmt, 'hdrm': DmFmt, 'hprl': FvFmt, 'saiu': SaiFmt, 'saim': SaiFmt}
+BEHAVIORS = {'tcgmap': TcgFmt, 'tcgprm': TcgFmt, 'tcgsgb': TcgFmt, 'fxtl': FxFmt, 'sbrl': SbFmt, 'hslz': HsFmt, 'sbtu': SbtFmt, 'sbtm': SbtFmt, 'sbch': SbchFmt, 'bkrl': BkFmt, 'bkmk': BmFmt, 'hdrm': DmFmt, 'hprl': FvFmt, 'saiu': SaiFmt, 'saim': SaiFmt, 'mbz': MbFmt, 'mbm': MbFmt}
