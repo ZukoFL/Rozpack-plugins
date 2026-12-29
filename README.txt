@@ -472,6 +472,9 @@
                    Mega Drive): тайли й карти з таблиць ресурсів; блок можна переносити
   dataeast.py      Data East: LZSS з кільцем 1 КБ (Side Pocket, Mega Drive): тайли з описів екранів і коду;
                    блок можна переносити, розмір даних не змінюється
+                   Joe & Mac 2: Lost in the Tropics (SNES): LZ з відстанню до 4 КБ (93 блоки: заставки, рівні, спрайти)
+                   з викликів у коді й таблиці рівнів; блок можна переносити в межах одного банку 32 КБ,
+                   розмір даних не змінюється
   hitech.py        Hi Tech Expressions: LZ з гамма-кодами (Tom and Jerry: Frantic Antics, Mega Drive);
                    Blades of Vengeance (MD): ще й тайли шарів групами по 8 (256 байтів) за таблицею, блок можна переносити
   softcreations.py Software Creations: таблиця ресурсів Maximum Carnage (Mega Drive і SNES), Double Dragon 3: The Rosetta Stone
