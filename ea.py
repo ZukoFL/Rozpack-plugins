@@ -2,10 +2,11 @@
 """Плагін Rozpack. Electronic Arts: EA LZSS (Road Rash 3, Mega Drive) і той самий алгоритм у Shantae (GBC);
 LZSS 2 КБ і маска нулів (Desert Strike, Jungle Strike, Urban Strike, Mega Drive); EA LZSS у Desert Strike (SNES); байт-коди Jungle Strike (SNES); ресурси Urban Strike (SNES); у Urban Strike ще й тайли «зміни щодо
 попереднього» та карти тайлів (PackBits слів і словник з бітовими індексами); EA Гаффман (Haunting Starring Polterguy)
-і логотип EA (LZSS із розміром LE); EA LZSS у молодших байтах слів (Road Rash).
+і логотип EA (LZSS із розміром LE); EA LZSS у молодших байтах слів (Road Rash); Гаффман $30FB і RefPack $10FB (FIFA 98).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
+import bisect as _bisect
 
 API = 1
 NAME = 'Electronic Arts'
@@ -15,7 +16,7 @@ FORMATS = {'ealz': 'EA LZSS', 'shlz': 'WayForward LZSS (GBC)', 'eads': 'EA LZSS 
            'eazm': 'EA маска нулів', 'eadt': 'EA тайли (зміни)', 'eapb': 'EA карта (PackBits)',
            'eabm': 'EA карта (словник)', 'easn': 'EA LZSS (SNES)',
            'mjlz': 'EA LZ (Michael Jordan: Chaos in the Windy City)', 'mjhf': 'EA Гаффман, тайлсети (Michael Jordan)',
-           'eahf': 'EA Гаффман (Haunting)', 'ealg': 'Логотип EA (LZSS)',
+           'eahf': 'EA Гаффман (Haunting)', 'ehfb': 'EA Гаффман $30FB (FIFA 98)', 'earp': 'EA RefPack $10FB (FIFA 98)', 'ealg': 'Логотип EA (LZSS)',
            'ealw': 'EA LZSS у молодших байтах слів (Road Rash)', 'easy': 'EA LZSS з довжиною потоку (Syndicate)',
            'jslz': 'Jungle Strike (SNES): байт-коди з повторами й серіями',
            'jsmd': 'Jungle Strike (SNES): тайли Mega Drive (показано як SNES 4bpp)',
@@ -1714,8 +1715,9 @@ def _eahf_encode1(d, typ, X, clue):
     w = _EAHWriter()
     w.put((typ << 8) | 0xFB, 16)
     w.put(n, 24)
-    w.put(X, 8)
-    w.num(n)
+    if X is not None:            # X = None — заголовок $30FB (FIFA 98): без байта й повтору розміру
+        w.put(X, 8)
+        w.num(n)
     w.put(clue, 8)
     for l in range(1, maxl + 1):
         w.num(counts[l])
@@ -2808,9 +2810,463 @@ class USSFmt(Fmt):
         return [[target, len(x[0]), x[1], entry[3], m]] if x else []
 
 
+
+# =====================================================================
+#  Mega Drive: бібліотека стиснення EA «xxFB» (FIFA 98). Блок: [тип][$FB]; тип $30/$32/$34 — Гаффман
+#  (як $26FB вище, але бітовий потік одразу з розміру (24 біти) і ключа; $32 — з підсумовуванням байтів,
+#  $34 — з подвійним підсумовуванням), $10 — RefPack (розмір 24 біти BE, далі команди: 0xxxxxxx — 2 байти,
+#  копія 3–10 байтів з відстані до 1 КБ; 10xxxxxx — 3 байти, 4–67 з відстані до 16 КБ; 110xxxxx — 4 байти,
+#  5–1028 з відстані до 128 КБ; у кожній ще 0–3 байти як є перед копією; 111xxxxx < $FC — 4–112 байтів
+#  як є; $FC–$FF — кінець і 0–3 байти). Непарний тип — ще 3 байти (стиснений розмір) після $FB.
+#  Ресурси — у списку зсувів (u32) від початку списку; адреса списку — у таблиці переходів (jmp abs).
+# =====================================================================
+_EAFB_SIG = bytes.fromhex('16180c1800fb')
+_EAFB_SIG2 = bytes.fromhex('0c03001067')
+
+
+def earp_decode(rom, o, maxout=0x80000):
+    n = len(rom)
+    if o + 6 > n or rom[o + 1] != 0xFB or rom[o] & 0xFE != 0x10:
+        return None
+    p = o + 2 + (3 if rom[o] & 1 else 0)
+    size = int.from_bytes(rom[p:p + 3], 'big')
+    p += 3
+    if not 0 < size <= maxout:
+        return None
+    out = bytearray()
+    try:
+        while True:
+            b = rom[p]
+            if b < 0x80:
+                b2 = rom[p + 1]
+                p += 2
+                lit, L, off = b & 3, ((b >> 2) & 7) + 3, ((b & 0x60) << 3) + b2 + 1
+            elif b < 0xC0:
+                b2, b3 = rom[p + 1], rom[p + 2]
+                p += 3
+                lit, L, off = b2 >> 6, (b & 0x3F) + 4, ((b2 & 0x3F) << 8) + b3 + 1
+            elif b < 0xE0:
+                b2, b3, b4 = rom[p + 1], rom[p + 2], rom[p + 3]
+                p += 4
+                lit, L, off = b & 3, ((b & 0xC) << 6) + b4 + 5, ((b & 0x10) << 12) + (b2 << 8) + b3 + 1
+            elif b < 0xFC:
+                p += 1
+                lit, L, off = ((b & 0x1F) + 1) * 4, 0, 0
+            else:
+                p += 1
+                lit = b & 3
+                if p + lit > n:
+                    return None
+                out += rom[p:p + lit]
+                p += lit
+                break
+            if p + lit > n:
+                return None
+            out += rom[p:p + lit]
+            p += lit
+            if L:
+                if off > len(out):
+                    return None
+                s0 = len(out) - off
+                if off >= L:
+                    out += out[s0:s0 + L]
+                else:
+                    for i in range(L):
+                        out.append(out[s0 + i])
+            if len(out) > size:
+                return None
+    except IndexError:
+        return None
+    if len(out) != size:
+        return None
+    return bytes(out), p - o
+
+
+def earp_encode(data):
+    data = bytes(data)
+    n = len(data)
+    if not 0 < n <= 0xFFFFFF:
+        raise ValueError('Розмір даних — від 1 байта до 16 МБ.')
+    out = bytearray(b'\x10\xfb') + n.to_bytes(3, 'big')
+    head = {}
+    prev = [-1] * n
+
+    def ins(i):
+        if i + 3 <= n:
+            k = data[i:i + 3]
+            prev[i] = head.get(k, -1)
+            head[k] = i
+
+    def best(i):
+        if i + 3 > n:
+            return 0, 0
+        bl = bo = 0
+        j = head.get(data[i:i + 3], -1)
+        tries = 96
+        mx = min(1028, n - i)
+        while j >= 0 and tries:
+            off = i - j
+            if off > 0x20000:
+                break
+            if data[j + bl] == data[i + bl]:
+                L = 3
+                while L < mx and data[j + L] == data[i + L]:
+                    L += 1
+                if L > bl and (L >= 5 or (L == 4 and off <= 0x4000) or off <= 0x400):
+                    bl, bo = L, off
+                    if L == mx:
+                        break
+            j = prev[j]
+            tries -= 1
+        return bl, bo
+
+    def flush(lits, last):
+        while len(lits) > 3:
+            k = min(112, len(lits) & ~3)
+            out.append(0xE0 + k // 4 - 1)
+            out.extend(lits[:k])
+            del lits[:k]
+
+    lits = bytearray()
+    i = 0
+    cur = None
+    while i < n:
+        if cur is None:
+            cur = best(i)
+        L, off = cur
+        if L >= 3:
+            ins(i)
+            nxt = best(i + 1)
+            if nxt[0] > L + 1:
+                lits.append(data[i])
+                i += 1
+                cur = nxt
+                continue
+            flush(lits, False)
+            k = len(lits)
+            o1 = off - 1
+            if L <= 10 and off <= 0x400:
+                out += bytes(((o1 >> 3) & 0x60 | (L - 3) << 2 | k, o1 & 0xFF))
+            elif L <= 67 and off <= 0x4000:
+                out += bytes((0x80 | (L - 4), k << 6 | o1 >> 8, o1 & 0xFF))
+            else:
+                out += bytes((0xC0 | (o1 >> 12) & 0x10 | ((L - 5) >> 6) & 0x0C | k, (o1 >> 8) & 0xFF, o1 & 0xFF,
+                              (L - 5) & 0xFF))
+            out += lits
+            lits = bytearray()
+            for q in range(i + 1, i + L):
+                ins(q)
+            i += L
+            cur = None
+        else:
+            ins(i)
+            lits.append(data[i])
+            i += 1
+            cur = None
+    flush(lits, True)
+    out.append(0xFC | len(lits))
+    out += lits
+    return bytes(out)
+
+
+def ehfb_decode(rom, off, max_out=0x80000):
+    """Гаффман $30/$32/$34FB: (дані, стиснений_розмір) або None."""
+    if off + 6 > len(rom) or rom[off + 1] != 0xFB or rom[off] not in (0x30, 0x32, 0x34):
+        return None
+    t = rom[off]
+    try:
+        b = _EAHBits(rom, off + 2)
+        size = b.get(24)
+        if not 0 < size <= max_out:
+            return None
+        clue = b.get(8)
+        counts = []
+        used = tot = 0
+        L = 1
+        while True:
+            used <<= 1
+            c = b.num()
+            counts.append(c)
+            tot += c
+            used += c
+            if used == 1 << L:
+                break
+            if used > 1 << L or L >= 16:
+                return None
+            L += 1
+        if not 0 < tot <= 256:
+            return None
+        taken = bytearray(256)
+        syms = []
+        cur = 0xFF
+        for _ in range(tot):
+            k = b.num()
+            for __ in range(k + 1):
+                cur = (cur + 1) & 0xFF
+                g = 0
+                while taken[cur]:
+                    cur = (cur + 1) & 0xFF
+                    g += 1
+                    if g > 256:
+                        return None
+            taken[cur] = 1
+            syms.append(cur)
+        table = {}
+        code = si = 0
+        for l, c in enumerate(counts, 1):
+            for _ in range(c):
+                table[(l << 16) | code] = syms[si]
+                si += 1
+                code += 1
+            code <<= 1
+        maxl = len(counts)
+        out = bytearray()
+        get = b.get
+        while True:
+            code = l = 0
+            while True:
+                code = (code << 1) | get(1)
+                l += 1
+                s = table.get((l << 16) | code)
+                if s is not None:
+                    break
+                if l >= maxl:
+                    return None
+            if s == clue:
+                k = b.num()
+                if k == 0:
+                    if get(1):
+                        break
+                    out.append(get(8))
+                else:
+                    if not out:
+                        return None
+                    out += bytes((out[-1],)) * k
+            else:
+                out.append(s)
+            if len(out) > size:
+                return None
+    except IndexError:
+        return None
+    if len(out) != size:
+        return None
+    if t in (0x32, 0x34):
+        a = c2 = 0
+        for i in range(len(out)):
+            a = (a + out[i]) & 0xFF
+            if t == 0x34:
+                c2 = (c2 + a) & 0xFF
+                out[i] = c2
+            else:
+                out[i] = a
+    return bytes(out), b.p - off
+
+
+def ehfb_encode(data, typ=0x30):
+    data = bytes(data)
+    if not data:
+        raise ValueError('Порожні дані.')
+    if len(data) > 0xFFFFFF:
+        raise ValueError('Завеликі дані.')
+    d = bytearray(data)
+    for _ in range({0x32: 1, 0x34: 2}.get(typ, 0)):
+        prev = 0
+        for i in range(len(d)):
+            v = d[i]
+            d[i] = (v - prev) & 0xFF
+            prev = v
+    cnt = [0] * 256
+    for v in d:
+        cnt[v] += 1
+    used = [c for c in range(256) if cnt[c]]
+    cands = []
+    for c in sorted(used, key=lambda c: -cnt[c]):
+        for k in (1, 2, -1):
+            v = (c + k) & 0xFF
+            if not cnt[v] and v not in cands:
+                cands.append(v)
+    cands = cands[:8] + sorted(used, key=lambda c: cnt[c])[:2]
+    best = None
+    for c in cands:
+        e = _eahf_encode1(bytes(d), typ, None, c)
+        if best is None or len(e) < len(best):
+            best = e
+    return best
+
+
+def eafb_decode(rom, off, kind=None, max_out=0x80000):
+    t = rom[off] if off < len(rom) else 0
+    if kind in (None, 'ehfb') and t in (0x30, 0x32, 0x34):
+        return ehfb_decode(rom, off, max_out)
+    if kind in (None, 'earp') and t & 0xFE == 0x10:
+        return earp_decode(rom, off, max_out)
+    return None
+
+
+def _eafb_table(rom, T):
+    """Список зсувів ресурсів від T: кількість записів = найменший додатний зсув / 4."""
+    n = len(rom)
+    if T + 8 > n:
+        return None
+    first = int.from_bytes(rom[T:T + 4], 'big')
+    if not 8 <= first < 0x10000 or first & 3:
+        return None
+    vals = struct.unpack_from('>%dI' % (first // 4), rom, T) if T + first <= n else None
+    if not vals:
+        return None
+    pos = [v for v in vals if 0 < v < 0x80000000]
+    if not pos or min(pos) != first:
+        return None
+    return vals
+
+
+def eafb_scan(rom):
+    r = bytes(rom)
+    if r.find(_EAFB_SIG) < 0 or r.find(_EAFB_SIG2) < 0:
+        return []
+    n = len(r)
+    seen = set()
+    res = {}
+    for m in _re.finditer(rb'\x4e\xf9\x00(...)', r):
+        T = int.from_bytes(m.group(1), 'big')
+        if T in seen or T & 1 or T >= n:
+            continue
+        seen.add(T)
+        vals = _eafb_table(r, T)
+        if not vals:
+            continue
+        found = {}
+        bad = 0
+        for i, v in enumerate(vals):
+            if not v:
+                continue
+            a = (T + v) & 0xFFFFFF
+            if a + 6 > n or r[a + 1] != 0xFB:
+                continue
+            t = r[a]
+            if t not in (0x30, 0x32, 0x34) and t & 0xFE != 0x10:
+                continue
+            if a in found:
+                found[a][1].append(T + 4 * i)
+                continue
+            x = eafb_decode(r, a)
+            if x:
+                found[a] = (x, [T + 4 * i])
+            else:
+                bad += 1
+        if len(found) < 8 or bad > len(found) // 4:
+            continue
+        starts = sorted(set((T + v) & 0xFFFFFF for v in vals if v) | {T})
+        for a, (x, refs) in found.items():
+            if a not in res:
+                k = 'ehfb' if r[a] in (0x30, 0x32, 0x34) else 'earp'
+                m = {'T': T, 'refs': refs, 't': r[a]}
+                j = _bisect.bisect_right(starts, a)
+                if j < len(starts) and 0 < starts[j] - a - x[1] < 4:
+                    m['room'] = starts[j] - a      # до наступного ресурсу (вирівнювання)
+                res[a] = [a, len(x[0]), x[1], k, m]
+    return [res[a] for a in sorted(res)]
+
+
+_EAFB_SUM_RE = _re.compile(rb'\x70\x00\x91\xc8\x22\x3a(..)\xe4\x89\x24\x01\x67\x00..\x53\x81\xb4\xba(..)', _re.S)
+_EAFB_SUM_END = _re.compile(rb'\x90\xb8\x01\x8c\xb0\xba(..)\x66', _re.S)
+
+
+def eafb_fix_sum(rom):
+    """Захист FIFA 98: сума довгих слів від 0 (не більше заданої кількості, без $18C) порівнюється з
+    константою біля процедури перевірки; інакше гра зависає з порожнім екраном. Перераховуємо константу."""
+    r = bytes(rom[:min(len(rom), 0x400000)])
+    m = _EAFB_SUM_RE.search(r)
+    if not m:
+        return False
+    k = _EAFB_SUM_END.search(r, m.end(), m.end() + 0x80)
+    if not k:
+        return False
+    rel = lambda g, mm: mm.start(g) + struct.unpack('>h', mm.group(g))[0]
+    a_len, a_max, a_exp = rel(1, m), rel(2, m), rel(1, k)
+    if max(a_len, a_max, a_exp) + 4 > len(r):
+        return False
+    n1 = int.from_bytes(r[a_len:a_len + 4], 'big') >> 2
+    mx = int.from_bytes(r[a_max:a_max + 4], 'big')
+    cnt = min(n1, mx)
+    if not 0 < cnt * 4 <= len(r) or n1 <= mx:
+        return False                 # другу ділянку (за кінцем ROM) не рахуємо — такого варіанта не бачили
+    a = array('I')
+    a.frombytes(r[:cnt * 4])
+    if sys.byteorder == 'little':
+        a.byteswap()
+    tot = (sum(a) - a[0x18C // 4]) & 0xFFFFFFFF
+    if a_exp < cnt * 4:
+        return False
+    rom[a_exp:a_exp + 4] = tot.to_bytes(4, 'big')
+    return True
+
+
+class EAFBFmt(MDGameFmt):
+    """Ресурс FIFA 98: адреса — зсув у списку ресурсів, тож блок можна переносити."""
+    WARN_BIGGER = True
+
+    def pointers(self, app, e):
+        return list(e[4]['refs']) if len(e) > 4 and isinstance(e[4], dict) else []
+
+    def dialog_pointers(self, dlg):
+        return self.pointers(dlg.app, dlg.entry)
+
+    def room(self, app, entry):
+        m = entry[4] if len(entry) > 4 and isinstance(entry[4], dict) else {}
+        return max(entry[2], m.get('room', 0))
+
+    def pack_for(self, rom, e, data):
+        t = e[4].get('t', rom[e[0]]) if len(e) > 4 and isinstance(e[4], dict) else rom[e[0]]
+        if e[3] == 'earp':
+            return earp_encode(data)
+        return ehfb_encode(data, t if t in (0x30, 0x32, 0x34) else 0x30)
+
+    def rom_limit(self, dlg):
+        r = dlg.app.rom
+        if bytes(r[0x1B0:0x1B2]) == b'RA':
+            a = int.from_bytes(bytes(r[0x1B4:0x1B8]), 'big')
+            if a < 0x400000:
+                return a & ~1, 'початок SRAM збережень'
+        return 0x400000, '4 МБ (Mega Drive без маппера)'
+
+    def after_refs(self, app, entry, target, ptrs, data_len, state):
+        return ', оновлено перевірку цілісності гри' if eafb_fix_sum(app.rom) else ''
+
+    def repoint(self, app, entry, target, ptrs):
+        m = entry[4]
+        k = 0
+        for p in m['refs']:
+            if p in ptrs:
+                struct.pack_into('>I', app.rom, p, (target - m['T']) & 0xFFFFFFFF)
+                k += 1
+        return k
+
+    def reprobe(self, app, e):
+        x = eafb_decode(bytes(app.rom), e[0], e[3])
+        if not x:
+            return None
+        m = e[4]
+        if x[1] > m.get('room', 0):
+            m = dict(m)
+            m.pop('room', None)
+        return [e[0], len(x[0]), x[1], e[3], m]
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        x = eafb_decode(bytes(app.rom), target, entry[3])
+        if not x:
+            return []
+        m = dict(entry[4])
+        m.pop('room', None)
+        return [[target, len(x[0]), x[1], entry[3], m]]
+
+
 def scan_tables(rom, platform):
     if platform == 'md':
-        return eads_scan(rom) + ea_us_scan(rom) + eahf_scan(rom) + ealg_scan(rom) + ealw_scan(rom) + easy_scan(rom)
+        return (eads_scan(rom) + ea_us_scan(rom) + eahf_scan(rom) + ealg_scan(rom) + ealw_scan(rom) + easy_scan(rom)
+                + eafb_scan(rom))
     if platform == 'snes':
         return easn_scan(rom) + mj_scan(rom) + js_scan(rom) + uss_scan(rom)
     return shlz_scan(rom) if platform == 'gb' else []
@@ -2831,6 +3287,8 @@ def unpack(rom, e):
         return (x[0], x[1]) if x else None
     if k == 'eahf':
         return eahf_decode(rom, e[0])
+    if k in ('ehfb', 'earp'):
+        return eafb_decode(rom, e[0], k)
     if k == 'ealw':
         pre = _ealw_pre(e)
         x = ealw_decode(rom, e[0] + pre)
@@ -2880,6 +3338,11 @@ def pack(data, kind, meta):
     if kind == 'eahf':
         m = meta if isinstance(meta, dict) else {}
         return eahf_encode(data, m.get('t', 0x26), m.get('x', 0))
+    if kind == 'earp':
+        return earp_encode(data)
+    if kind == 'ehfb':
+        t = meta.get('t', 0x30) if isinstance(meta, dict) else 0x30
+        return ehfb_encode(data, t if t in (0x30, 0x32, 0x34) else 0x30)
     if kind == 'ealg':
         return len(data).to_bytes(4, 'little') + ealz_pack(data)
     if kind == 'mjlz':
@@ -2916,6 +3379,8 @@ def probe_block(rom, off, kind, max_size, strict):
         r = eadt_decode(rom, off)
     elif kind == 'eahf':
         r = eahf_decode(rom, off, max(max_size, 0x40000))
+    elif kind in ('ehfb', 'earp'):
+        r = eafb_decode(rom, off, kind, max(max_size, 0x80000))
     elif kind == 'mjlz':
         r = mj_decode(rom, off)
         return (len(r[0]), r[1] - off) if r else None
@@ -2927,4 +3392,5 @@ def probe_block(rom, off, kind, max_size, strict):
 BEHAVIORS = {'ealz': EALZFmt, 'shlz': ShantaeFmt, 'eads': EADSFmt, 'eazm': EADSFmt, 'eadt': EADSFmt,
              'eapb': EAMapFmt, 'eabm': EAMapFmt, 'easn': EASnesFmt, 'mjlz': MJFmt, 'mjhf': MJHFFmt,
              'eahf': EAHFFmt, 'ealg': EALogoFmt, 'ealw': EALWFmt, 'easy': EASyFmt,
+             'ehfb': EAFBFmt, 'earp': EAFBFmt,
              'jslz': JSFmt, 'jsmd': JSFmt, 'usds': USSFmt, 'uszm': USSFmt, 'usdt': USSFmt}
