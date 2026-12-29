@@ -2,20 +2,20 @@
 """Плагін Rozpack. Sega: Comix Zone (LZSS тайлів і карт, словниковий формат), Sonic the Hedgehog 2
 (Kosinski з таблиці 16-бітних зсувів і з коду гри), Streets of Rage (Kosinski і Enigma з таблиць рівнів),
 Golden Axe II (RLE клітинок рівня), Shinobi III (LZ групами по 8 елементів), Batman Returns (LZ бітовим потоком),
-Ghouls'n Ghosts (Nemesis з таблиці 16-бітних зсувів), Home Alone 2 (рядки тайлів і кадри спрайтів).
+Ghouls'n Ghosts (Nemesis з таблиці 16-бітних зсувів), Home Alone 2 (рядки тайлів і кадри спрайтів), Ristar (Kosinski з байтами-описувачами).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Sega (Comix Zone, Sonic the Hedgehog 2, Sonic Compilation, Sonic Crackers, Streets of Rage, Golden Axe II, Shinobi III, Batman Returns, Ghouls\'n Ghosts, Home Alone 2)'
+NAME = 'Sega (Comix Zone, Sonic the Hedgehog 2, Sonic Compilation, Sonic Crackers, Streets of Rage, Golden Axe II, Shinobi III, Batman Returns, Ghouls\'n Ghosts, Home Alone 2, Ristar)'
 PLATFORMS = ('md',)
 ORDER = 62
 FORMATS = {'czl': 'Sega LZSS (тайли)', 'czm': 'Sega LZSS (карта)', 'czb': 'Sega, словник',
            'kosw': 'Kosinski (16-бітна таблиця)', 'garl': 'Sega RLE клітинок рівня (Golden Axe II)',
            'shr': 'Shinobi III LZ (запис із заголовком)', 'sht': 'Shinobi III LZ (таблиця)', 'shl': 'Shinobi III LZ',
            'brlz': 'Batman Returns LZ (бітовий)', 'nemw': 'Nemesis (16-бітна таблиця)',
-           'h2rw': 'Home Alone 2: рядки тайлів', 'h2sp': 'Home Alone 2: кадри спрайтів',
+           'kosp': 'Kosinski з байтами-описувачами (Ristar)', 'h2rw': 'Home Alone 2: рядки тайлів', 'h2sp': 'Home Alone 2: кадри спрайтів',
            'shp': 'Shinobi III LZ (Sonic Crackers, блок)', 'shc': 'Shinobi III LZ (Sonic Crackers, запис списку)'}
 
 
@@ -2715,10 +2715,193 @@ class H2Fmt(MDGameFmt):
         x = self._re(app.rom, target, entry, False)
         return [x] if x else []
 
+
+# =====================================================================
+#  Mega Drive: Ristar (Sega). Kosinski з байтами-описувачами (старший біт першим, читаються, коли
+#  потрібен наступний біт — між байтами даних): 1 — байт як є; 00 + 2 біти + байт — копія 2–5 байтів
+#  з відстані до 256; 01 + 2 байти (L, H): відстань = $2000 − (HL >> 3), довжина = (L & 7) + 2, а якщо
+#  L & 7 = 0 — ще байт n, довжина n + 1; HL = 0 — кінець. Адреси — у звичайних 32-бітних вказівниках.
+# =====================================================================
+_KOSP_DEC = bytes.fromhex('10187208600212d851c9000610187207d00065f274ff')
+
+
+def kosp_decode(r, p, max_out=0x10000):
+    n = len(r)
+    out = bytearray()
+    st = [p, 0, 0]                    # позиція, описувач, бітів лишилось
+
+    def bit():
+        if not st[2]:
+            st[1] = r[st[0]]
+            st[0] += 1
+            st[2] = 8
+        st[2] -= 1
+        b = st[1] >> 7
+        st[1] = (st[1] << 1) & 255
+        return b
+    try:
+        while True:
+            if bit():
+                out.append(r[st[0]])
+                st[0] += 1
+            elif bit():
+                b1, b2 = r[st[0]], r[st[0] + 1]
+                st[0] += 2
+                w = (b2 << 8) | b1
+                if not w:
+                    break
+                d = 0x2000 - (w >> 3)
+                c = b1 & 7
+                if c:
+                    L = c + 2
+                else:
+                    L = r[st[0]] + 1
+                    st[0] += 1
+                s0 = len(out) - d
+                if s0 < 0:
+                    return None
+                for i in range(L):
+                    out.append(out[s0 + i])
+            else:
+                c = (bit() << 1) | bit()
+                d = 256 - r[st[0]]
+                st[0] += 1
+                s0 = len(out) - d
+                if s0 < 0:
+                    return None
+                for i in range(c + 2):
+                    out.append(out[s0 + i])
+            if len(out) > max_out:
+                return None
+    except IndexError:
+        return None
+    return bytes(out), st[0] - p
+
+
+def kosp_encode(data):
+    d = bytes(data)
+    n = len(d)
+    INF = 1 << 30
+    head = {}
+    prev = [-1] * n
+    cands = [()] * n
+    for i in range(n):
+        lst = []
+        if i + 2 <= n:
+            j = head.get(d[i:i + 2], -1)
+            tries = 1024
+            bl = 1
+            while j >= 0 and tries:
+                D = i - j
+                if D > 8192:
+                    break
+                mx = min(256, n - i)
+                if bl < mx and d[j + bl] == d[i + bl] or bl == 1:
+                    L = 0
+                    while L < mx and d[j + L] == d[i + L]:
+                        L += 1
+                    if L > bl:
+                        lst.append((D, L, bl))
+                        bl = L
+                        if L == mx:
+                            break
+                j = prev[j]
+                tries -= 1
+            k = d[i:i + 2]
+            prev[i] = head.get(k, -1)
+            head[k] = i
+        cands[i] = lst
+    cost = [INF] * (n + 1)
+    ch = [None] * (n + 1)
+    cost[n] = 18
+    for i in range(n - 1, -1, -1):
+        b = 9 + cost[i + 1]
+        bc = None
+        for D, M, pl in cands[i]:
+            for L in range(max(2, pl + 1), M + 1):
+                if L <= 5 and D <= 256:
+                    c = 12
+                elif 3 <= L <= 9:
+                    c = 18
+                elif L >= 3 and D < 8192:
+                    c = 26
+                else:
+                    continue
+                c += cost[i + L]
+                if c < b:
+                    b, bc = c, (L, D)
+        cost[i] = b
+        ch[i] = bc
+    out = bytearray()
+    st = [None, 0]                    # позиція описувача, кількість бітів у ньому
+
+    def bit(v):
+        if st[0] is None or st[1] == 8:
+            st[0] = len(out)
+            out.append(0)
+            st[1] = 0
+        if v:
+            out[st[0]] |= 0x80 >> st[1]
+        st[1] += 1
+    i = 0
+    while i < n:
+        t = ch[i]
+        if t is None:
+            bit(1)
+            out.append(d[i])
+            i += 1
+            continue
+        L, D = t
+        if L <= 5 and D <= 256:
+            bit(0)
+            bit(0)
+            bit((L - 2) >> 1)
+            bit((L - 2) & 1)
+            out.append(256 - D)
+        else:
+            bit(0)
+            bit(1)
+            w = (0x2000 - D) << 3
+            if 3 <= L <= 9:
+                w |= L - 2
+                out += bytes((w & 255, w >> 8))
+            else:
+                out += bytes((w & 255, w >> 8, L - 1))
+        i += L
+    bit(0)
+    bit(1)
+    out += b'\0\0'
+    return bytes(out)
+
+
+def kosp_scan(rom):
+    r = bytes(rom)
+    if r.find(_KOSP_DEC) < 0:
+        return []
+    n = len(r)
+    cand = set()
+    for st in (0, 2):
+        a = array('I')
+        a.frombytes(r[st:st + ((n - st) & ~3)])
+        if sys.byteorder == 'little':
+            a.byteswap()
+        cand.update(v for v in a if 0x200 <= v < n - 4 and not v & 1)
+    res = []
+    end = -1
+    for o in sorted(cand):
+        if o < end or r[o] == 0xFF and r[o + 1] == 0xFF:
+            continue
+        x = kosp_decode(r, o)
+        if x and len(x[0]) >= 64 and not len(x[0]) & 1:
+            res.append([o, len(x[0]), x[1], 'kosp', None])
+            end = o + x[1]
+    return res
+
 def scan_tables(rom, platform):
     if platform != 'md':
         return []
-    return cz_scan(rom) + s2_scan(rom) + ga_scan(rom) + sh_scan(rom) + br_scan(rom) + nemw_scan(rom) + h2_scan(rom)
+    return (cz_scan(rom) + s2_scan(rom) + ga_scan(rom) + sh_scan(rom) + br_scan(rom) + nemw_scan(rom) + h2_scan(rom)
+            + kosp_scan(rom))
 
 
 def unpack(rom, e):
@@ -2742,6 +2925,8 @@ def unpack(rom, e):
         return (x[0], x[1]) if x else None
     if f in ('h2rw', 'h2sp'):
         return h2_unpack(rom, e)
+    if f == 'kosp':
+        return kosp_decode(rom, e[0])
     return None
 
 
@@ -2760,6 +2945,8 @@ def pack(data, kind, meta):
         return ga_rle_encode(data)
     if kind == 'brlz':
         return br_encode(data)
+    if kind == 'kosp':
+        return kosp_encode(data)
     if kind == 'h2rw':
         return h2rw_encode(data)
     if kind == 'h2sp':
@@ -2788,6 +2975,9 @@ def probe_block(rom, off, kind, max_size, strict):
     if kind == 'nemw':
         r = nem_decompress(rom, off)
         return (len(r[0]), r[1]) if r else None
+    if kind == 'kosp':
+        r = kosp_decode(rom, off, max(max_size, 0x10000))
+        return (len(r[0]), r[1]) if r else None
     if kind not in ('czl', 'czm'):
         return None
     r = (czl_decompress if kind == 'czl' else czm_decompress)(rom, off, max_size)
@@ -2796,4 +2986,4 @@ def probe_block(rom, off, kind, max_size, strict):
 
 BEHAVIORS = {'czl': ComixChainFmt, 'czm': ComixChainFmt, 'czb': ComixDictFmt,
              'kosw': KosTabFmt, 'nemw': KosTabFmt, 'garl': GaRleFmt, 'shr': ShinobiFmt, 'sht': ShinobiFmt, 'shl': ShinobiFmt,
-             'brlz': BatmanReturnsFmt, 'shp': CrackersFmt, 'shc': CrackersFmt, 'h2rw': H2Fmt, 'h2sp': H2Fmt}
+             'brlz': BatmanReturnsFmt, 'shp': CrackersFmt, 'shc': CrackersFmt, 'h2rw': H2Fmt, 'h2sp': H2Fmt, 'kosp': MDGameBigFmt}
