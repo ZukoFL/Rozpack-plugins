@@ -430,6 +430,8 @@
   radical.py       Radical Entertainment (SNES): Mario Is Missing! — LZSS з кільцем 4 КБ, 183 блоки графіки (рівні,
                    спрайти, заставки, шрифти); частина блоків зберігає пікселі по 4 біти підряд (вигляд «Mega Drive
                    4bpp»); адреси блоків — у різних структурах гри, тож лише заміна на місці
+                   The Terminator (SNES) — простий LZ, 40 блоків (заставки, меню, екрани, тайли й карти першого рівня);
+                   лише заміна на місці
   realtime.py      Realtime Associates: LZ графіки й карт AAAHH!!! Real Monsters (SNES, 207 блоків), Beavis and Butt-Head
                    (SNES, 377) і Captain America and the Avengers (SNES, 218); тайли (у ромі — пікселі по 4 біти),
                    палітри й карти показано вже готовими; блоки можна переносити в межах банку (Rozpack перепише
