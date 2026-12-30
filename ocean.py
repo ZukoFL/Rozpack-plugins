@@ -1,16 +1,17 @@
 # -*- coding: utf-8 -*-
 """Плагін Rozpack. Ocean: LZW The Addams Family (Game Boy); Хаффман Hook (Game Boy); LZ Jurassic Park (SNES);
-тайли Amiga в RNC The Addams Family (Mega Drive).
+тайли Amiga в RNC The Addams Family (Mega Drive); LZ The Addams Family (SNES).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Ocean (The Addams Family GB і MD, Hook GB, Jurassic Park SNES)'
+NAME = 'Ocean (The Addams Family GB, MD і SNES, Hook GB, Jurassic Park SNES)'
 PLATFORMS = ('gb', 'snes', 'md')
 ORDER = 80
 FORMATS = {'oclzw': 'Ocean LZW', 'jplz': 'Ocean LZ (Jurassic Park)', 'hkhf': 'Ocean Хаффман (Hook, GB)', 'rrrl': 'Ocean RLE (Road Rash, GB)',
-           'afpl': 'RNC: тайли Amiga (The Addams Family, MD; показано як тайли MD)'}
+           'afpl': 'RNC: тайли Amiga (The Addams Family, MD; показано як тайли MD)',
+           'oadl': 'Ocean LZ (The Addams Family, SNES)'}
 
 
 # =====================================================================
@@ -926,12 +927,130 @@ class AFFmt(Fmt):
 
 
 
+
+# =====================================================================
+#  The Addams Family (SNES): той самий LZ, що й у Jurassic Park, але слова бітового потоку — старшим
+#  байтом уперед (розпаковувач $80:DB83: A — банк, X — адреса, Y — куди в $7E). Адреси блоків:
+#  рівні — банки $82–$92: [16 слів-адрес блоків банку] + блок тайлів з $8020 (банк гра рахує від $8A);
+#  таблиця $80:F7B2 по 3 байти [банк][адреса]; код LDA #банк / STA $34 / LDX #адреса / STX $36 [/ $38].
+#  Лише заміна на місці; розмір розпакованих даних лишається тим самим.
+# =====================================================================
+_AD_SIG = bytes.fromhex('865585578ba97e7e48ababa90080801c')
+_AD_CODE = _re.compile(rb'\xa9(.)\x85\x34\x64\x35\xa2(..)\x86\x36(?:\xa2(..)\x86\x38)?', _re.S)
+
+
+def _swap2(b):
+    b = bytearray(b)
+    b[0:len(b) & ~1:2], b[1:len(b) & ~1:2] = b[1:len(b) & ~1:2], b[0:len(b) & ~1:2]
+    return bytes(b)
+
+
+def ad_decode(r, o, maxo=0x10000):
+    x = jp_decode(_swap2(bytes(r[o:o + 0x10000])), 0, maxo)
+    return (x[0], x[1]) if x else None
+
+
+def ad_encode(data):
+    return _swap2(jp_encode(data))
+
+
+def ad_scan(rom):
+    r = bytes(rom)
+    if r.find(_AD_SIG) < 0:
+        return []
+    lo = lambda b, a: (b & 0x7F) * 0x8000 + (a & 0x7FFF)
+    found = {}
+
+    def add(o):
+        if o in found or o + 4 > len(r):
+            return
+        x = ad_decode(r, o, 0x8000)
+        if x and len(x[0]) >= 32:
+            found[o] = x
+    nb = len(r) >> 15
+    for b in range(2, min(nb, 0x14)):
+        o = b * 0x8000
+        if ad_decode(r, o + 0x20, 0x8000):
+            add(o + 0x20)
+            for i in range(16):
+                w = r[o + 2 * i] | r[o + 2 * i + 1] << 8
+                if w >= 0x8020:
+                    add(lo(b, w))
+    T = 0x77B2
+    for i in range(64):
+        bk = r[T + 3 * i]
+        a = r[T + 3 * i + 1] | r[T + 3 * i + 2] << 8
+        if a >= 0x8000 and bk < nb:
+            add(lo(bk, a))
+    for m in _AD_CODE.finditer(r):
+        bk = m.group(1)[0]
+        for g in (2, 3):
+            if m.group(g):
+                a = m.group(g)[0] | m.group(g)[1] << 8
+                if a >= 0x8000 and bk < nb:
+                    add(lo(bk, a))
+    res = []
+    end = -1
+    for o in sorted(found):
+        if o < end:
+            continue
+        d, cl = found[o]
+        res.append([o, len(d), cl, 'oadl', {'n': len(d)}])
+        end = o + cl
+    return res
+
+
+class ADFmt(Fmt):
+    """The Addams Family (SNES): лише заміна на місці (банк блоків рівня гра рахує сама)."""
+    WARN_BIGGER = True
+
+    def pointers(self, app, e):
+        return []
+
+    def dialog_pointers(self, dlg):
+        return []
+
+    def in_place(self, dlg):
+        return True
+
+    def in_place_why(self, dlg):
+        return 'адреси блоків — у таблицях рівнів, банк гра обчислює сама'
+
+    def in_place_err(self, dlg):
+        return 'адреси блоків записані в таблицях рівнів, а банк гра обчислює сама, тож блок можна замінити лише на місці.'
+
+    def go_check(self, dlg, tgt, blob):
+        if tgt != dlg.entry[0]:
+            return ('Не можна вставити', 'Блок можна замінити лише на місці: ' + self.in_place_err(dlg))
+        return None
+
+    def pack_for(self, rom, e, data):
+        x = ad_decode(bytes(rom), e[0])
+        if x and x[0] == bytes(data):
+            return bytes(rom[e[0]:e[0] + x[1]])
+        return pack(data, 'oadl', e[4])
+
+    def reprobe(self, app, e):
+        x = ad_decode(app.rom, e[0])
+        if not x or len(x[0]) != e[4]['n']:
+            return None
+        m = dict(e[4])
+        m['room'] = max(m.get('room', 0), e[2])
+        return [e[0], e[1], x[1], 'oadl', m]
+
+    def room(self, app, entry):
+        return max(entry[2], entry[4].get('room', 0))
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        return []
+
+
 def detect(rom, platform):
     r = bytes(rom)
     if platform == 'md':
         return r.find(_AF_CONV) >= 0
     if platform == 'snes':
-        return _JP_SIG.search(r, 0, min(len(r), 0x80000)) is not None
+        return _JP_SIG.search(r, 0, min(len(r), 0x80000)) is not None or r.find(_AD_SIG) >= 0
     return platform == 'gb' and ((r.find(_OC_SIG, 0, 0x4000) >= 0 and r.find(_OC_SIG2, 0, 0x4000) >= 0)
                                  or r.find(_HK_DEC, 0, 0x4000) >= 0 or r.find(_RR_DEC, 0, 0x4000) >= 0)
 
@@ -940,7 +1059,7 @@ def scan_tables(rom, platform):
     if platform == 'md':
         return af_scan(rom)
     if platform == 'snes':
-        return jp_scan(rom)
+        return jp_scan(rom) + ad_scan(rom)
     return oc_scan(rom) + hk_scan(rom) + rr_scan(rom) if platform == 'gb' else []
 
 
@@ -957,6 +1076,8 @@ def unpack(rom, e):
     if e[3] == 'hkhf':
         m = e[4] or {}
         return hk_decode(rom, e[0], m['n'], m['root'])
+    if e[3] == 'oadl':
+        return ad_decode(rom, e[0])
     if e[3] == 'jplz':
         x = jp_decode(rom, e[0])
         return (x[0], x[1] - e[0]) if x else None
@@ -970,6 +1091,11 @@ def pack(data, kind, meta):
         return rnc1_compress(raw) if (meta or {}).get('m') == 1 else rnc_compress(raw)
     if kind == 'jplz':
         return jp_encode(data)
+    if kind == 'oadl':
+        n = (meta or {}).get('n')
+        if n is not None and len(data) != n:
+            raise ValueError('Розмір має бути рівно %d байтів.' % n)
+        return ad_encode(data)
     if kind == 'rrrl':
         return rr_encode(data)
     if kind == 'hkhf':
@@ -989,4 +1115,4 @@ def probe_block(rom, off, kind, max_size, strict):
     return None
 
 
-BEHAVIORS = {'oclzw': OCFmt, 'jplz': JPFmt, 'hkhf': HKFmt, 'rrrl': RRFmt, 'afpl': AFFmt}
+BEHAVIORS = {'oclzw': OCFmt, 'jplz': JPFmt, 'hkhf': HKFmt, 'rrrl': RRFmt, 'afpl': AFFmt, 'oadl': ADFmt}
