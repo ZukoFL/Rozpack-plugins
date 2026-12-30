@@ -324,7 +324,8 @@
                    титул, меню, графіка ігор); розмір розпакованих даних міняти не можна
                    (він записаний в архіві); можна переносити (Rozpack перепише зсув у записі файлу)
   probe.py         Probe, архіви спрайтів (Mortal Kombat II, MD), Probe LZ (Alien 3, SNES),
-                   пакувальник «FIRE» (Alien 3, MD: тайли й карти з описів рівнів і коду)
+                   пакувальник «FIRE» (Alien 3, MD: тайли й карти з описів рівнів і коду; The Simpsons: Bart vs. the
+                   Space Mutants, MD — 8 блоків графіки рівнів, лише на місці)
                    LZ з гамма-кодами Stargate (SNES): 177 блоків; гра читає їх ланцюжком, тож заміна лише на
                    місці й рівно тієї ж довжини (Rozpack підганяє стиснення); розмір даних лишається
   sculptured.py    Sculptured Software: RLC і Eclipse (Doom, SNES / Super FX); Eclipse у Mortal Kombat II,

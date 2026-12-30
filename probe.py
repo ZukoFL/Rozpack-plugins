@@ -711,8 +711,9 @@ class ProbeSnesFmt(Fmt):
 #  або лише [L1]) і код LEA блок,A0 / LEA $FF5FB8,A1 (+ іноді MOVE.W #лонгів−1,D0).
 #  Гра копіює L1 байтів (або L1/4 лонгів), тож L1 доповнюємо до кратного 4 нулями одразу за заголовком
 #  (гра до них не доходить). Розмір даних не змінюється (буфер і довжина для VDP).
+#  The Simpsons: Bart vs. the Space Mutants (MD): той самий «FIRE» (розпаковувач $005162); блоки — лише на місці.
 # =====================================================================
-_FIRE_SIG = _re.compile(rb'\x49\xe8\x00\x78\x2c\x4c\x61\x00..\x0c\x80FIRE', _re.S)
+_FIRE_SIG = _re.compile(rb'\x49\xe8\x00\x78\x2c\x4c\x61\x00..\x0c\x80FIRE|\x48\xe7\xff\xfe\x61.\x0c\x80FIRE', _re.S)
 _FIRE_LVL = _re.compile(rb'\x41\xf9(....)\xd1\xf0\x00\x00\x22\x48', _re.S)
 _FIRE_LEA = _re.compile(rb'\x41\xf9(....)\x43\xf9\x00\xff\x5f\xb8', _re.S)
 _FD_T = ((4, 0), (8, 0x10), (12, 0x110), (16, 0x1110))
