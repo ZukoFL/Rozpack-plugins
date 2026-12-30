@@ -355,7 +355,9 @@
   natsume.py       Natsume LZSS (Action Man: Search for Base X, Croc 2, GBC; у Croc 2 — лише заміна на місці); повтори з 7 відстаней (Ninja Gaiden Shadow, GB)
                    LZSS із 16-бітними прапорцями (The Ninja Warriors, SNES); той самий формат у Wild Guns (SNES) —
                    167 блоків (персонажі, рівні, заставки, меню); блоки з адресою в таблицях чи коді (94) можна переносити
-                   в межах банку 32 КБ, решту — лише заміна на місці
+                   в межах банку 32 КБ, решту — лише заміна на місці; ще 77 блоків RLE слів (карти, частина графіки);
+                   Gundam W Endless Duel (SNES) — 146 блоків LZSS + 23 блоки RLE слів (бійці, фони, заставки, меню),
+                   переносити можна в межах банку 32 КБ і лише в перших 2 МБ рому
   tose.py          Tose LZ (Dragon Warrior I & II, Dragon Warrior III, Dragon Warrior Monsters 1–2, GBC)
   griptonite.py    Griptonite Games (GBA) (раніше ще й harry_potter_gba.py — старий файл видаліть):
                    The Lord of the Rings: The Two Towers — стиснення Pucrunch (фони, екрани, портрети, 1091 блок;

@@ -6,11 +6,12 @@ from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, до
 import bisect as _bisect
 
 API = 1
-NAME = 'Natsume (Action Man: Search for Base X, Croc 2, Ninja Gaiden Shadow, The Ninja Warriors, Wild Guns)'
+NAME = 'Natsume (Action Man: Search for Base X, Croc 2, Gundam W Endless Duel, Ninja Gaiden Shadow, The Ninja Warriors, Wild Guns)'
 PLATFORMS = ('gb', 'snes')
 ORDER = 79
 FORMATS = {'natlz': 'Natsume LZSS', 'ngsc': 'Natsume: повтори з 7 відстаней (Ninja Gaiden Shadow)',
-           'nwlz': 'Natsume LZSS (The Ninja Warriors, SNES)', 'natc': 'Natsume LZSS (за заголовком, Croc 2)'}
+           'nwlz': 'Natsume LZSS (The Ninja Warriors, SNES)', 'natc': 'Natsume LZSS (за заголовком, Croc 2)',
+           'natw': 'Natsume RLE слів (Gundam W Endless Duel, SNES)'}
 
 
 # =====================================================================
@@ -950,6 +951,21 @@ class NinjaWarriorsFmt(Fmt):
     def target_problem(self, dlg, tgt):
         if tgt != dlg.entry[0] and not self._refs(dlg.entry):
             return ('Вказівника на блок не знайдено (адреса в записах рівня): замінити можна лише на тому ж місці.', True)
+        if tgt != dlg.entry[0] and self._lo2m(dlg.entry):
+            n = len(dlg.blob) if getattr(dlg, 'blob', None) else dlg.entry[2]
+            if tgt + n > 0x200000:
+                return (self._LO2M, False)
+        return None
+
+    _LO2M = ('Блок має лежати в перших 2 МБ рому: частину блоків гра підвантажує частинами між кадрами, '
+             'і з адрес далі 2 МБ вони не працюють.')
+
+    def _lo2m(self, e):
+        return len(e) > 4 and isinstance(e[4], dict) and e[4].get('lo2m')
+
+    def go_check(self, dlg, tgt, blob):
+        if tgt != dlg.entry[0] and self._lo2m(dlg.entry) and tgt + len(blob) > 0x200000:
+            return ('Не можна вставити', self._LO2M + ' Обери вільне місце в перших 2 МБ або заміни блок на місці.')
         return None
 
     def repoint(self, app, entry, target, ptrs):
@@ -986,8 +1002,120 @@ class NinjaWarriorsFmt(Fmt):
 #  для карт). Адреси — 3-байтні вказівники в таблицях і в коді (LDA #lo / STA $E0 / LDA #банк / STA $E2).
 #  Вказівники беремо лише з таблиць (кілька вказівників на блоки поспіль) поза стисненими даними й з коду;
 #  блоки без вказівника (щільно поруч зі знайденими) — лише заміна на місці.
+#  Gundam W Endless Duel: той самий розпаковувач (із PHY/PLY), таблиця вказівників $1F:8000; блоки типу 2
+#  (RLE слів) там теж графіка — беремо їх за тими ж таблицями. Частину блоків гра розпаковує частинами між
+#  кадрами ($80:9972), і з банків $40+ (далі 2 МБ) вони не працюють — переносити лише в перші 2 МБ.
 # =====================================================================
-_WG_DEC = _re.compile(rb'\x8b\x4b\xab\xa7\xe0\x29\xff\x00\x0a\xaa\xfc..\xab\x6b', _re.S)
+_WG_DEC = _re.compile(rb'\x8b\x4b\xab\x5a?\xa7\xe0\x29\xff\x00\x0a\xaa\xfc..\x7a?\xab\x6b', _re.S)
+
+
+def nww_decode(r, o):
+    """Тип 2 (RLE слів): [02][розмір u16][останній байт, якщо розмір непарний] + команди:
+    c & $C0 = 0 — (c & $3F) + 1 слів як є; $40 — слово (c & $3F) + 2 рази; $80 — те саме з +1 щоразу; $C0 — з −1."""
+    N = len(r)
+    if o + 4 > N or r[o] != 2:
+        return None
+    S = r[o + 1] | r[o + 2] << 8
+    x = o + 3
+    E = None
+    if S & 1:
+        E = r[x]
+        x += 1
+    end = S & ~1
+    out = bytearray()
+    try:
+        while len(out) < end:
+            c = r[x]
+            x += 1
+            t = c & 0xC0
+            k = c & 0x3F
+            if t == 0:
+                if x + 2 * (k + 1) > N:
+                    return None
+                out += r[x:x + 2 * (k + 1)]
+                x += 2 * (k + 1)
+            else:
+                v = r[x] | r[x + 1] << 8
+                x += 2
+                st = 0 if t == 0x40 else (1 if t == 0x80 else -1)
+                for _ in range(k + 2):
+                    out += bytes((v & 255, v >> 8))
+                    v = (v + st) & 0xFFFF
+    except IndexError:
+        return None
+    if len(out) != end:
+        return None
+    if E is not None:
+        out.append(E)
+    return bytes(out), x - o
+
+
+def nww_encode(data):
+    d = bytes(data)
+    S = len(d)
+    if not 1 <= S <= 0xFFFF:
+        raise ValueError('Розмір даних — від 1 до 65535 байтів.')
+    end = S & ~1
+    w = [d[i] | d[i + 1] << 8 for i in range(0, end, 2)]
+    n = len(w)
+    run = [[0] * (n + 1) for _ in range(3)]    # найдовші серії: однакові, +1, −1
+    for i in range(n - 1, -1, -1):
+        for t, st in enumerate((0, 1, -1)):
+            run[t][i] = 1 + run[t][i + 1] if i + 1 < n and w[i + 1] == (w[i] + st) & 0xFFFF else 1
+    INF = 1 << 60
+    cost = [INF] * (n + 1)
+    how = [None] * (n + 1)
+    cost[n] = 0
+    for i in range(n - 1, -1, -1):
+        c = INF
+        h = None
+        for k in range(1, min(64, n - i) + 1):
+            v = 1 + 2 * k + cost[i + k]
+            if v < c:
+                c, h = v, (0, k)
+        for t in range(3):
+            m = min(65, run[t][i])
+            if m >= 2:
+                for mm in (m, 2) if m > 2 else (2,):
+                    v = 3 + cost[i + mm]
+                    if v < c:
+                        c, h = v, (t + 1, mm)
+                if m > 2:
+                    for mm in range(3, m):
+                        v = 3 + cost[i + mm]
+                        if v < c:
+                            c, h = v, (t + 1, mm)
+        cost[i] = c
+        how[i] = h
+    out = bytearray((2, S & 255, S >> 8))
+    if S & 1:
+        out.append(d[-1])
+    i = 0
+    while i < n:
+        t, k = how[i]
+        if t == 0:
+            out.append(k - 1)
+            for j in range(i, i + k):
+                out += bytes((w[j] & 255, w[j] >> 8))
+        else:
+            out.append((0x40, 0x80, 0xC0)[t - 1] | (k - 2))
+            out += bytes((w[i] & 255, w[i] >> 8))
+        i += k
+    return bytes(out)
+
+
+class NatsumeWordRleFmt(NinjaWarriorsFmt):
+    """Тип 2 (RLE слів) з тих самих таблиць: переносити можна в межах одного банку."""
+
+    def reprobe(self, app, e):
+        x = nww_decode(app.rom, e[0])
+        return [e[0], len(x[0]), x[1], 'natw', e[4]] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        x = nww_decode(app.rom, target)
+        return [[target, len(x[0]), x[1], 'natw', entry[4]]] if x else []
 
 
 def wg_scan(rom):
@@ -1071,15 +1199,40 @@ def wg_scan(rom):
                 if x in cand:
                     blocks.add(x)
                     refs[x] = []
-    res = []
-    end = -1
-    for o in sorted(blocks):
-        x = dec(o)
-        if o < end:
+    # тип 2 (RLE слів) — лише за таблицями вказівників (поруч інші вказівники на блоки) і кодом
+    p2 = {}
+    c2 = {}
+    for i in range(n - 3):
+        a = r[i] | r[i + 1] << 8
+        b = r[i + 2]
+        if a < 0x8000 or (b & 0x7F) >= nb:
             continue
-        res.append([o, len(x[0]), x[1], 'nwlz', {'refs': tuple(refs[o]), 'keep': 1}])
-        end = o + x[1]
-    return res
+        o = _nw_f2s(b << 16 | a)
+        if o in blocks or r[o] != 2 or inside(i) or inside(i + 2):
+            continue
+        if o not in c2:
+            x = nww_decode(r, o)
+            c2[o] = x if x and len(x[0]) >= 32 and o // 0x8000 == (o + x[1] - 1) // 0x8000 else None
+        if c2[o]:
+            p2[i] = (o, c2[o])
+    w2 = {}
+    for i, (o, x) in p2.items():
+        if i - 3 in ptr or i + 3 in ptr or i - 3 in p2 or i + 3 in p2:
+            w2.setdefault(o, [x, []])[1].append(('t', i))
+    res = []
+    for o in blocks:
+        res.append([o, len(dec(o)[0]), dec(o)[1], 'nwlz', {'refs': tuple(refs[o]), 'keep': 1, 'lo2m': 1}])
+    for o, (x, rf) in w2.items():
+        res.append([o, len(x[0]), x[1], 'natw', {'refs': tuple(rf), 'keep': 1, 'lo2m': 1}])
+    res.sort(key=lambda e: e[0])
+    out = []
+    end = -1
+    for e in res:
+        if e[0] < end:
+            continue
+        out.append(e)
+        end = e[0] + e[2]
+    return out
 
 
 # =====================================================================
@@ -1289,6 +1442,8 @@ def unpack(rom, e):
         return (x[0], x[1] - e[0]) if x else None
     if e[3] == 'nwlz':
         return nw_decode(rom, e[0])
+    if e[3] == 'natw':
+        return nww_decode(rom, e[0])
     if e[3] == 'ngsc':
         r = ngs_decode(rom, e[0])
         return (r[0], r[1] - e[0]) if r else None
@@ -1305,6 +1460,8 @@ def pack(data, kind, meta):
         return bytes((1, len(data) & 0xFF, len(data) >> 8)) + c2_enc(data)
     if kind == 'nwlz':
         return nw_encode(data)
+    if kind == 'natw':
+        return nww_encode(data)
     if kind == 'ngsc':
         d = bytes(data)
         n = meta.get('n') if isinstance(meta, dict) else None
@@ -1315,7 +1472,7 @@ def pack(data, kind, meta):
 
 
 def probe_block(rom, off, kind, max_size, strict):
-    if kind in ('nwlz', 'natc'):
+    if kind in ('nwlz', 'natc', 'natw'):
         return None
     if kind == 'ngsc':
         r = ngs_decode(rom, off, max(max_size, 0x4000))
@@ -1324,4 +1481,4 @@ def probe_block(rom, off, kind, max_size, strict):
     return (len(r[0]), r[1]) if r else None
 
 
-BEHAVIORS = {'natlz': NatsumeFmt, 'ngsc': NgsFmt, 'nwlz': NinjaWarriorsFmt, 'natc': C2Fmt}
+BEHAVIORS = {'natlz': NatsumeFmt, 'ngsc': NgsFmt, 'nwlz': NinjaWarriorsFmt, 'natc': C2Fmt, 'natw': NatsumeWordRleFmt}
