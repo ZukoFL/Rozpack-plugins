@@ -1,15 +1,15 @@
 # -*- coding: utf-8 -*-
-"""Плагін Rozpack. Quintet: LZ з кільцем 256 байт (ActRaiser, ActRaiser 2, Illusion of Gaia, SNES).
+"""Плагін Rozpack. Quintet: LZ з кільцем 256 байт (ActRaiser, ActRaiser 2, Illusion of Gaia, SNES); LZ Terranigma.
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 import bisect as _bisect
 
 API = 1
-NAME = 'Quintet (ActRaiser, ActRaiser 2, Illusion of Gaia)'
+NAME = 'Quintet (ActRaiser, ActRaiser 2, Illusion of Gaia, Terranigma)'
 PLATFORMS = ('snes',)
 ORDER = 76
-FORMATS = {'qnlz': 'Quintet LZ (кільце 256 байт)'}
+FORMATS = {'qnlz': 'Quintet LZ (кільце 256 байт)', 'qtlz': 'Quintet LZ (кільце 8 КБ, Terranigma)'}
 
 
 # =====================================================================
@@ -443,12 +443,258 @@ class QNFmt(Fmt):
         return [[target, len(x[0]), x[1] - target, 'qnlz', dict(self._meta(entry))]]
 
 
+
+# =====================================================================
+#  Terranigma (SNES, HiROM): блок [кількість частин][u16 розмір][перший байт як є] + команди з бітами
+#  прапорців (старший біт першим, байт прапорців береться, коли потрібен): 1 — байт як є;
+#  01 + слово (старший байт першим) w — копія з відстані $2000 − (w >> 3), довжина (w & 7) + 2,
+#  а якщо w & 7 = 0 — ще байт L: L + 1 (L = 0 — кінець); 00 + 2 біти n + байт b — копія n + 2 байтів
+#  з відстані $100 − b. Вивід іде через кільце 8 КБ у $7E:5000 просто у VRAM ($86:84E1).
+#  Адреси — у коді (LDX/LDA #адреса / STA $66 / LDA #банк / STA $68) і в таблицях рівнів, тож блоки
+#  шукаємо за заголовком (розпакований розмір має збігтися з записаним); лише заміна на місці.
+# =====================================================================
+_TG_SIG = bytes.fromhex('c22064b9a766e66685afa766e666e66685b7')
+
+
+def tg_dec(r, o, maxn=0x10000):
+    N = len(r)
+    if o + 5 > N or r[o] > 1:
+        return None
+    size = r[o + 1] | r[o + 2] << 8
+    q = o + 3
+    out = bytearray((r[q],))
+    q += 1
+    bits = nb = 0
+    try:
+        while True:
+            if not nb:
+                bits = r[q]
+                q += 1
+                nb = 8
+            nb -= 1
+            b = bits & 0x80
+            bits = (bits << 1) & 0xFF
+            if b:
+                out.append(r[q])
+                q += 1
+            else:
+                if not nb:
+                    bits = r[q]
+                    q += 1
+                    nb = 8
+                nb -= 1
+                b = bits & 0x80
+                bits = (bits << 1) & 0xFF
+                if b:
+                    w = r[q] << 8 | r[q + 1]
+                    q += 2
+                    d = 0x2000 - (w >> 3)
+                    n = w & 7
+                    if n:
+                        L = n + 2
+                    else:
+                        L = r[q]
+                        q += 1
+                        if not L:
+                            break
+                        L += 1
+                else:
+                    n = 0
+                    for _ in range(2):
+                        if not nb:
+                            bits = r[q]
+                            q += 1
+                            nb = 8
+                        nb -= 1
+                        n = n << 1 | (bits >> 7)
+                        bits = (bits << 1) & 0xFF
+                    d = 0x100 - r[q]
+                    q += 1
+                    L = n + 2
+                s = len(out) - d
+                if s >= 0 and L <= d:
+                    out += out[s:s + L]
+                else:
+                    for k in range(L):
+                        out.append(out[s + k] if s + k >= 0 else 0)   # до початку — те, що лишилося в кільці
+            if len(out) > maxn:
+                return None
+    except IndexError:
+        return None
+    return bytes(out), q - o, size
+
+
+def tg_enc(data):
+    d = bytes(data)
+    n = len(d)
+    if not 1 <= n <= 0xFFFF:
+        raise ValueError('Розмір даних — від 1 до 65535 байтів.')
+    heads = {}
+    near = [None] * n          # найкраща копія з відстані ≤ 256: (довжина ≤ 5, відстань)
+    far = [None] * n           # найкраща копія взагалі (відстань ≤ $1FFF)
+    for i in range(n - 1):
+        key = d[i:i + 2]
+        lst = heads.get(key)
+        if lst is None:
+            heads[key] = [i]
+            continue
+        lim = min(256, n - i)
+        bn = bf = 1
+        for j in range(len(lst) - 1, max(-1, len(lst) - 600), -1):
+            p = lst[j]
+            dist = i - p
+            if dist > 0x1FFF:
+                break
+            if bf >= lim or d[p + bf] != d[i + bf]:
+                if dist > 256 or bn >= min(5, lim) or d[p + bn] != d[i + bn]:
+                    continue
+            L = 2
+            while L < lim and d[p + L] == d[i + L]:
+                L += 1
+            if dist <= 256 and L > bn:
+                bn = L
+                near[i] = (min(L, 5), dist)
+            if L > bf:
+                bf = L
+                far[i] = (L, dist)
+                if L == lim:
+                    break
+        lst.append(i)
+    INF = 1 << 60
+    cost = [INF] * (n + 1)
+    how = [None] * (n + 1)
+    cost[n] = 26
+    for i in range(n - 1, 0, -1):
+        c = 9 + cost[i + 1]
+        h = None
+        if near[i]:
+            L, dist = near[i]
+            for m in range(2, L + 1):
+                v = 12 + cost[i + m]
+                if v < c:
+                    c, h = v, (0, m, dist)
+        if far[i]:
+            L, dist = far[i]
+            for m in range(2, L + 1):
+                v = (18 if 3 <= m <= 9 else 26) + cost[i + m]
+                if v < c:
+                    c, h = v, (1, m, dist)
+        cost[i] = c
+        how[i] = h
+    out = bytearray((0, n & 255, n >> 8, d[0]))
+    st = [None, 0]
+
+    def bit(b):
+        if st[1] == 0:
+            st[0] = len(out)
+            out.append(0)
+            st[1] = 8
+        st[1] -= 1
+        if b:
+            out[st[0]] |= 1 << st[1]
+    i = 1
+    while i < n:
+        h = how[i]
+        if h is None:
+            bit(1)
+            out.append(d[i])
+            i += 1
+        elif h[0] == 0:
+            _, m, dist = h
+            bit(0)
+            bit(0)
+            bit((m - 2) >> 1)
+            bit((m - 2) & 1)
+            out.append(0x100 - dist)
+            i += m
+        else:
+            _, m, dist = h
+            bit(0)
+            bit(1)
+            w = (0x2000 - dist) << 3
+            if 3 <= m <= 9:
+                w |= m - 2
+                out += bytes((w >> 8, w & 255))
+            else:
+                out += bytes((w >> 8, w & 255, m - 1))
+            i += m
+    bit(0)
+    bit(1)
+    out += b'\xff\xf8\x00'
+    return bytes(out)
+
+
+def tg_scan(rom):
+    r = bytes(rom)
+    if r.find(_TG_SIG) < 0:
+        return []
+    res = []
+    o = 0
+    N = len(r)
+    while o < N - 5:
+        if r[o] <= 1:
+            s = r[o + 1] | r[o + 2] << 8
+            if s >= 64 and not s % 32:
+                x = tg_dec(r, o, s + 0x100)
+                if x and len(x[0]) == s:
+                    res.append([o, s, x[1], 'qtlz', {'n': s}])
+                    o += x[1]
+                    continue
+        o += 1
+    return res
+
+
+class TGFmt(Fmt):
+    """Terranigma: адреси блоків — у коді й таблицях рівнів, тож лише заміна на місці."""
+    WARN_BIGGER = True
+
+    def pointers(self, app, e):
+        return []
+
+    def dialog_pointers(self, dlg):
+        return []
+
+    def in_place(self, dlg):
+        return True
+
+    def in_place_why(self, dlg):
+        return 'адреси блоків записані в коді й таблицях рівнів'
+
+    def in_place_err(self, dlg):
+        return 'адреси блоків записані в коді й таблицях рівнів, тож блок можна замінити лише на місці.'
+
+    def go_check(self, dlg, tgt, blob):
+        if tgt != dlg.entry[0]:
+            return ('Не можна вставити', 'Блок можна замінити лише на місці: ' + self.in_place_err(dlg))
+        return None
+
+    def pack_for(self, rom, e, data):
+        x = tg_dec(bytes(rom), e[0])
+        if x and x[0] == bytes(data):
+            return bytes(rom[e[0]:e[0] + x[1]])
+        return pack(data, 'qtlz', e[4])
+
+    def reprobe(self, app, e):
+        x = tg_dec(app.rom, e[0])
+        if not x or len(x[0]) != e[4]['n']:
+            return None
+        m = dict(e[4])
+        m['room'] = max(m.get('room', 0), e[2])
+        return [e[0], e[1], x[1], 'qtlz', m]
+
+    def room(self, app, entry):
+        return max(entry[2], entry[4].get('room', 0))
+
+
 def detect(rom, platform):
-    return platform == 'snes' and _SIG_RE.search(bytes(rom)) is not None
+    r = bytes(rom)
+    return platform == 'snes' and (_SIG_RE.search(r) is not None or r.find(_TG_SIG) >= 0)
 
 
 def scan_tables(rom, platform):
-    return qn_scan(rom) if platform == 'snes' else []
+    if platform != 'snes':
+        return []
+    return qn_scan(rom) if _SIG_RE.search(bytes(rom)) else tg_scan(rom)
 
 
 def scan_full(rom, platform, opt):
@@ -456,6 +702,9 @@ def scan_full(rom, platform, opt):
 
 
 def unpack(rom, e):
+    if e[3] == 'qtlz':
+        x = tg_dec(bytes(rom), e[0])
+        return (x[0], x[1]) if x else None
     x = qn_decode(rom, e[0])
     if not x:
         return None
@@ -463,14 +712,21 @@ def unpack(rom, e):
 
 
 def pack(data, kind, meta):
+    if kind == 'qtlz':
+        n = (meta or {}).get('n')
+        if n is not None and len(data) != n:
+            raise ValueError('Розмір має бути рівно %d байтів.' % n)
+        return tg_enc(data)
     return qn_encode(data)
 
 
 def probe_block(rom, off, kind, max_size, strict):
+    if kind == 'qtlz':
+        return None
     x = qn_decode(rom, off)
     if not x:
         return None
     return x[0], x[1] - off
 
 
-BEHAVIORS = {'qnlz': QNFmt}
+BEHAVIORS = {'qnlz': QNFmt, 'qtlz': TGFmt}
