@@ -245,6 +245,7 @@
   sega.py          Comix Zone (MD); Sonic the Hedgehog 2 (MD): Kosinski з таблиці 16-бітних зсувів
                    (розкладки рівнів) і з коду гри;
                    Streets of Rage (MD): Kosinski і Enigma з таблиць рівнів;
+                   Phantasy Star II (MD): тайли з масками — 250 блоків (портрети, сценки, міста, підземелля); лише на місці;
                    Golden Axe II (MD): RLE клітинок розкладки рівнів;
                    Shinobi III (MD): LZ групами по 8 елементів (записи з заголовком, таблиці, код)
                    Sonic Compilation (MD): блоки Kosinski з коду шукаються в кожній грі збірки

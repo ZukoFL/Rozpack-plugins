@@ -2,13 +2,14 @@
 """Плагін Rozpack. Sega: Comix Zone (LZSS тайлів і карт, словниковий формат), Sonic the Hedgehog 2
 (Kosinski з таблиці 16-бітних зсувів і з коду гри), Streets of Rage (Kosinski і Enigma з таблиць рівнів),
 Golden Axe II (RLE клітинок рівня), Shinobi III (LZ групами по 8 елементів), Batman Returns (LZ бітовим потоком),
-Ghouls'n Ghosts (Nemesis з таблиці 16-бітних зсувів), Home Alone 2 (рядки тайлів і кадри спрайтів), Ristar (Kosinski з байтами-описувачами).
+Ghouls'n Ghosts (Nemesis з таблиці 16-бітних зсувів), Home Alone 2 (рядки тайлів і кадри спрайтів), Ristar (Kosinski з байтами-описувачами),
+Phantasy Star II (тайли з масками).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Sega (Comix Zone, Sonic the Hedgehog 2, Sonic Compilation, Sonic Crackers, Streets of Rage, Golden Axe II, Shinobi III, Batman Returns, Ghouls\'n Ghosts, Home Alone 2, Ristar)'
+NAME = 'Sega (Comix Zone, Sonic the Hedgehog 2, Sonic Compilation, Sonic Crackers, Streets of Rage, Golden Axe II, Shinobi III, Batman Returns, Ghouls\'n Ghosts, Home Alone 2, Ristar, Phantasy Star II)'
 PLATFORMS = ('md',)
 ORDER = 62
 FORMATS = {'czl': 'Sega LZSS (тайли)', 'czm': 'Sega LZSS (карта)', 'czb': 'Sega, словник',
@@ -16,7 +17,8 @@ FORMATS = {'czl': 'Sega LZSS (тайли)', 'czm': 'Sega LZSS (карта)', 'cz
            'shr': 'Shinobi III LZ (запис із заголовком)', 'sht': 'Shinobi III LZ (таблиця)', 'shl': 'Shinobi III LZ',
            'brlz': 'Batman Returns LZ (бітовий)', 'nemw': 'Nemesis (16-бітна таблиця)',
            'kosp': 'Kosinski з байтами-описувачами (Ristar)', 'h2rw': 'Home Alone 2: рядки тайлів', 'h2sp': 'Home Alone 2: кадри спрайтів',
-           'shp': 'Shinobi III LZ (Sonic Crackers, блок)', 'shc': 'Shinobi III LZ (Sonic Crackers, запис списку)'}
+           'shp': 'Shinobi III LZ (Sonic Crackers, блок)', 'shc': 'Shinobi III LZ (Sonic Crackers, запис списку)',
+           'ps2t': 'Phantasy Star II: тайли з масками'}
 
 
 # =====================================================================
@@ -2897,11 +2899,142 @@ def kosp_scan(rom):
             end = o + x[1]
     return res
 
+
+# =====================================================================
+#  Phantasy Star II (Mega Drive): тайли по одному. Тайл: [n] + n × ([байт][маска 32 біти BE]) — байт
+#  стоїть на позиціях, де біт маски 1 (біт 31 — перший байт); решта байтів тайла йде далі як є.
+#  Байт n ≥ $80 — кінець. Розпаковувач $005E8E (у VRAM) / $005F04 (у пам'ять). Адреси — у коді (LEA)
+#  і в таблицях подій, тож блоки шукаємо за самим потоком: маски тайла не перетинаються, байти різні,
+#  щонайменше 8 тайлів. Лише заміна на місці; кількість тайлів лишається тією самою.
+# =====================================================================
+_PS2_SIG = bytes.fromhex('47f8f7a07000740014186700003c6b0000645342')
+
+
+def ps2_decode(r, o, strict=False, maxt=0x400):
+    q = o
+    out = bytearray()
+    try:
+        while True:
+            n = r[q]
+            q += 1
+            if n & 0x80:
+                return bytes(out), q - o
+            tile = bytearray(32)
+            acc = 0
+            vals = set()
+            for _ in range(n):
+                v = r[q]
+                m = int.from_bytes(r[q + 1:q + 5], 'big')
+                q += 5
+                if strict and (m & acc or v in vals or not m):
+                    return None
+                acc |= m
+                vals.add(v)
+                for i in range(32):
+                    if m >> (31 - i) & 1:
+                        tile[i] = v
+            for i in range(32):
+                if not acc >> (31 - i) & 1:
+                    tile[i] = r[q]
+                    q += 1
+            out += tile
+            if len(out) > maxt * 32 or q > len(r):
+                return None
+    except IndexError:
+        return None
+
+
+def ps2_encode(data):
+    d = bytes(data)
+    if not d or len(d) % 32:
+        raise ValueError('Розмір має бути кратним 32 (цілі тайли).')
+    out = bytearray()
+    for k in range(0, len(d), 32):
+        t = d[k:k + 32]
+        cnt = {}
+        for b in t:
+            cnt[b] = cnt.get(b, 0) + 1
+        groups = [b for b, c in sorted(cnt.items(), key=lambda x: -x[1]) if c >= 6][:0x7F]
+        out.append(len(groups))
+        acc = 0
+        for b in groups:
+            m = 0
+            for i in range(32):
+                if t[i] == b:
+                    m |= 1 << (31 - i)
+            acc |= m
+            out.append(b)
+            out += m.to_bytes(4, 'big')
+        out += bytes(t[i] for i in range(32) if not acc >> (31 - i) & 1)
+    out.append(0xFF)
+    return bytes(out)
+
+
+def ps2_scan(rom):
+    r = bytes(rom)
+    if r.find(_PS2_SIG) < 0:
+        return []
+    res = []
+    o = 0
+    N = len(r)
+    while o < N - 4:
+        if 0 < r[o] < 0x20:
+            x = ps2_decode(r, o, True)
+            if x and len(x[0]) >= 8 * 32:
+                res.append([o, len(x[0]), x[1], 'ps2t', {'n': len(x[0])}])
+                o += x[1]
+                continue
+        o += 1
+    return res
+
+
+class PS2Fmt(Fmt):
+    """Phantasy Star II: адреси блоків — у коді й таблицях подій, тож лише заміна на місці."""
+    WARN_BIGGER = True
+
+    def pointers(self, app, e):
+        return []
+
+    def dialog_pointers(self, dlg):
+        return []
+
+    def in_place(self, dlg):
+        return True
+
+    def in_place_why(self, dlg):
+        return 'адреси блоків записані в коді й таблицях подій'
+
+    def in_place_err(self, dlg):
+        return 'адреси блоків записані в коді й таблицях подій, тож блок можна замінити лише на місці.'
+
+    def go_check(self, dlg, tgt, blob):
+        if tgt != dlg.entry[0]:
+            return ('Не можна вставити', 'Блок можна замінити лише на місці: ' + self.in_place_err(dlg))
+        return None
+
+    def pack_for(self, rom, e, data):
+        x = ps2_decode(bytes(rom), e[0])
+        if x and x[0] == bytes(data):
+            return bytes(rom[e[0]:e[0] + x[1]])
+        return pack(data, 'ps2t', e[4])
+
+    def reprobe(self, app, e):
+        x = ps2_decode(app.rom, e[0])
+        if not x or len(x[0]) != e[4]['n']:
+            return None
+        m = dict(e[4])
+        m['room'] = max(m.get('room', 0), e[2])
+        return [e[0], e[1], x[1], 'ps2t', m]
+
+    def room(self, app, entry):
+        return max(entry[2], entry[4].get('room', 0))
+
+
 def scan_tables(rom, platform):
     if platform != 'md':
         return []
     return (cz_scan(rom) + s2_scan(rom) + ga_scan(rom) + sh_scan(rom) + br_scan(rom) + nemw_scan(rom) + h2_scan(rom)
-            + kosp_scan(rom))
+            + kosp_scan(rom) + ps2_scan(rom))
 
 
 def unpack(rom, e):
@@ -2927,6 +3060,9 @@ def unpack(rom, e):
         return h2_unpack(rom, e)
     if f == 'kosp':
         return kosp_decode(rom, e[0])
+    if f == 'ps2t':
+        x = ps2_decode(bytes(rom), e[0])
+        return (x[0], x[1]) if x else None
     return None
 
 
@@ -2947,6 +3083,11 @@ def pack(data, kind, meta):
         return br_encode(data)
     if kind == 'kosp':
         return kosp_encode(data)
+    if kind == 'ps2t':
+        n = (meta or {}).get('n')
+        if n is not None and len(data) != n:
+            raise ValueError('Розмір має бути рівно %d байтів.' % n)
+        return ps2_encode(data)
     if kind == 'h2rw':
         return h2rw_encode(data)
     if kind == 'h2sp':
@@ -2986,4 +3127,5 @@ def probe_block(rom, off, kind, max_size, strict):
 
 BEHAVIORS = {'czl': ComixChainFmt, 'czm': ComixChainFmt, 'czb': ComixDictFmt,
              'kosw': KosTabFmt, 'nemw': KosTabFmt, 'garl': GaRleFmt, 'shr': ShinobiFmt, 'sht': ShinobiFmt, 'shl': ShinobiFmt,
-             'brlz': BatmanReturnsFmt, 'shp': CrackersFmt, 'shc': CrackersFmt, 'h2rw': H2Fmt, 'h2sp': H2Fmt, 'kosp': MDGameBigFmt}
+             'brlz': BatmanReturnsFmt, 'shp': CrackersFmt, 'shc': CrackersFmt, 'h2rw': H2Fmt, 'h2sp': H2Fmt, 'kosp': MDGameBigFmt,
+             'ps2t': PS2Fmt}
