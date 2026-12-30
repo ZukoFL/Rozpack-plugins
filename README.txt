@@ -366,7 +366,9 @@
   tose.py          Tose LZ (Dragon Warrior I & II, Dragon Warrior III, Dragon Warrior Monsters 1–2, GBC)
   griptonite.py    Griptonite Games (GBA) (раніше ще й harry_potter_gba.py — старий файл видаліть):
                    The Lord of the Rings: The Two Towers — стиснення Pucrunch (фони, екрани, портрети, 1091 блок;
-                   блоки з вказівником (864) можна переносити, решта — лише заміна на місці);
+                   блоки з вказівником (864) можна переносити, решта — лише заміна на місці) і набори
+                   кадрів спрайтів (персонажі, вороги; 2066 наборів, 20 тис. кадрів, власний байтовий LZ/RLE;
+                   можна переносити);
                    Harry Potter and the Prisoner of Azkaban — власні бітовий і байтовий LZ ресурсів (кадри
                    спрайтів, зображення — можна переносити) і фонів (лише на місці);
                    The Lord of the Rings: The Return of the King — те саме плюс набори кадрів персонажів

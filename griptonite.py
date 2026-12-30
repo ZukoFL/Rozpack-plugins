@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Плагін Rozpack. Griptonite Games (GBA): Pucrunch (The Lord of the Rings: The Two Towers);
+"""Плагін Rozpack. Griptonite Games (GBA): Pucrunch і набори кадрів спрайтів (The Lord of the Rings: The Two Towers);
 власні LZ Harry Potter and the Prisoner of Azkaban і The Lord of the Rings: The Return of the King
 (колишній harry_potter_gba.py).
 
@@ -14,7 +14,7 @@ FORMATS = {'pucr': 'Griptonite: Pucrunch (LZ + RLE з гамма-кодами)',
            'hpgb': 'Griptonite: бітовий LZ (гамма-коди, RLE з таблицею байтів)',
            'hpgs': 'Griptonite: бітовий LZ без заголовка ресурсу (фони; лише заміна на місці)',
            'hpga': 'Griptonite: байтовий LZ/RLE (кадри спрайтів)',
-           'hpfs': 'Griptonite: набір кадрів спрайта (байтовий LZ/RLE, RLE BIOS, сирі)',
+           'hpfs': 'Griptonite: набір кадрів спрайта (байтовий LZ/RLE, RLE BIOS, сирі; The Return of the King, The Two Towers)',
            'hpgt': 'Griptonite: набір тайлів з кодами Хаффмана (The Third Age)'}
 
 # ============================== Pucrunch (The Two Towers) ==============================
@@ -424,7 +424,20 @@ def pu_detect(rom, platform):
 
 
 def pu_scan_tables(rom, platform):
-    return pu_scan(rom) if platform == 'gba' else []
+    if platform != 'gba':
+        return []
+    out = pu_scan(rom)
+    if bytes(rom).find(_TT_SIG) >= 0:
+        import bisect
+        taken = sorted((e[0], e[0] + e[2]) for e in out)
+        st = [t[0] for t in taken]
+        for e in fs_scan(rom, tt=True):
+            k = bisect.bisect_right(st, e[0] + e[2] - 1) - 1
+            if k >= 0 and taken[k][1] > e[0]:
+                continue
+            out.append(e)
+        out.sort()
+    return out
 
 
 def pu_scan_full(rom, platform, opt):
@@ -1171,11 +1184,103 @@ def hp_scan(rom):
     return out
 
 
+# The Two Towers: кадри спрайтів — ті самі набори, що й у The Return of the King, але інший байтовий кодек
+# (розпаковувач — ARM у IWRAM, у ROM копія з 0xB278): c = 0 — кінець; c & 0x80 — повтор довжиною
+# b & 0x1F з відстані ((c & 0x7F) << 3) | (b >> 5) (b — наступний байт); c & 0x40 — серія c & 0x3F
+# наступного байта; інакше c байтів як є. Розмір кадру — ширина·висота/2 (байти +2, +3 запису).
+_TT_SIG = bytes.fromhex('802011e24900000a7f3001e20110dae41fe001e2a122a0e1832182e10c1087e0015062e0010015e30f00000a')
+
+
+def decT(r, p, maxout=0x40000):
+    s = p
+    out = bytearray()
+    try:
+        while True:
+            c = r[p]
+            p += 1
+            if c == 0:
+                return bytes(out), p - s
+            if c & 0x80:
+                b = r[p]
+                p += 1
+                d = ((c & 0x7f) << 3) | (b >> 5)
+                L = b & 0x1f
+                if d < 1 or d > len(out):
+                    return None
+                for _ in range(L):
+                    out.append(out[-d])
+            elif c & 0x40:
+                v = r[p]
+                p += 1
+                out += bytes([v]) * (c & 0x3f)
+            else:
+                out += r[p:p + c]
+                p += c
+            if len(out) > maxout:
+                return None
+    except IndexError:
+        return None
+
+
+def decT_enc(d, mind=3):
+    """Оптимальний розбір для кодека The Two Towers (повтори з відстані ≥ 3, як в оригіналі:
+    розпаковувач пише у VRAM півсловами)."""
+    d = bytes(d)
+    n = len(d)
+    M = matches(d, depth=256, win=1023)
+    run = [1] * n
+    for i in range(n - 2, -1, -1):
+        if d[i] == d[i + 1]:
+            run[i] = run[i + 1] + 1
+    INF = 1 << 60
+    cost = [INF] * (n + 1)
+    cost[n] = 1
+    ch = [None] * n
+    for i in range(n - 1, -1, -1):
+        best = INF
+        b = None
+        for k in range(1, min(63, n - i) + 1):
+            v = 1 + k + cost[i + k]
+            if v < best:
+                best, b = v, ('l', k)
+        for cnt in range(3, min(run[i], 63) + 1):
+            v = 2 + cost[i + cnt]
+            if v < best:
+                best, b = v, ('r', cnt)
+        for L, dd in (M[i] or ()):
+            if dd > 1023 or dd < mind:
+                continue
+            for l in range(3, min(L, 31) + 1):
+                v = 2 + cost[i + l]
+                if v < best:
+                    best, b = v, ('m', l, dd)
+        cost[i] = best
+        ch[i] = b
+    out = bytearray()
+    i = 0
+    while i < n:
+        c = ch[i]
+        if c[0] == 'l':
+            out.append(c[1])
+            out += d[i:i + c[1]]
+            i += c[1]
+        elif c[0] == 'r':
+            out += bytes((0x40 | c[1], d[i]))
+            i += c[1]
+        else:
+            l, dd = c[1], c[2]
+            out += bytes((0x80 | (dd >> 3), ((dd & 7) << 5) | l))
+            i += l
+    out.append(0)
+    return bytes(out)
+
+
 _FS_CODES = (b'BLRE', b'BLRP', b'BLRJ', b'BLRD', b'BLRF', b'BLRS', b'BLRI')
 
 
-def _fs_frames(r, p0, p1):
-    """Кадри набору: [(поз. запису, тип, зсув, розмір, довжина стисненого)] або None."""
+def _fs_frames(r, p0, p1, tt=False):
+    """Кадри набору: [(поз. запису, тип, зсув, розмір, довжина стисненого)] або None.
+    tt — варіант The Two Towers: розмір кадру = ширина·висота/2 (байти +2, +3 запису), кодек 't'."""
     n = len(r)
     if p1 + 16 > n:
         return None
@@ -1189,13 +1294,15 @@ def _fs_frames(r, p0, p1):
         if q + 8 > n:
             return None
         fl, _z, _at, do, sz = struct.unpack_from('<BBHHH', r, q)
-        if not sz or sz % 32 or sz > 0x2000 or do & 3 or p0 + do >= n:
+        if tt:
+            sz = r[q + 2] * r[q + 3] // 2
+        if not sz or sz % 32 or sz > 0x2000 or (do & 3 and not tt) or p0 + do >= n:
             return None
         if fl & 0x40:
-            x = decA(r, p0 + do, sz)
+            x = decT(r, p0 + do, sz) if tt else decA(r, p0 + do, sz)
             if not x or len(x[0]) != sz:
                 return None
-            fr.append((q, 'a', do, sz, x[1]))
+            fr.append((q, 't' if tt else 'a', do, sz, x[1]))
         elif fl & 0x20:
             b = bios_probe(r, p0 + do, 0x40000, strict=False)
             if not b or b[2] != 'rle' or b[0] != sz:
@@ -1206,7 +1313,7 @@ def _fs_frames(r, p0, p1):
     return fr
 
 
-def fs_scan(rom):
+def fs_scan(rom, tt=False):
     r = bytes(rom)
     n = len(r)
     a = array('I')
@@ -1225,14 +1332,14 @@ def fs_scan(rom):
                 if found[key]:
                     refs[key].append(4 * (i - 1))
             else:
-                fr = _fs_frames(r, p0, p1)
+                fr = _fs_frames(r, p0, p1, tt)
                 found[key] = fr
                 if fr:
                     refs[key] = [4 * (i - 1)]
         prev = w
     out = []
     for (p0, p1), fr in found.items():
-        if not fr or not any(f[1] in 'ar' for f in fr):
+        if not fr or not any(f[1] in 'art' for f in fr):
             continue
         end = max(f[2] + f[4] for f in fr)
         room = (end + 3) & ~3
@@ -1244,8 +1351,10 @@ def fs_scan(rom):
                 uniq.append(f)
         uniq.sort(key=lambda f: f[2])
         tot = sum(f[3] for f in uniq)
-        out.append([p0, tot, room, 'hpfs', {'p1': p1, 'refs': tuple(refs[(p0, p1)]),
-                                            'fr': [[f[1], f[3]] for f in uniq]}])
+        m = {'p1': p1, 'refs': tuple(refs[(p0, p1)]), 'fr': [[f[1], f[3]] for f in uniq]}
+        if tt:
+            m['tt'] = 1
+        out.append([p0, tot, room, 'hpfs', m])
     out.sort()
     res = []
     for e in out:
@@ -1258,7 +1367,7 @@ def fs_scan(rom):
 def fs_unpack(rom, e):
     r = bytes(rom)
     m = e[4] or {}
-    fr = _fs_frames(r, e[0], m['p1'])
+    fr = _fs_frames(r, e[0], m['p1'], bool(m.get('tt')))
     if not fr:
         return None
     uniq = {}
@@ -1270,6 +1379,8 @@ def fs_unpack(rom, e):
         q, t, do, sz, cl = uniq[do]
         if t == 'a':
             out += decA(r, e[0] + do, sz)[0]
+        elif t == 't':
+            out += decT(r, e[0] + do, sz)[0]
         elif t == 'r':
             x = entry_decompress(r, [e[0] + do, sz, cl, 'rle', None])
             out += bytes(x)
@@ -1291,6 +1402,8 @@ def fs_pack(data, meta):
         p += sz
         if t == 'a':
             z = decA_enc(d, 2)
+        elif t == 't':
+            z = decT_enc(d)
         elif t == 'r':
             z = rle_compress(d)
         else:
@@ -1309,6 +1422,8 @@ def _fs_layout(blob, fr):
         if t == 'a':
             x = decA(blob, p, sz)
             cl = x[1]
+        elif t == 't':
+            cl = decT(blob, p, sz)[1]
         elif t == 'r':
             cl = bios_probe(blob, p, 0x40000, strict=False)[1]
         else:
