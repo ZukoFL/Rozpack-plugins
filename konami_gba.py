@@ -1,13 +1,15 @@
-"""Плагін Rozpack. Konami (GBA): LZ77 із вкладеним заголовком (Castlevania: Aria of Sorrow).
+"""Плагін Rozpack. Konami (GBA): LZ77 із вкладеним заголовком (Castlevania: Aria of Sorrow);
+арти карт Yu-Gi-Oh! Ultimate Masters: WCT 2006 (6 біт на піксель).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Konami GBA: Castlevania (Aria of Sorrow, Circle of the Moon)'
+NAME = 'Konami GBA: Castlevania (Aria of Sorrow, Circle of the Moon), Yu-Gi-Oh! WCT 2006'
 PLATFORMS = ('gba',)
 ORDER = 80
-FORMATS = {'kglz': 'Konami GBA: LZ77 із вкладеним заголовком'}
+FORMATS = {'kglz': 'Konami GBA: LZ77 із вкладеним заголовком',
+           'kyg6': 'Konami GBA: арт карти Yu-Gi-Oh! (6 біт на піксель → 8bpp)'}
 
 # =====================================================================
 #  Звичайний LZ77 BIOS (тип $10), але розпаковані дані починаються з чотирьох байтів
@@ -109,12 +111,103 @@ class KGFmt(Fmt):
     pass
 
 
+# =====================================================================
+#  Yu-Gi-Oh! Ultimate Masters: World Championship Tournament 2006 (BY6E). Арти карт (80×80, 100 тайлів
+#  8bpp) лежать щільно: 6 біт на піксель (бітовий потік, молодші біти першими; 6 байтів = 8 пікселів),
+#  4800 байтів на арт, поспіль з 0x510640 (арт № = halfword таблиці карт 0x15B5C00, 2331 арт).
+#  Гра ($0801D37C) розпаковує арт прямо у VRAM як тайли 8bpp і додає зсув палітри (64 кольори на арт,
+#  по 128 байтів з 0x4C76C0). Rozpack показує тайли 8bpp (значення 0–63, режим GBA 8bpp, ширина 10 тайлів);
+#  вставка — лише на місце, розмір завжди той самий.
+# =====================================================================
+_YG6_SIG = bytes.fromhex('32887388b4880194111c60460140101c44462040800001432980120b0321181c084000010243fc201840800102436a80')
+_YG6_TAB = 0x15b5c00
+_YG6_BASE = 0x510640
+_YG6_PAL = 0x4c76c0
+
+
+def yg6_count(r):
+    n = 0
+    for i in range(0, 0x4000):
+        if _YG6_TAB + 2 * i + 2 > len(r):
+            break
+        v = r[_YG6_TAB + 2 * i] | r[_YG6_TAB + 2 * i + 1] << 8
+        if v == 0xffff:
+            break
+        n = max(n, v + 1)
+    return n
+
+
+def yg6_scan(rom):
+    r = bytes(rom)
+    if r[0xac:0xb0] != b'BY6E' or r.find(_YG6_SIG) < 0:
+        return []
+    n = yg6_count(r)
+    res = []
+    for i in range(n):
+        o = _YG6_BASE + 4800 * i
+        if o + 4800 > len(r):
+            break
+        res.append([o, 6400, 4800, 'kyg6', {'i': i, 'pal': _YG6_PAL + 128 * i}])
+    return res
+
+
+def yg6_unpack(r, o):
+    if o + 4800 > len(r):
+        return None
+    out = bytearray(6400)
+    k = 0
+    for q in range(o, o + 4800, 6):
+        v = int.from_bytes(r[q:q + 6], 'little')
+        for j in range(8):
+            out[k] = (v >> (6 * j)) & 63
+            k += 1
+    return bytes(out), 4800
+
+
+def yg6_pack(data):
+    if len(data) != 6400:
+        raise ValueError('арт карти — рівно 6400 байтів (100 тайлів 8bpp, 80×80)')
+    if max(data) > 63:
+        raise ValueError('у арті карти лише 64 кольори: значення пікселів мають бути 0–63 '
+                         '(знайдено %d)' % max(data))
+    out = bytearray()
+    for k in range(0, 6400, 8):
+        v = 0
+        for j in range(8):
+            v |= data[k + j] << (6 * j)
+        out += v.to_bytes(6, 'little')
+    return bytes(out)
+
+
+class YG6Fmt(Fmt):
+    """Арт карти Yu-Gi-Oh!: лише на місці, завжди 4800 байтів."""
+
+    def in_place(self, dlg):
+        return True
+
+    def in_place_why(self, dlg):
+        return 'арти лежать поспіль за номером, тож арт замінюється лише на місці (розмір не змінюється)'
+
+    def in_place_err(self, dlg):
+        return 'арти лежать поспіль за номером карти, тож арт можна лише замінити на місці.'
+
+    def meta_lines(self, app, e):
+        m = e[4] if len(e) > 4 and isinstance(e[4], dict) else {}
+        if 'i' in m:
+            return ['арт № %d: 80×80 (10×10 тайлів 8bpp, кольори 0–63); палітра — 128 байтів за %s'
+                    % (m['i'], hx(m['pal']))]
+        return None
+
+    def pack_for(self, rom, e, data):
+        return yg6_pack(data)
+
+
 def detect(rom, platform):
     return platform == 'gba'
 
 
 def scan_tables(rom, platform):
-    return kg_scan(rom) if platform == 'gba' else []
+    return kg_scan(rom) + yg6_scan(rom) if platform == 'gba' else []
 
 
 def scan_full(rom, platform, opt):
@@ -122,6 +215,8 @@ def scan_full(rom, platform, opt):
 
 
 def unpack(rom, e):
+    if entry_fmt(e) == 'kyg6':
+        return yg6_unpack(bytes(rom), e[0])
     x = _lz10(rom, e[0])
     if not x or not _inner_ok(x[0]):
         return None
@@ -129,6 +224,8 @@ def unpack(rom, e):
 
 
 def pack(data, kind, meta):
+    if kind == 'kyg6':
+        return yg6_pack(bytes(data))
     data = bytes(data)
     n = len(data) + 4
     if n > 0xFFFFFF:
@@ -137,10 +234,12 @@ def pack(data, kind, meta):
 
 
 def probe_block(rom, off, kind, max_size, strict):
+    if kind == 'kyg6':
+        return (6400, 4800) if off + 4800 <= len(rom) else None
     x = _lz10(rom, off)
     if not x or not _inner_ok(x[0]):
         return None
     return len(x[0]) - 4, x[1]
 
 
-BEHAVIORS = {'kglz': KGFmt}
+BEHAVIORS = {'kglz': KGFmt, 'kyg6': YG6Fmt}
