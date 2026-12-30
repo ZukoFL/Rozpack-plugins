@@ -1,14 +1,15 @@
 # -*- coding: utf-8 -*-
-"""Плагін Rozpack. Chunsoft: Fuurai no Shiren GB (Game Boy).
+"""Плагін Rozpack. Chunsoft: Fuurai no Shiren GB (Game Boy), Dragon Quest I & II (SNES).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
 NAME = 'Chunsoft'
-PLATFORMS = ('gb',)
+PLATFORMS = ('gb', 'snes')
 ORDER = 80
-FORMATS = {'chsr': 'Chunsoft: набір графіки (шматки по 64 байти, Fuurai no Shiren GB)'}
+FORMATS = {'chsr': 'Chunsoft: набір графіки (шматки по 64 байти, Fuurai no Shiren GB)',
+           'chdq': 'Chunsoft: LZSS Dragon Quest I & II (SNES)'}
 
 
 # =====================================================================
@@ -801,15 +802,273 @@ class ChunsoftFmt(Fmt):
         return True
 
 
+# =====================================================================
+#  Dragon Quest I & II (SNES). Розпаковувач JSL $01:FD44 (A — банк, X — адреса, $56 — куди, банк 7E):
+#  класичний LZSS Окумури — [u16 розмір, старший байт першим], кільце 4 КБ з нулями, запис з $FEE,
+#  байт прапорців (молодший біт першим, 1 — байт як є), посилання b0 b1: позиція b0 | (b1 & F0) << 4,
+#  довжина (b1 & F) + 3; кінця немає (зупиняється за розміром). Будь-які байти «розпаковуються», тож
+#  блоки беремо лише з таблиць 3-байтових вказівників [lo][hi][банк] (рядки з кроком 3–16 байтів, щонайменше
+#  3 поспіль, хоча б 2 різні адреси) і суворо перевіряємо потік (розмір кратний 16, невикористані біти
+#  останнього байта прапорців — нулі, посилання не виходить за розмір). Частину блоків гра бере ще й
+#  з коду, тож блоки замінюються лише на місці.
+# =====================================================================
+_DQ_SIG = bytes.fromhex('8b850c48abc220bd0000e8e8e220ebc2208504')
+
+
+def dq_check(r, o, maxout=0x8000):
+    """Сувора перевірка потоку: (розмір, довжина стисненого) або None."""
+    n = len(r)
+    if o < 0 or o + 2 > n:
+        return None
+    size = r[o] << 8 | r[o + 1]
+    if size < 0x10 or size > maxout or size & 0xf:
+        return None
+    p = o + 2
+    got = 0
+    lim = min(n, (o // 0x8000 + 1) * 0x8000)
+    while got < size:
+        if p >= lim:
+            return None
+        fl = r[p]
+        p += 1
+        for b in range(8):
+            if got >= size:
+                if fl >> b:
+                    return None
+                break
+            if fl >> b & 1:
+                p += 1
+                got += 1
+            else:
+                if p + 2 > lim:
+                    return None
+                L = (r[p + 1] & 15) + 3
+                p += 2
+                if got + L > size:
+                    return None
+                got += L
+    if p > lim:
+        return None
+    return size, p - o
+
+
+def dq_decode(r, o):
+    x = dq_check(r, o)
+    if not x:
+        return None
+    size, cl = x
+    ring = bytearray(0x1000)
+    rp = 0xfee
+    out = bytearray()
+    p = o + 2
+    while len(out) < size:
+        fl = r[p]
+        p += 1
+        for b in range(8):
+            if len(out) >= size:
+                break
+            if fl >> b & 1:
+                c = r[p]
+                p += 1
+                out.append(c)
+                ring[rp] = c
+                rp = (rp + 1) & 0xfff
+            else:
+                b0, b1 = r[p], r[p + 1]
+                p += 2
+                q = b0 | (b1 & 0xf0) << 4
+                for k in range((b1 & 15) + 3):
+                    c = ring[(q + k) & 0xfff]
+                    out.append(c)
+                    ring[rp] = c
+                    rp = (rp + 1) & 0xfff
+    return bytes(out), cl
+
+
+_DQ_CACHE = {}
+
+
+def dq_scan(rom):
+    r = bytes(rom)
+    if r.find(_DQ_SIG) < 0:
+        return []
+    import zlib
+    key = (len(r), zlib.crc32(r))
+    if key in _DQ_CACHE:
+        return [list(e[:4]) + [dict(e[4])] for e in _DQ_CACHE[key]]
+    n = len(r)
+    nb = n // 0x8000
+    good = {}
+    V = {}
+    hb = min(nb, 0x80) - 1
+    pat = _re.compile(rb'(?=[\x80-\xff][%s-%s\x80-%s])' % (_re.escape(b'\x00'), _re.escape(bytes([hb])),
+                                                          _re.escape(bytes([0x80 | hb]))), _re.S)
+    for m in pat.finditer(r, 1):
+        q = m.start() - 1
+        if q + 3 > n:
+            break
+        b = r[q + 2] & 0x7f
+        if b >= nb:
+            continue
+        o = b * 0x8000 + ((r[q] | r[q + 1] << 8) & 0x7fff)
+        if o + 2 > n:
+            continue
+        sz = r[o] << 8 | r[o + 1]
+        if sz & 0xf or sz < 0x10 or sz > 0x8000:
+            continue
+        v = good.get(o)
+        if v is None:
+            v = good[o] = dq_check(r, o) or False
+        if v:
+            V[q] = o
+    refs = {}
+    t3 = []
+    for st in range(3, 17):
+        done = set()
+        for q in sorted(V):
+            if q in done:
+                continue
+            run = []
+            k = q
+            while k in V:
+                run.append(k)
+                done.add(k)
+                k += st
+            if len(run) < 3:
+                continue
+            dist = len(set(V[x] for x in run))
+            if st == 3:
+                if dist < 2:
+                    continue
+                t3.append((run[0], run[-1]))
+            elif not any(a - 0x400 <= run[0] <= b + 0x400 for a, b in t3) and (dist < 3 or st < 8):
+                continue          # рядки з кроком > 3 далеко від таблиць — лише записи (крок ≥ 8, 3+ різні адреси)
+            for x in run:
+                refs.setdefault(V[x], set()).add(x)
+    res = []
+    end = -1
+    for o in sorted(refs):
+        size, cl = good[o]
+        if o < end:
+            continue
+        res.append([o, size, cl, 'chdq', {'refs': tuple(sorted(refs[o]))}])
+        end = o + cl
+    _DQ_CACHE.clear()
+    _DQ_CACHE[key] = res
+    return [list(e[:4]) + [dict(e[4])] for e in res]
+
+
+def dq_okenc(data):
+    """Оптимальний розбір; кільце спершу заповнене нулями — на них теж можна посилатися."""
+    Z = 0xFEE
+    D = bytes(Z) + bytes(data)
+    N = len(D)
+    heads = {}
+    best = [None] * N
+    for i in range(N):
+        if i >= Z:
+            lim = min(18, N - i)
+            if lim >= 3:
+                lst = heads.get(D[i:i + 3], ())
+                bl = 2
+                bp = 0
+                for j in range(len(lst) - 1, max(-1, len(lst) - 4096), -1):
+                    p = lst[j]
+                    if i - p > 4078:
+                        break
+                    if bl >= lim:
+                        break
+                    if D[p + bl] != D[i + bl]:
+                        continue
+                    L = 3
+                    while L < lim and D[p + L] == D[i + L]:
+                        L += 1
+                    if L > bl:
+                        bl, bp = L, p
+                if bl >= 3:
+                    best[i] = (bl, bp)
+        if i + 3 <= N:
+            heads.setdefault(D[i:i + 3], []).append(i)
+    INF = 1 << 60
+    cost = [INF] * (N + 1)
+    how = [0] * (N + 1)
+    cost[N] = 0
+    for i in range(N - 1, Z - 1, -1):
+        c = 9 + cost[i + 1]
+        h = 0
+        if best[i]:
+            L, p = best[i]
+            for m in range(3, L + 1):
+                v = 17 + cost[i + m]
+                if v < c:
+                    c, h = v, m
+        cost[i] = c
+        how[i] = h
+    out = bytearray()
+    i = Z
+    fp = -1
+    nb = 8
+    while i < N:
+        if nb == 8:
+            fp = len(out)
+            out.append(0)
+            nb = 0
+        m = how[i]
+        if not m:
+            out[fp] |= 1 << nb
+            out.append(D[i])
+            i += 1
+        else:
+            pos = best[i][1] & 0xFFF
+            out += bytes((pos & 0xFF, (pos >> 4) & 0xF0 | (m - 3)))
+            i += m
+        nb += 1
+    return bytes(out)
+
+
+
+def dq_pack(data):
+    if not data or len(data) > 0xffff:
+        raise ValueError('розмір даних має бути від 1 до 65535 байтів')
+    return bytes((len(data) >> 8, len(data) & 0xff)) + dq_okenc(data)
+
+
+class DQFmt(Fmt):
+    """Dragon Quest I & II: лише заміна на місці (частину блоків гра бере з коду)."""
+    WARN_BIGGER = True
+
+    def in_place(self, dlg):
+        return True
+
+    def in_place_why(self, dlg):
+        return 'на частину блоків посилається код гри, тож блок замінюється лише на місці'
+
+    def in_place_err(self, dlg):
+        return 'на частину блоків посилається код гри, тож блок можна лише замінити на місці.'
+
+    def pack_for(self, rom, e, data):
+        return dq_pack(data)
+
+
 def detect(rom, platform):
-    return platform == 'gb' and bool(_SIG.search(bytes(rom[:0x4000])))
+    if platform == 'gb':
+        return bool(_SIG.search(bytes(rom[:0x4000])))
+    if platform == 'snes':
+        return bytes(rom).find(_DQ_SIG) >= 0
+    return False
 
 
 def scan_tables(rom, platform):
-    return chs_scan(rom) if platform == 'gb' else []
+    if platform == 'gb':
+        return chs_scan(rom)
+    if platform == 'snes':
+        return dq_scan(rom)
+    return []
 
 
 def probe_block(rom, off, kind, max_size, strict):
+    if kind == 'chdq':
+        return dq_check(rom, off)
     if kind != 'chsr':
         return None
     for x in chs_records(rom).values():
@@ -819,11 +1078,15 @@ def probe_block(rom, off, kind, max_size, strict):
 
 
 def unpack(rom, e):
+    if entry_fmt(e) == 'chdq':
+        return dq_decode(bytes(rom), e[0])
     return chs_unpack(rom, e)
 
 
 def pack(data, kind, meta):
+    if kind == 'chdq':
+        return dq_pack(data)
     raise ValueError('набір Shiren перебудовується лише вставкою в ROM')
 
 
-BEHAVIORS = {'chsr': ChunsoftFmt}
+BEHAVIORS = {'chsr': ChunsoftFmt, 'chdq': DQFmt}
