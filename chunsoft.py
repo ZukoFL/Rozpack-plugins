@@ -1,0 +1,829 @@
+# -*- coding: utf-8 -*-
+"""Плагін Rozpack. Chunsoft: Fuurai no Shiren GB (Game Boy).
+
+Інтерфейс плагінів описано в README.txt у цій теці."""
+from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
+
+API = 1
+NAME = 'Chunsoft'
+PLATFORMS = ('gb',)
+ORDER = 80
+FORMATS = {'chsr': 'Chunsoft: набір графіки (шматки по 64 байти, Fuurai no Shiren GB)'}
+
+
+# =====================================================================
+#  Fuurai no Shiren GB. Графіку (персонажі, монстри, предмети, тайли підземель) зберігають «наборами»:
+#  запис [кількість шматків][банк] [слово на кожні 8 шматків: адреса групи (біти 14–15 — +банк)]
+#  [байт на шматок]. Шматок — 64 байти (4 тайли); байт шматка: 00 — нулі, 40 — 64 байти як є,
+#  80+n — стиснений потік довжиною n, C0+тип — останній шматок у банку (наступний — з банк+1:4002).
+#  Шматки групи лежать підряд. Розпаковувач (банк 0, $3A96) пише прямо у VRAM, тож копіює не з виводу,
+#  а з байтів ROM ПЕРЕД початком шматка (словник — уже записані стиснені дані):
+#    C0–FF e: n=(e&7)+4, з адреси початок−((a·256+e)>>3 & 7FF)−1;  80–BF e: n=(e&1F)+4, з початок−(((a&3F)<<3)|(e>>5))−1;
+#    70–7F b c: n=c&3F, з абсолютної адреси 4000|((a&F)<<10)|(b<<2)|(c>>6) у поточному банку;
+#    60–6F: (a&F)+3 повтори слова;  40–5F: (a&1F)+4 повтори байта;  20–3F: (a&1F)+1 байтів як є;  00–1F: a+2 нулі.
+#  Посилання бувають і на дані попередніх наборів, тому при вставці перекодовуються також набори, що
+#  посилаються на змінені байти (а якщо новий набір довший — і наступні, які він зсуває).
+# =====================================================================
+_SIG = _re.compile(rb'\x1a\x13\xfe\xc0\x38\x05\xcd..\x18\x30\xfe\x80\x38\x05\xcd..\x18\x27\xfe\x70', _re.S)
+
+
+def _rec_chunks(r, P):
+    """Шматки запису P: [(тип, адреса у файлі, банк, байт)] або None."""
+    n = len(r)
+    if P + 2 > n:
+        return None
+    b, c = r[P], r[P + 1]
+    if not b or not c:
+        return None
+    ng = (b + 7) // 8
+    gt = P + 2
+    bt = gt + 2 * ng
+    if bt + b > n:
+        return None
+    out = []
+    for i in range(b):
+        g = i >> 3
+        w = r[gt + 2 * g] | r[gt + 2 * g + 1] << 8
+        bank = c + (w >> 14)
+        a = w & 0x3fff
+        for j in range(g * 8, i):
+            x = r[bt + j]
+            if x >= 0xc0:
+                a = 2
+                bank += 1
+            elif x >= 0x80:
+                a += x & 0x3f
+            else:
+                a += x
+        x = r[bt + i]
+        t = x & 3 if x >= 0xc0 else x >> 6
+        out.append((t, bank * 0x4000 + a, bank, x))
+    return out
+
+
+def chs_dec_chunk(r, off, bank):
+    """64 байти шматка: (дані, довжина потоку, [(адреса джерела, довжина)]) або None."""
+    n = len(r)
+    va0 = 0x4000 + off - bank * 0x4000
+    q = off
+    out = bytearray()
+    refs = []
+    try:
+        while len(out) < 64:
+            a = r[q]
+            q += 1
+            if a >= 0x80:
+                e = r[q]
+                q += 1
+                if a >= 0xc0:
+                    k = (e & 7) + 4
+                    o = ((a << 8 | e) >> 3) & 0x7ff
+                else:
+                    k = (e & 0x1f) + 4
+                    o = ((a & 0x3f) << 3) | (e >> 5)
+                v = va0 - o - 1
+            elif a >= 0x70:
+                b2, c2 = r[q], r[q + 1]
+                q += 2
+                k = c2 & 0x3f or 256
+                v = 0x4000 | ((a & 0xf) << 10) | (b2 << 2) | (c2 >> 6)
+            elif a >= 0x60:
+                k = (a & 0xf) + 3
+                out += bytes(r[q:q + 2]) * k
+                q += 2
+                continue
+            elif a >= 0x40:
+                out += bytes([r[q]]) * ((a & 0x1f) + 4)
+                q += 1
+                continue
+            elif a >= 0x20:
+                k = (a & 0x1f) + 1
+                if q + k > n:
+                    return None
+                out += r[q:q + k]
+                q += k
+                continue
+            else:
+                out += bytes(a + 2)
+                continue
+            s = v if v < 0x4000 else bank * 0x4000 + v - 0x4000
+            if s < 0 or s + k > n:
+                return None
+            out += r[s:s + k]
+            refs.append((s, k))
+    except IndexError:
+        return None
+    if len(out) != 64:
+        return None
+    return bytes(out), q - off, refs
+
+
+def _rec_info(r, P):
+    """Повний розбір запису: dict або None (усі шматки мають розпаковуватися точно)."""
+    ch = _rec_chunks(r, P)
+    if not ch:
+        return None
+    n = len(r)
+    if r[P + 1] * 0x4000 >= n:
+        return None
+    datas = []
+    spans = []
+    refs = []
+    has2 = False
+    for t, o, bk, xx in ch:
+        if t == 3 or bk * 0x4000 >= n:
+            return None
+        last = xx >= 0xc0
+        if t == 0:
+            if xx not in (0, 0xc0):
+                return None
+            datas.append(bytes(64))
+            continue
+        if t == 1:
+            if xx not in (0x40, 0xc1) or o + 64 > min(n, (bk + 1) * 0x4000):
+                return None
+            datas.append(bytes(r[o:o + 64]))
+            spans.append((o, o + 64))
+            continue
+        x = chs_dec_chunk(r, o, bk)
+        if not x:
+            return None
+        d, cl, rf = x
+        if (not last and cl > (xx & 0x3f)) or (last and o + cl > (bk + 1) * 0x4000):
+            return None
+        if not last:
+            cl = xx & 0x3f        # після потоку можуть іти байти-заповнювачі (так вставляє плагін)
+        for s, k in rf:
+            if s + k > o + cl:     # посилання лише назад (зокрема на вже прочитані байти свого ж потоку)
+                return None
+        has2 = True
+        datas.append(d)
+        spans.append((o, o + cl))
+        refs += rf
+    if not has2 or not spans:
+        return None
+    return {'p': P, 'ch': ch, 'data': b''.join(datas), 'spans': spans, 'refs': refs,
+            'start': spans[0][0], 'end': spans[-1][1], 'clen': sum(b - a for a, b in spans)}
+
+
+def _find_tables(r):
+    """Таблиці слів-вказівників на записи (у межах банку): {адреса таблиці: [записи]}."""
+    n = len(r)
+    good = {}
+
+    nb = n // 0x4000
+
+    def quick(P):
+        if P + 3 > n:
+            return False
+        b, c = r[P], r[P + 1]
+        if not b or not c or c >= nb:
+            return False
+        ng = (b + 7) // 8
+        bt = P + 2 + 2 * ng
+        if bt + b > n:
+            return False
+        two = False
+        for x in r[bt:bt + b]:
+            if x == 0 or x == 0x40 or 0xc0 <= x <= 0xc2:
+                continue
+            if 0x80 < x < 0xc0:
+                two = True
+                continue
+            return False
+        return two
+
+    def ok(P):
+        v = good.get(P)
+        if v is None:
+            v = good[P] = _rec_info(r, P) if quick(P) else False
+        return v
+
+    res = {}
+    for bank in range(n // 0x4000):
+        lo = 0x4000 if bank else 0
+        top = min(n, bank * 0x4000 + 0x4000)
+        T = bank * 0x4000
+        while T + 4 <= top:
+            ptrs = []
+            k = 0
+            while T + 2 * k + 2 <= top:
+                p = r[T + 2 * k] | r[T + 2 * k + 1] << 8
+                if not lo <= p < lo + 0x4000:
+                    break
+                P = bank * 0x4000 + p - 0x4000 if bank else p
+                if not ok(P):
+                    break
+                ptrs.append(P)
+                k += 1
+            if len(ptrs) >= 2:
+                res[T] = ptrs
+                T += 2 * k
+            else:
+                T += 1
+    return res, good
+
+
+_CACHE = {}
+
+
+def chs_records(rom):
+    """{P: info} — усі записи наборів, знайдені через таблиці."""
+    r = bytes(rom)
+    if not _SIG.search(r[:0x4000]):
+        return {}
+    import zlib
+    key = (len(r), zlib.crc32(r))
+    v = _CACHE.get(key)
+    if v is None:
+        tabs, good = _find_tables(r)
+        v = {}
+        for ptrs in tabs.values():
+            for P in ptrs:
+                v[P] = good[P]
+        # два записи з однаковими даними — один блок (лишаємо перший)
+        seen = {}
+        for P in sorted(v):
+            s = v[P]['start']
+            if s in seen:
+                del v[P]
+            else:
+                seen[s] = P
+        # записи не повинні перетинатися
+        ks = sorted(v.values(), key=lambda x: x['start'])
+        for a, b in zip(ks, ks[1:]):
+            if b['start'] < a['end']:
+                return {}
+        _CACHE.clear()
+        _CACHE[key] = v
+    return v
+
+
+def _streams(recs):
+    """Ланцюжки записів у сусідніх банках (посилання сягають лише в межах банку, але набори
+    переходять через межу банку, тож ланцюжок — суцільна послідовність банків)."""
+    ks = sorted(recs.values(), key=lambda x: x['start'])
+    out = []
+    cur = []
+    for x in ks:
+        if cur and x['start'] // 0x4000 > (cur[-1]['end'] - 1) // 0x4000 + 1:
+            out.append(cur)
+            cur = []
+        cur.append(x)
+    if cur:
+        out.append(cur)
+    return out
+
+
+# --------------------------- стиснення ---------------------------
+def _enc_chunk(d, va, img, lo, pos, idx, maxlen=63):
+    """Оптимальний розбір шматка d (64 байти), що починається за віртуальною адресою va (у банку);
+    словник — байти img[lo:pos] (той самий банк). idx: 4-грама → список адрес у файлі. None, якщо > 63."""
+    n = len(d)
+    INF = 1 << 30
+    cost = [INF] * (n + 1)
+    cost[n] = 0
+    ch = [None] * n
+    bank0 = pos & ~0x3fff               # адреса банку у файлі
+    for i in range(n - 1, -1, -1):
+        best = INF
+        b = None
+        z = 0
+        while i + z < n and d[i + z] == 0 and z < 33:
+            z += 1
+        for k in range(2, z + 1):
+            v = 1 + cost[i + k]
+            if v < best:
+                best, b = v, ('z', k)
+        rl = 1
+        while i + rl < n and d[i + rl] == d[i] and rl < 35:
+            rl += 1
+        for k in range(4, rl + 1):
+            v = 2 + cost[i + k]
+            if v < best:
+                best, b = v, ('r', k)
+        if i + 1 < n:
+            k = 1
+            while i + 2 * k + 1 < n and d[i + 2 * k] == d[i] and d[i + 2 * k + 1] == d[i + 1] and k < 18:
+                k += 1
+            for m in range(3, k + 1):
+                v = 3 + cost[i + 2 * m]
+                if v < best:
+                    best, b = v, ('w', m)
+        for k in range(1, min(32, n - i) + 1):
+            v = 1 + k + cost[i + k]
+            if v < best:
+                best, b = v, ('l', k)
+        if i + 4 <= n:
+            g4 = bytes(d[i:i + 4])
+            cl = idx.get(g4)
+            if cl:
+                for s in cl[-48:]:
+                    if s + 4 > pos or img[s:s + 4] != g4:
+                        continue
+                    L = 4
+                    lim = min(63, n - i, pos - s)
+                    while L < lim and img[s + L] == d[i + L]:
+                        L += 1
+                    sv = 0x4000 + s - bank0
+                    o = va - sv - 1
+                    for l in range(4, L + 1):
+                        if 0 <= o < 512 and l <= 35:
+                            c = 2
+                        elif 0 <= o < 2048 and l <= 11:
+                            c = 2
+                        else:
+                            c = 3
+                        v = c + cost[i + l]
+                        if v < best:
+                            best, b = v, ('c', l, sv, c)
+        cost[i] = best
+        ch[i] = b
+    if cost[0] > maxlen:
+        return None
+    out = bytearray()
+    i = 0
+    while i < n:
+        c = ch[i]
+        if c[0] == 'z':
+            out.append(c[1] - 2)
+            i += c[1]
+        elif c[0] == 'r':
+            out += bytes((0x40 | (c[1] - 4), d[i]))
+            i += c[1]
+        elif c[0] == 'w':
+            out += bytes((0x60 | (c[1] - 3), d[i], d[i + 1]))
+            i += 2 * c[1]
+        elif c[0] == 'l':
+            out.append(0x20 | (c[1] - 1))
+            out += d[i:i + c[1]]
+            i += c[1]
+        else:
+            l, sv, cc = c[1], c[2], c[3]
+            o = va - sv - 1
+            if cc == 2 and 0 <= o < 512 and l <= 35:
+                w = (o << 5) | (l - 4)
+                out += bytes((0x80 | (w >> 8), w & 0xff))
+            elif cc == 2:
+                w = (o << 3) | (l - 4)
+                out += bytes((0xc0 | (w >> 8), w & 0xff))
+            else:
+                out += bytes((0x70 | ((sv >> 10) & 0xf), (sv >> 2) & 0xff, ((sv & 3) << 6) | l))
+            i += l
+    return bytes(out)
+
+
+class _Dict:
+    """4-грами байтів img у межах банку від lo до поточної позиції (дописується поступово)."""
+
+    def __init__(self, img):
+        self.img = img
+        self.bank = None
+        self.idx = {}
+        self.upto = 0
+
+    def at(self, lo, pos):
+        if self.bank != lo or pos < self.upto:
+            self.bank = lo
+            self.idx = {}
+            self.upto = lo
+        img, idx = self.img, self.idx
+        for i in range(self.upto, pos - 3):
+            k = bytes(img[i:i + 4])
+            lst = idx.get(k)
+            if lst is None:
+                idx[k] = [i]
+            else:
+                lst.append(i)
+        self.upto = max(self.upto, pos - 3)
+        return idx
+
+
+def _cmds(r, off):
+    """Команди потоку шматка: [(зсув у потоці, довжина команди, тип, дані)]; тип 'c' — копія (адреса, n)."""
+    q = off
+    bank = off // 0x4000
+    va0 = 0x4000 + off - bank * 0x4000
+    out = []
+    got = 0
+    while got < 64:
+        a = r[q]
+        if a >= 0x80:
+            e = r[q + 1]
+            if a >= 0xc0:
+                k = (e & 7) + 4
+                o = ((a << 8 | e) >> 3) & 0x7ff
+            else:
+                k = (e & 0x1f) + 4
+                o = ((a & 0x3f) << 3) | (e >> 5)
+            v = va0 - o - 1
+            out.append((q - off, 2, 'c', (v if v < 0x4000 else bank * 0x4000 + v - 0x4000, k), k))
+            q += 2
+        elif a >= 0x70:
+            b2, c2 = r[q + 1], r[q + 2]
+            k = c2 & 0x3f or 256
+            v = 0x4000 | ((a & 0xf) << 10) | (b2 << 2) | (c2 >> 6)
+            out.append((q - off, 3, 'c', (bank * 0x4000 + v - 0x4000, k), k))
+            q += 3
+        elif a >= 0x60:
+            k = 2 * ((a & 0xf) + 3)
+            out.append((q - off, 3, 'v', None, k))
+            q += 3
+        elif a >= 0x40:
+            k = (a & 0x1f) + 4
+            out.append((q - off, 2, 'v', None, k))
+            q += 2
+        elif a >= 0x20:
+            k = (a & 0x1f) + 1
+            out.append((q - off, 1 + k, 'v', None, k))
+            q += 1 + k
+        else:
+            k = a + 2
+            out.append((q - off, 1, 'v', None, k))
+            q += 1
+        got += k
+    return out
+
+
+def chs_plan(rom, P, newdata, _dbg=None):
+    """Перебудова: набір P отримує newdata. Повертає (img, перекодовані записи) або кидає ValueError.
+    Незмінені шматки переносяться зі старими байтами (адреси копій перераховуються), щоб не губити
+    словник для наступних наборів; заново стискаються лише змінені шматки, ті, що посилаються на
+    змінені байти, і шматки, на які ніхто не посилається (якщо так коротше)."""
+    import bisect
+    recs = chs_records(rom)
+    if P not in recs:
+        raise ValueError('набір не знайдено')
+    X = recs[P]
+    if len(newdata) != len(X['data']):
+        raise ValueError('розмір даних має бути %d байт (%d шматків по 64)' % (len(X['data']), len(X['data']) // 64))
+    stream = next(s for s in _streams(recs) if X in s)
+    sstart = stream[0]['start']
+    blim = {}
+    for x in stream:
+        for a_, b_ in x['spans']:
+            bk = (b_ - 1) // 0x4000
+            blim[bk] = max(blim.get(bk, 0), b_)
+    for bk in list(blim):
+        # хвіст банку після даних (нулі) — теж вільне місце, якщо це не останній банк ланцюжка
+        if bk + 1 in blim:
+            e_ = bk * 0x4000 + 0x4000
+            t_ = blim[bk]
+            if not any(rom[t_:e_]) or sum(1 for v in rom[t_:e_] if v) * 8 < e_ - t_:
+                blim[bk] = e_
+    if _dbg is not None:
+        blim[max(blim)] += _dbg.get('slack', 0)
+    # байти, на які посилаються інші шматки (щоб не перестискати їх без потреби)
+    rv = []
+    for x in stream:
+        rv += [(s_, s_ + k_) for s_, k_ in x['refs']]
+    rv.sort()
+    mrg = []
+    for a_, b_ in rv:
+        if mrg and a_ <= mrg[-1][1]:
+            mrg[-1][1] = max(mrg[-1][1], b_)
+        else:
+            mrg.append([a_, b_])
+    mst = [m_[0] for m_ in mrg]
+
+    def referenced(lo, hi):
+        k = bisect.bisect_right(mst, hi - 1) - 1
+        return k >= 0 and mrg[k][1] > lo
+
+    img = bytearray(rom)
+    D = _Dict(img)
+    changed = []
+    moved = []          # (старий початок, старий кінець, новий початок) — байти, перенесені без змін
+
+    def hit(rf):
+        for s_, k_ in rf:
+            for a_, b_ in changed:
+                if s_ < b_ and a_ < s_ + k_:
+                    return True
+        return False
+
+    def lo_of(pos):
+        return max((pos & ~0x3fff) + 2, sstart)
+
+    def enc_at(d, pos):
+        lo = lo_of(pos)
+        va = 0x4000 + (pos & 0x3fff)
+        z = _enc_chunk(d, va, img, lo, pos, D.at(lo, pos))
+        return (z, 2) if z is not None else (bytes(d), 1)
+
+    def map_src(s_, k_, pos):
+        lo = lo_of(pos)
+        for ol, oh, nl in reversed(moved):
+            if ol <= s_ and s_ + k_ <= oh:
+                t_ = nl + s_ - ol
+                if lo <= t_ and t_ + k_ <= pos and img[t_:t_ + k_] == rom[s_:s_ + k_]:
+                    return t_
+                break
+        if lo <= s_ and s_ + k_ <= pos and img[s_:s_ + k_] == rom[s_:s_ + k_]:
+            return s_
+        return None
+
+    def relocate(o0, pos, d):
+        """Старий потік шматка з адреси o0, перенесений на pos: (байти, [(ст.поч, ст.кін, нов.поч)]) або None.
+        Копії, чиє джерело зникло, стискаються заново (решта байтів потоку лишається словником)."""
+        out = bytearray()
+        mp = []
+        va = 0x4000 + (pos & 0x3fff)
+        got = 0
+        for so, ln_, kind, arg, kk in _cmds(rom, o0):
+            seg = d[got:got + kk]
+            got += kk
+            if kind == 'v':
+                mp.append((o0 + so, o0 + so + ln_, pos + len(out)))
+                out += rom[o0 + so:o0 + so + ln_]
+                continue
+            s_, k_ = arg
+            img[pos:pos + len(out)] = out
+            t_ = map_src(s_, k_, pos + len(out))
+            if t_ is None or k_ > 63:
+                p2 = pos + len(out)
+                lo = lo_of(p2)
+                z2 = _enc_chunk(seg, va, img, lo, p2, D.at(lo, p2), 64)
+                if z2 is None:
+                    return None
+                out += z2
+                continue
+            sv = 0x4000 + (t_ & 0x3fff)
+            o = va - sv - 1
+            if t_ == s_ and ln_ == 3 and (t_ // 0x4000 == pos // 0x4000):
+                mp.append((o0 + so, o0 + so + 3, pos + len(out)))
+                out += rom[o0 + so:o0 + so + 3]
+            elif 0 <= o < 512 and k_ <= 35:
+                w = (o << 5) | (k_ - 4)
+                cmd = bytes((0x80 | (w >> 8), w & 0xff))
+                if bytes(rom[o0 + so:o0 + so + 2]) == cmd:
+                    mp.append((o0 + so, o0 + so + 2, pos + len(out)))
+                out += cmd
+            elif 0 <= o < 2048 and k_ <= 11:
+                w = (o << 3) | (k_ - 4)
+                cmd = bytes((0xc0 | (w >> 8), w & 0xff))
+                if bytes(rom[o0 + so:o0 + so + 2]) == cmd:
+                    mp.append((o0 + so, o0 + so + 2, pos + len(out)))
+                out += cmd
+            elif t_ // 0x4000 == pos // 0x4000:
+                out += bytes((0x70 | ((sv >> 10) & 0xf), (sv >> 2) & 0xff, ((sv & 3) << 6) | k_))
+            else:
+                return None
+        return bytes(out), mp
+
+    def mark(lo, hi):
+        i = lo
+        while i < hi:
+            if img[i] != rom[i]:
+                j = i
+                while j < hi and img[j] != rom[j]:
+                    j += 1
+                changed.append((i, j))
+                i = j
+            else:
+                i += 1
+
+    k0 = stream.index(X)
+    pos = X['start']
+    redone = []
+    for R in stream[k0:]:
+        if pos < R['start'] and (pos // 0x4000 <= R['start'] // 0x4000):
+            pos = R['start']                  # набір став коротшим — далі все на старих місцях
+        if not (R is X or pos != R['start'] or hit(R['refs'])):
+            pos = R['end']
+            continue
+        data = newdata if R is X else R['data']
+        Pr = R['p']
+        nch = len(R['ch'])
+        c = rom[Pr + 1]
+        ng = (nch + 7) // 8
+        gt = Pr + 2
+        bt = gt + 2 * ng
+        prev_type = 0
+        prev_ln = 0
+        gpos = pos
+        for i in range(nch):
+            d = data[64 * i:64 * i + 64]
+            t0, o0, bk0, xx0 = R['ch'][i]
+            if t0 == 2:
+                cl0 = (xx0 & 0x3f) if xx0 < 0xc0 else chs_dec_chunk(rom, o0, bk0)[1]
+            else:
+                cl0 = 64 if t0 == 1 else 0
+            if t0 != 0 and pos < o0 and (pos // 0x4000 == o0 // 0x4000):
+                gap = o0 - pos
+                if i % 8 == 0:
+                    pos = o0                       # початок групи задає слово запису — вирівнюємось
+                elif prev_type == 2 and prev_ln + gap <= 63:
+                    prev_ln += gap                 # добиваємо попередній шматок заповнювачем
+                    img[bt + i - 1] = 0x80 | prev_ln
+                    pos = o0
+            if pos & 0x3fff == 0 and d != bytes(64):
+                # банк заповнено впритул — наступний шматок із банк+1:4002
+                pos += 2
+                if i % 8:
+                    img[bt + i - 1] = 0xc0 | prev_type
+            if i % 8 == 0:
+                gpos = pos
+            same = d == R['data'][64 * i:64 * i + 64]
+            for tries in (0, 1):
+                bk = pos // 0x4000
+                lim = blim.get(bk, bk * 0x4000 + 0x4000)
+                mp = []
+                if d == bytes(64):
+                    z, t, ln = b'', 0, 0
+                elif same and t0 == 1:
+                    z, t, ln = bytes(d), 1, 64
+                    mp = [(o0, o0 + 64, pos)]
+                else:
+                    if same and t0 == 2:
+                        bak = bytes(img[pos:pos + 128])
+                        rel = relocate(o0, pos, d)
+                        img[pos:pos + len(bak)] = bak
+                    else:
+                        rel = None
+                    if rel is not None and len(rel[0]) > 63:
+                        rel = None
+                    if rel is not None and (pos != o0 or rel[0] != bytes(rom[o0:o0 + len(rel[0])])) \
+                            and not referenced(o0, o0 + cl0):
+                        fz, ft = enc_at(d, pos)
+                        if ft == 2 and len(fz) < len(rel[0]):
+                            rel = None
+                    if rel is not None:
+                        z, t = rel[0], 2
+                        mp = rel[1]
+                    else:
+                        z, t = enc_at(d, pos)
+                    ln = len(z)
+                    if pos == o0 and t0 == 1 and t == 2:
+                        z, t, ln = bytes(d), 1, 64          # на місці сирого шматка лишаємо сирий
+                    elif pos == o0 and t0 == 2 and t == 2 and ln < cl0:
+                        ln = cl0                            # добиваємо до старої довжини: далі нічого не зсувається
+                if pos + ln <= lim:
+                    break
+                if tries or (bk + 1) not in blim:
+                    raise ValueError('не поміщається: нові дані довші за місце, яке займала графіка в ROM')
+                pos = (bk + 1) * 0x4000 + 2
+                if i % 8:
+                    img[bt + i - 1] = 0xc0 | prev_type
+                else:
+                    gpos = pos
+            if i % 8 == 0:
+                gb = gpos // 0x4000 - c
+                if not 0 <= gb <= 3:
+                    raise ValueError('група шматків виходить за межі банків запису')
+                w = (gb << 14) | (gpos & 0x3fff)
+                img[gt + 2 * (i // 8)] = w & 0xff
+                img[gt + 2 * (i // 8) + 1] = w >> 8
+            img[pos:pos + len(z)] = z
+            img[bt + i] = (0x80 | ln) if t == 2 else (0x40 if t == 1 else 0)
+            moved.extend(mp)
+            prev_type = t
+            prev_ln = ln
+            mark(pos, pos + len(z))
+            pos += ln
+        mark(gt, bt + nch)
+        redone.append(Pr)
+        if _dbg is not None:
+            _dbg.setdefault('log', []).append((Pr, R['start'], R['end'], pos))
+    return img, redone
+
+
+def _diff(a, b):
+    out = []
+    i = 0
+    n = len(a)
+    while i < n:
+        if a[i] != b[i]:
+            j = i
+            while j < n and (a[j] != b[j] or (j + 8 < n and a[j:j + 8] != b[j:j + 8])):
+                j += 1
+            out.append((i, bytes(b[i:j])))
+            i = j
+        else:
+            i += 1
+    return out
+
+
+# --------------------------- Rozpack ---------------------------
+def chs_scan(rom):
+    out = []
+    for P, x in chs_records(rom).items():
+        out.append([x['start'], len(x['data']), x['clen'], 'chsr', {'p': P}])
+    out.sort()
+    return out
+
+
+def chs_unpack(rom, e):
+    m = e[4] if len(e) > 4 and isinstance(e[4], dict) else {}
+    P = m.get('p')
+    x = _rec_info(bytes(rom), P) if P is not None else None
+    if not x:
+        rec = {v['start']: v for v in chs_records(rom).values()}.get(e[0])
+        if not rec:
+            return None
+        x = rec
+    return x['data'], x['clen']
+
+
+class ChunsoftFmt(Fmt):
+    """Набір графіки Shiren GB: шматки по 64 байти, посилання на байти ROM перед шматком."""
+
+    def meta_lines(self, app, e):
+        m = e[4] if len(e) > 4 and isinstance(e[4], dict) else {}
+        if 'p' in m:
+            return ['набір графіки: запис %s, шматків: %d (по 4 тайли)' % (hx(m['p']), e[1] // 64)]
+        return None
+
+    def in_place(self, dlg):
+        return True
+
+    def in_place_why(self, dlg):
+        return 'набір перебудовується на місці (адреси шматків задає запис гри)'
+
+    def in_place_err(self, dlg):
+        return 'набір можна лише перебудувати на місці.'
+
+    def avail(self, dlg):
+        # набір може стати довшим: тоді зсуваються наступні набори (перевіряє chs_plan)
+        return 0x1000000 if getattr(dlg, 'chs_plan', None) else dlg.entry[2]
+
+    def blob(self, dlg, d, comp):
+        key = ('chsr', bytes(d))
+        if key not in dlg.cache:
+            m = dlg.entry[4] if len(dlg.entry) > 4 and isinstance(dlg.entry[4], dict) else {}
+            try:
+                img, redone = chs_plan(dlg.app.rom, m.get('p'), bytes(d))
+                diff = _diff(dlg.app.rom, img)
+                x = _rec_info(bytes(img), m.get('p'))
+                bl = bytes(img[x['start']:x['end']]) if x else b''
+                dlg.cache[key] = (bl, None, (diff, redone))
+            except ValueError as ex:
+                dlg.cache[key] = (b'', str(ex), None)
+        blob, dlg.err, dlg.chs_plan = dlg.cache[key]
+        return blob
+
+    def info_first(self, dlg, d, blob):
+        p = getattr(dlg, 'chs_plan', None)
+        if not p:
+            return None
+        n = len(p[1]) - 1
+        return 'Нові дані: %s байт; набір — %s байт.%s' % (
+            fmt(len(d)), fmt(len(blob)),
+            (' Наборів, що посилаються на змінені байти й будуть перекодовані (вигляд не зміниться): %d.' % n) if n > 0 else '')
+
+    def place_lines(self, dlg, tgt, blob, lines):
+        lines.append('Набір перебудовується на місці: адреси шматків у записі гри буде оновлено.')
+        return False
+
+    def before_apply(self, dlg, moved):
+        dlg.app.chs_pending = getattr(dlg, 'chs_plan', None)
+
+    def pack_for(self, rom, e, data):
+        return NotImplemented      # вставка перебудовує й набори, що посилаються на змінені байти
+
+    def apply(self, app, entry, blob, target, ptrs, compressed, data_len, mode2):
+        pend = getattr(app, 'chs_pending', None)
+        app.chs_pending = None
+        if not pend:
+            return True
+        diff, redone = pend
+        for o, b in diff:
+            app.rom[o:o + len(b)] = b
+        app.modified = True
+        ents = merge_entries(app.rom, [e for e in app.entries if entry_fmt(e) != 'chsr'], app.platform)
+        m = entry[4] if len(entry) > 4 and isinstance(entry[4], dict) else {}
+        sel = next((e[0] for e in ents if entry_fmt(e) == 'chsr' and isinstance(e[4], dict)
+                    and e[4].get('p') == m.get('p')), entry[0])
+        app.new_offs.add(sel)
+        app.fill_list(ents, select_off=sel)
+        app.update_fileinfo()
+        app.set_status('Набір перебудовано (перекодовано наборів: %d). Збережіть ROM (Ctrl+S).' % len(redone))
+        return True
+
+
+def detect(rom, platform):
+    return platform == 'gb' and bool(_SIG.search(bytes(rom[:0x4000])))
+
+
+def scan_tables(rom, platform):
+    return chs_scan(rom) if platform == 'gb' else []
+
+
+def probe_block(rom, off, kind, max_size, strict):
+    if kind != 'chsr':
+        return None
+    for x in chs_records(rom).values():
+        if x['start'] == off:
+            return len(x['data']), x['clen']
+    return None
+
+
+def unpack(rom, e):
+    return chs_unpack(rom, e)
+
+
+def pack(data, kind, meta):
+    raise ValueError('набір Shiren перебудовується лише вставкою в ROM')
+
+
+BEHAVIORS = {'chsr': ChunsoftFmt}
