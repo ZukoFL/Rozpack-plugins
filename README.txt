@@ -450,6 +450,8 @@
   jorudan.py       Jorudan: LZSS графіки Alien vs. Predator (SNES), ресурси з таблиць банків — лише на місце оригіналу
   almanic.py       Almanic: LZSS графіки E.V.O.: Search for Eden (SNES) з таблиці ресурсів; блок можна перенести у вільне місце
                    (у межах одного 32-КБ банку), Rozpack перепише банк і адресу в таблиці
+  ballistic.py     Double Dragon (Mega Drive, Ballistic): PackBits по стовпцях — 18 блоків (фони рівнів, спрайти);
+                   блоки за 32-бітними вказівниками можна переносити, розмір даних лишається тим самим
   triace.py        tri-Ace: стиснення чипа S-DD1 у Star Ocean (SNES): спрайти, тайлсети, анімації тайлів
                    і Street Fighter Alpha 2 (SNES): графіка персонажів (записи DMA) і потоки з коду
   blizzard.py      Blizzard Entertainment: LZSS ресурсів Blackthorne, The Lost Vikings, Lost Vikings II, RoboCop vs The Terminator,
