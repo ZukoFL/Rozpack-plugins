@@ -487,7 +487,8 @@
                    розмір даних не змінюється
   hitech.py        Hi Tech Expressions: LZ з гамма-кодами (Tom and Jerry: Frantic Antics, Mega Drive);
                    Blades of Vengeance (MD): ще й тайли шарів групами по 8 (256 байтів) за таблицею, блок можна переносити
-  softcreations.py Software Creations: таблиця ресурсів Maximum Carnage (Mega Drive і SNES), Double Dragon 3: The Rosetta Stone
+  softcreations.py Software Creations: таблиця ресурсів Maximum Carnage (Mega Drive і SNES), Separation Anxiety (SNES, 125 блоків),
+                   Double Dragon 3: The Rosetta Stone
                    і Blaster Master 2 (Mega Drive; дві таблиці — загальна й рівнів, 121 блок): три види RLE,
                    кодек блоків тайлів по 16 байтів, кодек карт; LZ тайлів кімнат The Simpsons: Night of
                    the Living Treehouse of Horror (GBC)

@@ -8,7 +8,7 @@ Horror (GBC).
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Software Creations (Maximum Carnage, Double Dragon 3, Blaster Master 2, Simpsons Treehouse of Horror)'
+NAME = 'Software Creations (Maximum Carnage, Separation Anxiety, Double Dragon 3, Blaster Master 2, Simpsons Treehouse of Horror)'
 PLATFORMS = ('md', 'gb', 'snes')
 ORDER = 80
 FORMATS = {'scb': 'SC RLE (набір маркерів)', 'scr': 'SC RLE (маркер)', 'scw': 'SC RLE слів',
@@ -466,9 +466,10 @@ class SCFmt(MDGameFmt):
 #  SNES-версія Maximum Carnage: ті самі методи й та сама таблиця (метод, адреса, розмір), але все LE;
 #  адреса — зсув від банку з коду (LoROM, потік переходить у наступний банк). Карта (10) пише слова
 #  молодшим байтом уперед і копіює БАЙТИ зі зсуву від початку виводу.
+#  Venom/Spider-Man: Separation Anxiety (SNES) — те саме (таблиці $8B:8000/$8B:8B30/$8B:A190, база — банк $8C).
 # =====================================================================
-_SCS_TAB = _re.compile(rb'\xbf(..)([\x80-\xff])\x8d\x8a\x1f\xbf(..)\2\x85\x0c\x8a\x0a\xaa\xbf(..)\2'
-                       rb'\x18\x69\x00\x80\x09\x00\x80\x85\x00\x08\xbf..\2\x0a\x28\x69(.)\x00\x85\x02', _re.S)
+_SCS_TAB = _re.compile(rb'\xbf(..)([\x80-\xff])\x8d..\xbf(..)\2\x85.\x8a\x0a\xaa\xbf(..)\2'
+                       rb'\x18\x69\x00\x80\x09\x00\x80\x85.\x08\xbf..\2\x0a\x28\x69(.)\x00\x85', _re.S)
 _SCS_KIND = {0: 'scbs', 2: 'scrs', 4: 'scts', 8: 'scws', 10: 'scms'}
 
 
