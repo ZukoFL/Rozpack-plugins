@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """Плагін Rozpack. Probe: архіви спрайтів Mortal Kombat II (Mega Drive); LZ з кільцем 128 байт (Alien 3, SNES); LZ з гамма-кодами (Stargate, SNES);
-пакувальник «FIRE» (Alien 3, Mega Drive).
+пакувальник «FIRE» (Alien 3, Bart vs. the Space Mutants, Mega Drive); LZSS Окумури (The Terminator, Mega Drive).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
@@ -10,7 +10,7 @@ API = 1
 NAME = 'Probe'
 PLATFORMS = ('md', 'snes')
 ORDER = 73
-FORMATS = {'mk2arc': 'Probe, архів спрайтів', 'prlz': 'Probe LZ (кільце 128 байт)', 'fire': 'Probe «FIRE» (Alien 3, Mega Drive)',
+FORMATS = {'mk2arc': 'Probe, архів спрайтів', 'prlz': 'Probe LZ (кільце 128 байт)', 'fire': 'Probe «FIRE» (Alien 3, Mega Drive)', 'prok': 'LZSS Окумури (The Terminator, Mega Drive)',
            'prsg': 'Probe LZ з гамма-кодами (Stargate, SNES)'}
 
 
@@ -1642,19 +1642,224 @@ class ProbeSGFmt(Fmt):
 # =====================================================================
 #  Підключення до Rozpack
 # =====================================================================
+
+# =====================================================================
+#  The Terminator (Mega Drive, Probe): LZSS Окумури. Кільце 4 КБ з нулями, запис з $FEE; байт прапорців,
+#  молодший біт першим: 1 — байт як є, 0 — пара b0 b1: позиція в кільці b0 | (b1 & $F0) << 4, довжина
+#  (b1 & $F) + 3. Кінця немає: розпаковувач ($0FF922) читає рівно стільки байтів, скільки передано в D0.
+#  Посилання: таблиця рівнів [адреса][довжина] (LEA $2446,A0 / MOVEA.L (A0,D1),A1 / MOVE.L 4(A0,D1),D0)
+#  і код LEA блок,A1 / LEA $FF1A88,A2 / MOVE.L #довжина,D0. Rozpack переписує адресу й довжину;
+#  розмір розпакованих даних лишається тим самим.
+# =====================================================================
+_OK_SIG = bytes.fromhex('47f900ff0000d089284041d3303c0fed421851c8fffc363c0fee')
+_OK_LEA = _re.compile(rb'\x43\xf9(....)\x45\xf9\x00\xff\x1a\x88\x20\x3c(....)\x61\x00', _re.S)
+_OK_TAB = _re.compile(rb'\x41\xf8(..)\x22\x70\x10\x00\x20\x30\x10\x04', _re.S)
+
+
+def ok_decode(r, o, n):
+    if o < 0 or n <= 0 or o + n > len(r):
+        return None
+    ring = bytearray(0x1000)
+    rp = 0xFEE
+    out = bytearray()
+    q = o
+    end = o + n
+    flags = 0
+    while True:
+        flags >>= 1
+        if not flags & 0x100:
+            if q >= end:
+                break
+            flags = r[q] | 0xFF00
+            q += 1
+        if flags & 1:
+            if q >= end:
+                break
+            b = r[q]
+            q += 1
+            out.append(b)
+            ring[rp] = b
+            rp = (rp + 1) & 0xFFF
+        else:
+            if q + 1 >= end:
+                break
+            b0, b1 = r[q], r[q + 1]
+            q += 2
+            p = b0 | (b1 & 0xF0) << 4
+            for k in range((b1 & 15) + 3):
+                b = ring[(p + k) & 0xFFF]
+                out.append(b)
+                ring[rp] = b
+                rp = (rp + 1) & 0xFFF
+        if len(out) > 0x20000:
+            return None
+    return bytes(out)
+
+
+def ok_encode(data):
+    """Оптимальний розбір; кільце спершу заповнене нулями — на них теж можна посилатися."""
+    Z = 0xFEE
+    D = bytes(Z) + bytes(data)
+    N = len(D)
+    heads = {}
+    best = [None] * N
+    for i in range(N):
+        if i >= Z:
+            lim = min(18, N - i)
+            if lim >= 3:
+                lst = heads.get(D[i:i + 3], ())
+                bl = 2
+                bp = 0
+                for j in range(len(lst) - 1, max(-1, len(lst) - 768), -1):
+                    p = lst[j]
+                    if i - p > 4078:
+                        break
+                    if bl >= lim:
+                        break
+                    if D[p + bl] != D[i + bl]:
+                        continue
+                    L = 3
+                    while L < lim and D[p + L] == D[i + L]:
+                        L += 1
+                    if L > bl:
+                        bl, bp = L, p
+                if bl >= 3:
+                    best[i] = (bl, bp)
+        if i + 3 <= N:
+            heads.setdefault(D[i:i + 3], []).append(i)
+    INF = 1 << 60
+    cost = [INF] * (N + 1)
+    how = [0] * (N + 1)
+    cost[N] = 0
+    for i in range(N - 1, Z - 1, -1):
+        c = 9 + cost[i + 1]
+        h = 0
+        if best[i]:
+            L, p = best[i]
+            for m in range(3, L + 1):
+                v = 17 + cost[i + m]
+                if v < c:
+                    c, h = v, m
+        cost[i] = c
+        how[i] = h
+    out = bytearray()
+    i = Z
+    fp = -1
+    nb = 8
+    while i < N:
+        if nb == 8:
+            fp = len(out)
+            out.append(0)
+            nb = 0
+        m = how[i]
+        if not m:
+            out[fp] |= 1 << nb
+            out.append(D[i])
+            i += 1
+        else:
+            pos = best[i][1] & 0xFFF
+            out += bytes((pos & 0xFF, (pos >> 4) & 0xF0 | (m - 3)))
+            i += m
+        nb += 1
+    return bytes(out)
+
+
+def ok_scan(rom):
+    r = bytes(rom)
+    if r.find(_OK_SIG) < 0:
+        return []
+    refs = {}
+    for m in _OK_LEA.finditer(r):
+        if m.start() & 1:
+            continue
+        a = int.from_bytes(m.group(1), 'big')
+        nn = int.from_bytes(m.group(2), 'big')
+        refs.setdefault(a, [nn, []])[1].append(('c', m.start() + 2, m.start() + 14))
+    for m in _OK_TAB.finditer(r):
+        T = int.from_bytes(m.group(1), 'big')
+        for i in range(64):
+            p = T + 8 * i
+            if p + 8 > len(r):
+                break
+            a = int.from_bytes(r[p:p + 4], 'big')
+            nn = int.from_bytes(r[p + 4:p + 8], 'big')
+            if not (0x200 <= a < len(r) and 0 < nn < 0x10000 and a + nn <= len(r)):
+                break
+            refs.setdefault(a, [nn, []])[1].append(('t', p, p + 4))
+    res = []
+    for a in sorted(refs):
+        nn, rf = refs[a]
+        x = ok_decode(r, a, nn)
+        if not x or len(x) < 64:
+            continue
+        res.append([a, len(x), nn, 'prok', {'n': len(x), 'refs': tuple(rf)}])
+    out = []
+    end = -1
+    for e in res:
+        if e[0] < end:
+            continue
+        out.append(e)
+        end = e[0] + e[2]
+    return out
+
+
+class OkFmt(Fmt):
+    """The Terminator: адреса й довжина блоку — у таблиці рівнів чи в коді; блок можна переносити."""
+    WARN_BIGGER = True
+
+    def pointers(self, app, e):
+        return [x[1] for x in e[4]['refs']]
+
+    def dialog_pointers(self, dlg):
+        return self.pointers(dlg.app, dlg.entry)
+
+    def pack_for(self, rom, e, data):
+        x = ok_decode(bytes(rom), e[0], e[2])
+        if x == bytes(data):
+            return bytes(rom[e[0]:e[0] + e[2]])
+        return pack(data, 'prok', e[4])
+
+    def repoint(self, app, entry, target, ptrs):
+        k = 0
+        for x in entry[4]['refs']:
+            if x[1] in ptrs:
+                struct.pack_into('>I', app.rom, x[1], target)
+                k += 1
+        return k
+
+    def update_tables(self, app, entry, blob, data_len):
+        for x in entry[4]['refs']:
+            struct.pack_into('>I', app.rom, x[2], len(blob))
+
+    def reprobe(self, app, e):
+        x = e[4]['refs'][0]
+        nn = struct.unpack('>I', bytes(app.rom[x[2]:x[2] + 4]))[0]
+        d = ok_decode(app.rom, e[0], nn)
+        if d is None or len(d) != e[4]['n']:
+            return None
+        return [e[0], e[1], nn, 'prok', e[4]]
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        nn = end - target
+        d = ok_decode(app.rom, target, nn)
+        return [[target, entry[1], nn, 'prok', entry[4]]] if d is not None and len(d) == entry[4]['n'] else []
+
+
 def detect(rom, platform):
     if platform == 'snes':
         return rom.find(_PRLZ_SIG, 0, min(len(rom), 0x40000)) >= 0 or bytes(rom).find(_SG_DEC, 0, 0x20200) >= 0
     if platform != 'md':
         return False
     r = bytes(rom[:min(len(rom), 0x100000)])
-    return bool(_MK2_LOOP_RE.search(r[:0x80000]) or _FIRE_SIG.search(r))
+    return bool(_MK2_LOOP_RE.search(r[:0x80000]) or _FIRE_SIG.search(r)) or bytes(rom).find(_OK_SIG) >= 0
 
 
 def scan_tables(rom, platform):
     if platform == 'snes':
         return sgate_scan(rom)
-    return (mk2_scan(rom) + fire_scan(rom)) if platform == 'md' else []
+    return (mk2_scan(rom) + fire_scan(rom) + ok_scan(rom)) if platform == 'md' else []
 
 
 def scan_full(rom, platform, opt):
@@ -1668,6 +1873,9 @@ def unpack(rom, e):
         return prlz_unpack(rom, e)
     if e[3] == 'fire':
         return fire_unpack(rom, e)
+    if e[3] == 'prok':
+        d = ok_decode(bytes(rom), e[0], e[2])
+        return (d, e[2]) if d is not None else None
     return mk2_decompress(rom, e[0])
 
 
@@ -1681,6 +1889,11 @@ def pack(data, kind, meta):
         return prlz_pack(data, meta)
     if kind == 'fire':
         return fire_pack(data, meta)
+    if kind == 'prok':
+        nn = (meta or {}).get('n')
+        if nn is not None and len(data) != nn:
+            raise ValueError('Розмір має бути рівно %d байтів.' % nn)
+        return ok_encode(data)
     if not _ENG:
         raise ValueError('Спершу відкрийте ROM Mortal Kombat II.')
     eng = next(iter(_ENG.values()))
@@ -1688,7 +1901,7 @@ def pack(data, kind, meta):
 
 
 def probe_block(rom, off, kind, max_size, strict):
-    if kind == 'prsg':
+    if kind in ('prsg', 'prok'):
         return None
     if kind == 'prlz':
         r = prlz_decode(rom, off, max(max_size, 0x20000))
@@ -1700,4 +1913,4 @@ def probe_block(rom, off, kind, max_size, strict):
     return (len(r[0]), r[1]) if r else None
 
 
-BEHAVIORS = {'mk2arc': MK2Fmt, 'prlz': ProbeSnesFmt, 'fire': FireFmt, 'prsg': ProbeSGFmt}
+BEHAVIORS = {'mk2arc': MK2Fmt, 'prlz': ProbeSnesFmt, 'fire': FireFmt, 'prsg': ProbeSGFmt, 'prok': OkFmt}

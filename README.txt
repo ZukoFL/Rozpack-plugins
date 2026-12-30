@@ -326,6 +326,8 @@
   probe.py         Probe, архіви спрайтів (Mortal Kombat II, MD), Probe LZ (Alien 3, SNES),
                    пакувальник «FIRE» (Alien 3, MD: тайли й карти з описів рівнів і коду; The Simpsons: Bart vs. the
                    Space Mutants, MD — 8 блоків графіки рівнів, лише на місці)
+                   LZSS Окумури The Terminator (MD): 24 блоки (тайли й карти рівнів, заставки) з таблиці рівнів і коду —
+                   можна переносити, Rozpack перепише адресу й довжину
                    LZ з гамма-кодами Stargate (SNES): 177 блоків; гра читає їх ланцюжком, тож заміна лише на
                    місці й рівно тієї ж довжини (Rozpack підганяє стиснення); розмір даних лишається
   sculptured.py    Sculptured Software: RLC і Eclipse (Doom, SNES / Super FX); Eclipse у Mortal Kombat II,
