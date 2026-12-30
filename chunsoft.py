@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Плагін Rozpack. Chunsoft: Fuurai no Shiren GB (Game Boy), Dragon Quest I & II (SNES).
+"""Плагін Rozpack. Chunsoft: Fuurai no Shiren GB (Game Boy), Dragon Quest I & II і Dragon Quest V (SNES).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
@@ -9,7 +9,8 @@ NAME = 'Chunsoft'
 PLATFORMS = ('gb', 'snes')
 ORDER = 80
 FORMATS = {'chsr': 'Chunsoft: набір графіки (шматки по 64 байти, Fuurai no Shiren GB)',
-           'chdq': 'Chunsoft: LZSS Dragon Quest I & II (SNES)'}
+           'chdq': 'Chunsoft: LZSS Dragon Quest I & II (SNES)',
+           'chd5': 'Chunsoft: RLE у два проходи (Dragon Quest V, SNES)'}
 
 
 # =====================================================================
@@ -1050,11 +1051,183 @@ class DQFmt(Fmt):
         return dq_pack(data)
 
 
+# =====================================================================
+#  Dragon Quest V (SNES). Графіку розпаковує «DMA RLE» з банку $1F ($1F:D28B/D2DB/D39F): керуючий байт
+#  c: 00–7E — c+1 байтів як є (DMA з ROM); 7F — продовження з початку наступного банку; 80 — кінець;
+#  81–FF — наступний байт (c & 7F)+1 разів. Ресурс — ДВА проходи поспіль однакової довжини: спершу молодші
+#  байти слів ($2118), потім старші ($2119); Rozpack показує їх переплетеними (звичайні тайли SNES).
+#  Ресурси лежать ланцюжками впритул один за одним; адреси гра бере з коду глибоко в різних місцях, тож
+#  ланцюжки починаються з відомих (перевірених у грі) початків і йдуть уперед, поки пари проходів
+#  сходяться. Лише заміна на місці.
+# =====================================================================
+_D5_SIG = bytes.fromhex('8d71438609b2093024c97ff0431a8d7543c22029ff')
+_D5_ANCHORS = (0x18829, 0x18951, 0x2026e, 0x21287, 0x21302, 0x60000, 0x63689, 0x6a404, 0x72484,
+               0x7276b, 0x72da1, 0x736c6, 0x78085, 0x7d97b, 0x7ded5, 0x7e13c, 0x7e41f, 0x1596c0)
+
+
+def d5_pass(r, p, maxout=0x8000):
+    """Один прохід: (дані, кінець) або None."""
+    n = len(r)
+    out = bytearray()
+    while True:
+        if p >= n:
+            return None
+        c = r[p]
+        if c == 0x80:
+            return bytes(out), p + 1
+        if c == 0x7f:
+            p = (p // 0x8000 + 1) * 0x8000
+            continue
+        if c < 0x80:
+            k = c + 1
+            if p + 1 + k > min(n, (p // 0x8000 + 1) * 0x8000):
+                return None
+            out += r[p + 1:p + 1 + k]
+            p += 1 + k
+        else:
+            if p + 2 > n:
+                return None
+            out += bytes([r[p + 1]]) * ((c & 0x7f) + 1)
+            p += 2
+        if len(out) > maxout:
+            return None
+
+
+def d5_pair(r, p):
+    a = d5_pass(r, p)
+    if not a or len(a[0]) < 16:
+        return None
+    b = d5_pass(r, a[1])
+    if not b or len(b[0]) != len(a[0]):
+        return None
+    return bytes(x for pr in zip(a[0], b[0]) for x in pr), b[1] - p
+
+
+def d5_scan(rom):
+    r = bytes(rom)
+    if r.find(_D5_SIG) < 0 or r[0x7fc0:0x7fcc] != b'DRAGONQUEST5':
+        return []
+    seen = {}
+    for a in _D5_ANCHORS:
+        p = a
+        while p not in seen:
+            x = d5_pair(r, p)
+            if not x:
+                break
+            seen[p] = (len(x[0]), x[1])
+            p += x[1]
+    res = []
+    end = -1
+    for p in sorted(seen):
+        if p < end:
+            continue
+        res.append([p, seen[p][0], seen[p][1], 'chd5', {}])
+        end = p + seen[p][1]
+    return res
+
+
+def _d5_cmds(d):
+    """Оптимальний розбір одного проходу: [('l', байти) | ('r', байт, n)]."""
+    n = len(d)
+    INF = 1 << 30
+    cost = [INF] * (n + 1)
+    cost[n] = 0
+    how = [None] * n
+    for i in range(n - 1, -1, -1):
+        rl = 1
+        while i + rl < n and d[i + rl] == d[i] and rl < 128:
+            rl += 1
+        best, h = INF, None
+        for k in range(2, rl + 1):
+            v = 2 + cost[i + k]
+            if v < best:
+                best, h = v, ('r', k)
+        for k in range(1, min(127, n - i) + 1):
+            v = 1 + k + cost[i + k]
+            if v < best:
+                best, h = v, ('l', k)
+        cost[i] = best
+        how[i] = h
+    out = []
+    i = 0
+    while i < n:
+        t, k = how[i]
+        out.append(('l', d[i:i + k]) if t == 'l' else ('r', d[i], k))
+        i += k
+    return out
+
+
+def d5_layout(p, passes, limit):
+    """Розкладає проходи з адреси p (з переходами 7F через межу банку). -> {адреса: байти} або None."""
+    w = {}
+    for d in passes:
+        for cmd in _d5_cmds(d) + [('e',)]:
+            while True:
+                be = (p // 0x8000 + 1) * 0x8000
+                need = 1 if cmd[0] == 'e' else (2 if cmd[0] == 'r' else 1 + len(cmd[1]))
+                if p + need <= be - (0 if cmd[0] == 'e' else 1) or (cmd[0] == 'e' and p + 1 <= be):
+                    break
+                if cmd[0] == 'l' and be - 1 - p >= 2:
+                    k = be - 1 - p - 1           # частина літералу до межі банку, далі 7F
+                    w[p] = bytes((k - 1,)) + bytes(cmd[1][:k])
+                    p += 1 + k
+                    cmd = ('l', cmd[1][k:])
+                    continue
+                w[p] = b'\x7f'
+                p = be
+                if p >= limit:
+                    return None
+            if cmd[0] == 'e':
+                b = b'\x80'
+            elif cmd[0] == 'r':
+                b = bytes((0x80 | (cmd[2] - 1), cmd[1]))
+            else:
+                b = bytes((len(cmd[1]) - 1,)) + bytes(cmd[1])
+            w[p] = b
+            p += len(b)
+            if p > limit:
+                return None
+    return w
+
+
+class D5Fmt(Fmt):
+    """Dragon Quest V: два проходи RLE, лише заміна на місці."""
+    WARN_BIGGER = True
+
+    def in_place(self, dlg):
+        return True
+
+    def in_place_why(self, dlg):
+        return 'адреси ресурсів гра бере з коду, тож ресурс замінюється лише на місці'
+
+    def in_place_err(self, dlg):
+        return 'адреси ресурсів гра бере з коду, тож ресурс можна лише замінити на місці.'
+
+    def pack_for(self, rom, e, data):
+        return d5_pack_at(e[0], data, e[0] + e[2])
+
+
+def d5_pack_at(p, data, limit):
+    if len(data) % 2:
+        raise ValueError('розмір даних має бути парним (слова відеопам\'яті)')
+    w = d5_layout(p, [bytes(data[0::2]), bytes(data[1::2])], limit)
+    if w is None:
+        # не вмістилося — повертаємо послідовне кодування (Rozpack скаже, що більше за оригінал)
+        w = d5_layout(p, [bytes(data[0::2]), bytes(data[1::2])], 1 << 30)
+    lo = min(w)
+    hi = max(k + len(v) for k, v in w.items())
+    out = bytearray(b'\xff' * (hi - lo))
+    for k, v in w.items():
+        out[k - lo:k - lo + len(v)] = v
+    return bytes(out)
+
+
 def detect(rom, platform):
     if platform == 'gb':
         return bool(_SIG.search(bytes(rom[:0x4000])))
     if platform == 'snes':
-        return bytes(rom).find(_DQ_SIG) >= 0
+        r = bytes(rom)
+        return r.find(_DQ_SIG) >= 0 or r.find(_D5_SIG) >= 0
     return False
 
 
@@ -1062,13 +1235,16 @@ def scan_tables(rom, platform):
     if platform == 'gb':
         return chs_scan(rom)
     if platform == 'snes':
-        return dq_scan(rom)
+        return dq_scan(rom) + d5_scan(rom)
     return []
 
 
 def probe_block(rom, off, kind, max_size, strict):
     if kind == 'chdq':
         return dq_check(rom, off)
+    if kind == 'chd5':
+        x = d5_pair(bytes(rom), off)
+        return (len(x[0]), x[1]) if x else None
     if kind != 'chsr':
         return None
     for x in chs_records(rom).values():
@@ -1080,13 +1256,17 @@ def probe_block(rom, off, kind, max_size, strict):
 def unpack(rom, e):
     if entry_fmt(e) == 'chdq':
         return dq_decode(bytes(rom), e[0])
+    if entry_fmt(e) == 'chd5':
+        return d5_pair(bytes(rom), e[0])
     return chs_unpack(rom, e)
 
 
 def pack(data, kind, meta):
     if kind == 'chdq':
         return dq_pack(data)
+    if kind == 'chd5':
+        raise ValueError('ресурс Dragon Quest V пакується лише вставкою на місце')
     raise ValueError('набір Shiren перебудовується лише вставкою в ROM')
 
 
-BEHAVIORS = {'chsr': ChunsoftFmt, 'chdq': DQFmt}
+BEHAVIORS = {'chsr': ChunsoftFmt, 'chdq': DQFmt, 'chd5': D5Fmt}
