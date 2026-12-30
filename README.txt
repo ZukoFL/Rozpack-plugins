@@ -407,6 +407,8 @@
                    блоків; можна переносити)
   factor5.py       Factor 5: LZ з копіями від початку виводу (Contra: The Alien Wars, Animaniacs, GB);
                    Super Turrican 2 (SNES): LZ «PH» і LZ з розміром (лише на місці, рівно тієї ж довжини)
+                   Super Turrican (SNES): LZ «PH» — 105 блоків (графіка рівнів, спрайти, заставки, а також код і дані),
+                   теж лише на місці й рівно тієї ж довжини
                    Mega Turrican (MD): LZ «PH» — 21 блок графіки (заставки, рівні), блоки можна переносити
                    (на парну адресу)
   banpresto.py     Banpresto (SNES): The Great Battle IV — LZSS з кільцем 2 КБ (90 блоків графіки: заставки, рівні,

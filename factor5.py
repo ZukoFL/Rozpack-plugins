@@ -6,7 +6,7 @@ Super Turrican 2, SNES; Mega Turrican, Mega Drive).
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Factor 5 (Contra: The Alien Wars, Animaniacs, Super Turrican 2, Mega Turrican)'
+NAME = 'Factor 5 (Contra: The Alien Wars, Animaniacs, Super Turrican, Super Turrican 2, Mega Turrican)'
 PLATFORMS = ('gb', 'snes', 'md')
 ORDER = 85
 FORMATS = {'f5lz': 'Factor 5 LZ', 'f5ph': 'Factor 5 LZ «PH» (Super Turrican 2)', 'f5sz': 'Factor 5 LZ (Super Turrican 2)',
@@ -268,8 +268,10 @@ class F5Fmt(Fmt):
 #  Таблиця ресурсів [lo hi][банк − база] (LDA табл,X / STA $20 / LDA табл+2,X / ADC #база / STA $22).
 #  Ресурси лежать поспіль (частину гра читає одразу за попереднім), тож заміна — лише на місці й рівно
 #  тієї самої довжини (стискач доповнює потік, дрібнячи команди).
+#  Super Turrican (SNES): той самий «PH» (розпаковувач $80:DDAC; дані без 'PH' гра копіює як є) —
+#  беремо блоки за заголовком 'PH', теж лише на місці.
 # =====================================================================
-_ST_SIG = _re.compile(rb'\xc2\x20\xa5\x28\xc9\x50\x48\xd0', _re.S)
+_ST_SIG = _re.compile(rb'\xc2\x20\xa5\x28\xc9\x50\x48\xd0|\xc2\x20\xc9\x50\x48\x86\x5a\xd0\x02\x84\x5a', _re.S)
 _ST_TAB = _re.compile(rb'\xbf(..)(.)\x85\x20\xe2\x20\xbf(..)\2\x18\x69(.)\x85\x22', _re.S)
 
 
