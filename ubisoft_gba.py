@@ -9,7 +9,8 @@ API = 1
 NAME = 'Ubisoft GBA: Prince of Persia SoT, TMNT (2007), Batman: Rise of Sin Tzu, Rayman: Raving Rabbids, Open Season'
 PLATFORMS = ('gba',)
 ORDER = 80
-FORMATS = {'ubhl': 'Ubisoft GBA: Huffman 4 біти поверх LZ77 (лише заміна на місці)',
+FORMATS = {'ubrn': 'Ubisoft GBA: RNC ProPack 2 без заголовка (Rayman Raving Rabbids)',
+           'ubhl': 'Ubisoft GBA: Huffman 4 біти поверх LZ77 (лише заміна на місці)',
            'ublz': 'Ubisoft GBA: LZ77 без вказівника (лише заміна на місці)',
            'ublr': 'Rayman: Raving Rabbids: LZSS у таблиці ресурсів',
            'ubos': 'Open Season: LZ77 у ресурсі спрайтів (номер ресурсу замість вказівника)'}
@@ -607,6 +608,264 @@ class OSFmt(Fmt):
         return [e]
 
 
+# =====================================================================
+#  Rayman Raving Rabbids: лого, заставки й частина фонів — потоки RNC ProPack метод 2 без заголовка
+#  (розпаковувач у ROM на $08002B60 / $08002EF4 — у пам'ять / у VRAM півсловами). Адреси —
+#  32-бітні вказівники в таблицях ресурсів. Беремо потоки, які розпаковуються до кінцевої позначки,
+#  дають графіку (кратно 32 байтам), справді стиснені й на які є вказівник поза іншими даними.
+# =====================================================================
+_RN_SIG = bytes.fromhex('000050e10150d0e40550b5e0055095e0890000ea0150d0e4055085e0035095e02534a0e1013013e2300000ea')
+
+
+def rn_dec(src, p0, maxout=0x40000, scan=False):
+    p = p0
+    out = bytearray()
+    st = [0, 0]
+
+    def getbit():
+        nonlocal p
+        if st[1] == 0:
+            st[0] = src[p]
+            p += 1
+            st[1] = 8
+        st[1] -= 1
+        return (st[0] >> st[1]) & 1
+
+    def rb():
+        nonlocal p
+        v = src[p]
+        p += 1
+        return v
+
+    def offhi():
+        if getbit() == 0:
+            return 0
+        ef = getbit()
+        if getbit():
+            ef = ((ef << 1) | getbit()) | 4
+            if getbit():
+                return ef
+            return (ef << 1) | getbit()
+        if ef != 0:
+            return ef
+        return 2 | getbit()
+    try:
+        getbit()
+        getbit()
+        while True:
+            while getbit() == 0:
+                out.append(rb())
+                if scan and p - p0 > 4096 and len(out) < (p - p0) * 1.15:
+                    return None
+            cnt = 2
+            hi = 0
+            if getbit() == 0:
+                cnt = (cnt << 1) | getbit()
+                if getbit():
+                    cnt = ((cnt - 1) << 1) | getbit()
+                    if cnt == 9:
+                        k = 0
+                        for _ in range(4):
+                            k = (k << 1) | getbit()
+                        ln = (k + 3) * 4
+                        if p + ln > len(src):
+                            return None
+                        out += src[p:p + ln]
+                        p += ln
+                        continue
+                hi = offhi()
+            else:
+                if getbit() == 0:
+                    cnt = 2
+                    hi = 0
+                else:
+                    cnt = 3
+                    if getbit() == 0:
+                        hi = offhi()
+                    else:
+                        c = rb()
+                        if c == 0:
+                            if getbit():
+                                continue
+                            break
+                        cnt = c + 8
+                        hi = offhi()
+            d = (hi << 8 | rb()) + 1
+            s = len(out) - d
+            if s < 0:
+                return None
+            for k in range(cnt):
+                out.append(out[s + k])
+            if len(out) > maxout:
+                return None
+            if scan and p - p0 > 4096 and len(out) < (p - p0) * 1.15:
+                return None            # пошук: випадкові байти майже не «стискаються»
+    except IndexError:
+        return None
+    return bytes(out), p - p0
+
+
+def rn_scan(rom, others=()):
+    r = bytes(rom)
+    n = len(r)
+    import zlib
+    key = (n, zlib.crc32(r))
+    if _RN_CACHE.get('k') == key:
+        return [list(e[:4]) + [dict(e[4])] for e in _RN_CACHE['v']]
+    A = array('I')
+    A.frombytes(r[:n & ~3])
+    if sys.byteorder != 'little':
+        A.byteswap()
+    lo, hi = 0x8000000, 0x8000000 + n
+    refs = {}
+    for i, v in enumerate(A):
+        if lo <= v < hi:
+            o = v - lo
+            if r[o] < 0x40:
+                refs.setdefault(o, []).append(4 * i)
+    good = {}
+    for o in refs:                 # перші два біти потоку (прапорці RNC) — нулі: r[o] < 0x40
+        x = rn_dec(r, o, 0x20000, True)
+        if x and len(x[0]) >= 64 and len(x[0]) % 32 == 0 and x[1] <= len(x[0]) * 0.9:
+            good[o] = x
+    regions = [(o, o + x[1]) for o, x in good.items()] + list(others)
+    res = []
+    end = -1
+    for o in sorted(good):
+        x = good[o]
+        rr = [q for q in refs[o] if not any(a <= q < b for a, b in regions)]
+        if not rr or o < end or any(o < b and a < o + x[1] for a, b in others):
+            continue
+        res.append([o, len(x[0]), x[1], 'ubrn', {'refs': tuple(rr)}])
+        end = o + x[1]
+    _RN_CACHE['k'] = key
+    _RN_CACHE['v'] = res
+    return [list(e[:4]) + [dict(e[4])] for e in res]
+
+
+_RN_CACHE = {}
+
+
+# Щільніший пакувальник RNC 2 (з core_design.py)
+def _rn_hib(hi):
+    if hi==0: return [0]
+    if hi==1: return [1,1,0]
+    if hi in (2,3): return [1,0,0,hi&1]
+    if hi<8: v=hi-4; return [1,v>>1,1,v&1,1]
+    v=(hi>>1)&3; return [1,v>>1,1,v&1,0,hi&1]
+def _rn_lb(n):
+    if n==2: return [1,0]
+    if n==3: return [1,1,0]
+    if n in (4,5): return [0,n&1,0]
+    if n in (6,7): return [0,0,1,n&1]
+    if n==8: return [0,1,1,0]
+    return None
+def rn_pack(data,cand=96):
+    data=bytes(data);n=len(data)
+    heads={};segs=[None]*n
+    for i in range(n-1):
+        key=data[i:i+2];lst=heads.setdefault(key,[])
+        sg=[];kmax=1;lim=min(255,n-i)   # лічильник копіювання у грі 8-бітний
+        for j in reversed(lst[-cand:]):
+            if i-j>0x1000: break
+            k=2
+            while k<lim and data[j+k]==data[i+k]: k+=1
+            if k>kmax: sg.append((k,i-j));kmax=k
+            if k==lim: break
+        segs[i]=sg;lst.append(i)
+    INF=1<<40;cost=[INF]*(n+1);how=[None]*(n+1);cost[0]=0
+    for i in range(n):
+        c0=cost[i]
+        if c0>=INF: continue
+        if c0+9<cost[i+1]: cost[i+1]=c0+9;how[i+1]=('l',i,1)
+        for k in range(12,min(72,n-i)+1,4):
+            c=c0+9+8*k
+            if c<cost[i+k]: cost[i+k]=c;how[i+k]=('b',i,k)
+        lo=2
+        for k,d in segs[i] or ():
+            hb=len(_rn_hib((d-1)>>8))
+            for L in range(lo,k+1):
+                if L==2:
+                    if d>256: continue
+                    c=11
+                else:
+                    lb=_rn_lb(L);c=(12 if lb is None else 1+len(lb))+hb+8
+                if c0+c<cost[i+L]: cost[i+L]=c0+c;how[i+L]=('m',i,L,d)
+            lo=k+1
+    ops=[];i=n
+    while i>0: h=how[i];ops.append(h);i=h[1]
+    ops.reverse()
+    out=bytearray();slot=[None,0]
+    def bit(b):
+        if slot[0] is None or slot[1]==8: slot[0]=len(out);slot[1]=0;out.append(0)
+        if b: out[slot[0]]|=0x80>>slot[1]
+        slot[1]+=1
+    bit(0);bit(0)
+    for op in ops:
+        if op[0]=='l': bit(0);out.append(data[op[1]])
+        elif op[0]=='b':
+            k=op[2];v=k//4-3
+            for b in (1,0,1,1,1): bit(b)
+            for s in (3,2,1,0): bit((v>>s)&1)
+            out+=data[op[1]:op[1]+k]
+        else:
+            _,i,L,d=op;v=d-1;hi=v>>8
+            bit(1)
+            if L==2: bit(1);bit(0);out.append(v&0xFF);continue
+            lb=_rn_lb(L)
+            if lb is None: bit(1);bit(1);bit(1);out.append(L-8)
+            else:
+                for b in lb: bit(b)
+            for b in _rn_hib(hi): bit(b)
+            out.append(v&0xFF)
+    for b in (1,1,1,1): bit(b)
+    out.append(0);bit(0)
+    return bytes(out)
+
+
+
+
+
+
+class RNFmt(Fmt):
+    """Потік RNC без заголовка; адреса — 32-бітні вказівники."""
+    WARN_BIGGER = True
+
+    def pointers(self, app, e):
+        return list((e[4] or {}).get('refs', ()))
+
+    def dialog_pointers(self, dlg):
+        return self.pointers(dlg.app, dlg.entry)
+
+    def pack_for(self, rom, e, data):
+        x = rn_dec(bytes(rom), e[0])
+        if x and x[0] == bytes(data):
+            return bytes(rom[e[0]:e[0] + x[1]])
+        return rn_pack(data)
+
+    def repoint(self, app, entry, target, ptrs):
+        k = 0
+        for q in (entry[4] or {}).get('refs', ()):
+            if q in ptrs:
+                struct.pack_into('<I', app.rom, q, 0x8000000 + target)
+                k += 1
+        return k
+
+    def reprobe(self, app, e):
+        x = rn_dec(bytes(app.rom), e[0])
+        return [e[0], len(x[0]), x[1], 'ubrn', e[4]] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        x = rn_dec(bytes(app.rom), target)
+        if not x:
+            return []
+        m = dict(entry[4] or {})
+        m['refs'] = tuple(ptrs) if ptrs else (m.get('refs', ()) if target == entry[0] else ())
+        return [[target, len(x[0]), x[1], 'ubrn', m]]
+
+
 def detect(rom, platform):
     return platform == 'gba' and (bytes(rom[0xAC:0xB0]) in _OS_CODES or bytes(rom[0xA0:0xAC]) in _UB_TITLES or bytes(rom[0xAC:0xB0]) in _RR_CODES or
                                   (bytes(rom[0xAC:0xB0]) in _UB_CODES and bytes(rom[0xA0:0xA4]) == b'TMNT') or
@@ -615,7 +874,10 @@ def detect(rom, platform):
 
 def scan_tables(rom, platform):
     if platform == 'gba' and bytes(rom[0xAC:0xB0]) in _RR_CODES:
-        return rr_scan(rom)
+        a = rr_scan(rom)
+        if bytes(rom).find(_RN_SIG) >= 0:
+            a = a + rn_scan(rom, [(e[0], e[0] + e[2]) for e in a])
+        return a
     if platform == 'gba' and bytes(rom[0xAC:0xB0]) in _OS_CODES:
         return os_scan(rom)
     return ub_scan(rom) if detect(rom, platform) else []
@@ -626,6 +888,8 @@ def scan_full(rom, platform, opt):
 
 
 def unpack(rom, e):
+    if e[3] == 'ubrn':
+        return rn_dec(bytes(rom), e[0])
     if e[3] == 'ubos':
         return os_unpack(rom, e)
     if e[3] == 'ublr':
@@ -656,6 +920,8 @@ def pack(data, kind, meta):
         raise ValueError('Розмір має бути рівно %d байтів: його задає гра.' % n)
     if kind == 'ublr':
         return _RR_MAGIC + rr_enc(data)
+    if kind == 'ubrn':
+        return rn_pack(data)
     if kind == 'ubos':
         z = compress(data, True)        # гра розпаковує прямо у VRAM (SWI 12): без повторів із відстані 1
         z = z + bytes(-len(z) % 4)
@@ -666,6 +932,9 @@ def pack(data, kind, meta):
 
 
 def probe_block(rom, off, kind, max_size, strict):
+    if kind == 'ubrn':
+        x = rn_dec(bytes(rom), off)
+        return (len(x[0]), x[1]) if x else None
     if kind in ('ublr', 'ubos'):
         return None
     if kind == 'ubhl':
@@ -675,4 +944,4 @@ def probe_block(rom, off, kind, max_size, strict):
     return (b[0], b[1]) if b and b[2] == 'lz77' else None
 
 
-BEHAVIORS = {'ubhl': UBFmt, 'ublz': UBFmt, 'ublr': RRFmt, 'ubos': OSFmt}
+BEHAVIORS = {'ubrn': RNFmt, 'ubhl': UBFmt, 'ublz': UBFmt, 'ublr': RRFmt, 'ubos': OSFmt}
