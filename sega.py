@@ -9,7 +9,7 @@ Phantasy Star II (тайли з масками), Evander Holyfield's 'Real Deal'
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Sega (Comix Zone, Sonic the Hedgehog 2, Sonic Compilation, Sonic Crackers, Streets of Rage, Golden Axe II, Shinobi III, Batman Returns, Ghouls\'n Ghosts, Home Alone 2, Ristar, Phantasy Star II, Evander Holyfield\'s Boxing)'
+NAME = 'Sega (Comix Zone, Sonic the Hedgehog 2, Sonic Compilation, Sonic Crackers, Streets of Rage, Golden Axe II, Shinobi III, Batman Returns, Ghouls\'n Ghosts, Home Alone 2, Ristar, Phantasy Star II, Evander Holyfield\'s Boxing, TaleSpin)'
 PLATFORMS = ('md',)
 ORDER = 62
 FORMATS = {'czl': 'Sega LZSS (тайли)', 'czm': 'Sega LZSS (карта)', 'czb': 'Sega, словник',
@@ -19,7 +19,8 @@ FORMATS = {'czl': 'Sega LZSS (тайли)', 'czm': 'Sega LZSS (карта)', 'cz
            'kosp': 'Kosinski з байтами-описувачами (Ristar)', 'h2rw': 'Home Alone 2: рядки тайлів', 'h2sp': 'Home Alone 2: кадри спрайтів',
            'shp': 'Shinobi III LZ (Sonic Crackers, блок)', 'shc': 'Shinobi III LZ (Sonic Crackers, запис списку)',
            'ps2t': 'Phantasy Star II: тайли з масками',
-           'ehsp': "Evander Holyfield: набір спрайтів (словник половинок тайлів)"}
+           'ehsp': "Evander Holyfield: набір спрайтів (словник половинок тайлів)",
+           'tssp': 'TaleSpin: splay-дерево Джонса'}
 
 
 # =====================================================================
@@ -3296,6 +3297,121 @@ def _br_extra(rom, br):
     return out
 
 
+# =====================================================================
+#  TaleSpin (MD): «splay-дерево» Джонса (розпаковувач $2AE4; дерево на 257 символів, 256 = кінець;
+#  біти від старшого; після кожного символу дерево напів-розвертається). Записи [слово $0010][u32 потік]
+#  [слово адреса VRAM] (таблиця завантажень $354C2…); метод $10 = цей кодек. Однакові дані кодуються
+#  однаково (кодек без вибору), тож незмінені блоки дають ті самі байти. Блоки можна переносити.
+# =====================================================================
+def _ts_init():
+    left=[0]*256; right=[0]*256; up=[0]*513
+    for n in range(256): left[n]=2*n+1; right[n]=2*n+2
+    for j in range(1,513): up[j]=(j-1)//2
+    return left,right,up
+def _ts_splay(left,right,up,a):
+    while True:
+        c=up[a]
+        if c!=0:
+            d=up[c]; b=left[d]
+            if c==b: b=right[d]; right[d]=a
+            else: left[d]=a
+            if a==left[c]: left[c]=b
+            else: right[c]=b
+            up[a]=d; up[b]=c; a=d
+        else: a=c
+        if a==0: break
+def ts_sp_dec(r,o,maxout=0x20000):
+    left,right,up=_ts_init()
+    p=o; bit=8; cur=0; out=bytearray()
+    while True:
+        a=0
+        while a<256:
+            if bit==8:
+                if p>=len(r): return None
+                cur=r[p]; p+=1; bit=0
+            b=(cur>>(7-bit))&1; bit+=1
+            a=right[a] if b else left[a]
+        s=a-256
+        if s==256: break
+        out.append(s)
+        if len(out)>maxout: return None
+        _ts_splay(left,right,up,a)
+    return bytes(out), p-o
+def ts_sp_enc(data):
+    left,right,up=_ts_init()
+    bits=[]
+    def code(s):
+        a=s+256; st=[]
+        while a!=0:
+            c=up[a]; st.append(1 if right[c]==a else 0); a=c
+        bits.extend(reversed(st))
+        _ts_splay(left,right,up,s+256)
+    for s in data: code(s)
+    a=512; st=[]
+    while a!=0:
+        c=up[a]; st.append(1 if right[c]==a else 0); a=c
+    bits.extend(reversed(st))
+    bits+=[0]*((-len(bits))%8)
+    return bytes(int(''.join(map(str,bits[i:i+8])),2) for i in range(0,len(bits),8))
+
+
+_TS_SIG = bytes.fromhex('207cfffff700227cfffff900303cfe02')
+
+
+def ts_scan(rom):
+    r = bytes(rom)
+    if r.find(_TS_SIG) < 0:
+        return []
+    recs = {}
+    for i in range(0, len(r) - 8, 2):
+        if r[i] != 0 or r[i + 1] != 0x10:
+            continue
+        a = struct.unpack_from('>I', r, i + 2)[0]
+        if not 0x200 <= a < len(r) or struct.unpack_from('>H', r, i + 6)[0] & 0x1F:
+            continue
+        if a in recs:
+            recs[a].append(i + 2)
+            continue
+        x = ts_sp_dec(r, a, 0x10000)
+        if x and len(x[0]) >= 32 and len(x[0]) % 32 == 0 and x[1] < len(x[0]):
+            recs[a] = [i + 2]
+    out = []
+    last = -1
+    for a in sorted(recs):
+        x = ts_sp_dec(r, a, 0x10000)
+        if a < last:
+            continue
+        out.append([a, len(x[0]), x[1], 'tssp', {'refs': tuple(recs[a])}])
+        last = a + x[1]
+    return out
+
+
+class TSSpFmt(BatmanReturnsFmt):
+    """TaleSpin: потоки можна переносити (u32 у записах завантаження)."""
+
+    def in_place(self, dlg):
+        return False
+
+    def pointers(self, app, e):
+        return list(e[4]['refs'])
+
+    def pack_for(self, rom, e, data):
+        x = ts_sp_dec(bytes(rom), e[0], 0x10000)
+        if x and x[0] == bytes(data):
+            return bytes(rom[e[0]:e[0] + e[2]])
+        return ts_sp_enc(bytes(data))
+
+    def reprobe(self, app, e):
+        x = ts_sp_dec(bytes(app.rom), e[0], 0x10000)
+        return [e[0], len(x[0]), x[1], 'tssp', e[4]] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        x = ts_sp_dec(bytes(app.rom), target, 0x10000)
+        return [[target, len(x[0]), x[1], 'tssp', entry[4]]] if x else []
+
+
 def scan_tables(rom, platform):
     if platform != 'md':
         return []
@@ -3309,11 +3425,14 @@ def scan_tables(rom, platform):
             if 0 < a[0] + a[2] - c[0] <= 2:
                 a[2] = c[0] - a[0]       # останнє слово потоку brlz — перше слово наступного блоку
     return (cz_scan(rom) + s2_scan(rom) + ga_scan(rom) + sh_scan(rom) + br + eh + nemw_scan(rom) + h2_scan(rom)
+            + ts_scan(rom)
             + kosp_scan(rom) + ps2_scan(rom))
 
 
 def unpack(rom, e):
     f = e[3]
+    if f == 'tssp':
+        return ts_sp_dec(bytes(rom), e[0], 0x10000)
     if f == 'czl':
         return czl_decompress(rom, e[0])
     if f == 'czm':
@@ -3344,6 +3463,8 @@ def unpack(rom, e):
 
 
 def pack(data, kind, meta):
+    if kind == 'tssp':
+        return ts_sp_enc(bytes(data))
     if kind == 'czl':
         return czl_compress(data)
     if kind == 'czm' and isinstance(meta, (bytes, bytearray)):
@@ -3407,4 +3528,4 @@ def probe_block(rom, off, kind, max_size, strict):
 BEHAVIORS = {'czl': ComixChainFmt, 'czm': ComixChainFmt, 'czb': ComixDictFmt,
              'kosw': KosTabFmt, 'nemw': KosTabFmt, 'garl': GaRleFmt, 'shr': ShinobiFmt, 'sht': ShinobiFmt, 'shl': ShinobiFmt,
              'brlz': BatmanReturnsFmt, 'shp': CrackersFmt, 'shc': CrackersFmt, 'h2rw': H2Fmt, 'h2sp': H2Fmt, 'kosp': MDGameBigFmt,
-             'ps2t': PS2Fmt, 'ehsp': EHFmt}
+             'ps2t': PS2Fmt, 'ehsp': EHFmt, 'tssp': TSSpFmt}
