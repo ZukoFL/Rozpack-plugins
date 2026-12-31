@@ -1,11 +1,13 @@
 """Плагін Rozpack. Konami (GBA): LZ77 із вкладеним заголовком (Castlevania: Aria of Sorrow);
 арти карт Yu-Gi-Oh! Ultimate Masters: WCT 2006 (6 біт на піксель).
 
+Також TMNT (GBA) — колишній tmnt_gba.py.
+
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Konami GBA: Castlevania (Aria of Sorrow, Circle of the Moon), Yu-Gi-Oh! WCT 2006'
+NAME = 'Konami GBA: Castlevania (Aria of Sorrow, Circle of the Moon), Yu-Gi-Oh! WCT 2006, TMNT'
 PLATFORMS = ('gba',)
 ORDER = 80
 FORMATS = {'kglz': 'Konami GBA: LZ77 із вкладеним заголовком',
@@ -202,19 +204,19 @@ class YG6Fmt(Fmt):
         return yg6_pack(data)
 
 
-def detect(rom, platform):
+def _kon_detect(rom, platform):
     return platform == 'gba'
 
 
-def scan_tables(rom, platform):
+def _kon_scan_tables(rom, platform):
     return kg_scan(rom) + yg6_scan(rom) if platform == 'gba' else []
 
 
-def scan_full(rom, platform, opt):
+def _kon_scan_full(rom, platform, opt):
     return []
 
 
-def unpack(rom, e):
+def _kon_unpack(rom, e):
     if entry_fmt(e) == 'kyg6':
         return yg6_unpack(bytes(rom), e[0])
     x = _lz10(rom, e[0])
@@ -223,7 +225,7 @@ def unpack(rom, e):
     return x[0][4:], x[1]
 
 
-def pack(data, kind, meta):
+def _kon_pack(data, kind, meta):
     if kind == 'kyg6':
         return yg6_pack(bytes(data))
     data = bytes(data)
@@ -233,7 +235,7 @@ def pack(data, kind, meta):
     return compress(bytes((0, n & 0xFF, n >> 8 & 0xFF, n >> 16)) + data, True)
 
 
-def probe_block(rom, off, kind, max_size, strict):
+def _kon_probe_block(rom, off, kind, max_size, strict):
     if kind == 'kyg6':
         return (6400, 4800) if off + 4800 <= len(rom) else None
     x = _lz10(rom, off)
@@ -243,3 +245,157 @@ def probe_block(rom, off, kind, max_size, strict):
 
 
 BEHAVIORS = {'kglz': KGFmt, 'kyg6': YG6Fmt}
+
+
+# =====================================================================
+#  TMNT (GBA) (колишній tmnt_gba.py)
+# =====================================================================
+# =====================================================================
+#  Тайли — звичайний LZ77 BIOS, Rozpack їх знаходить сам. Карти екранів (фони рівнів, меню)
+#  теж LZ77, але розпаковані дані мають заголовок [ширина 16][висота 16] і далі ширина×висота
+#  клітинок по 2 байти: 4 + 30×20×2 = 1204, 4 + 32×32×2 = 2052 тощо — розмір не кратний 32,
+#  і стандартний фільтр сканування їх відкидає. Плагін додає такі блоки, якщо на них є вказівник,
+#  вони чисто розпаковуються і розмір збігається із заголовком. Формат — звичайний 'lz77',
+#  тож вставка й перенесення працюють як для решти LZ77 (заголовок карти лишається в даних).
+# =====================================================================
+_TM_TITLES = (b'TMNT GBA    ',)
+
+
+def _tmnt_lz10(r, o, maxout=0x40000):
+    if o + 4 > len(r) or r[o] != 0x10:
+        return None
+    n = r[o + 1] | r[o + 2] << 8 | r[o + 3] << 16
+    if n < 8 or n > maxout:
+        return None
+    p = o + 4
+    out = bytearray()
+    try:
+        while len(out) < n:
+            f = r[p]
+            p += 1
+            for _ in range(8):
+                if len(out) >= n:
+                    break
+                if f & 0x80:
+                    b1, b2 = r[p], r[p + 1]
+                    p += 2
+                    d = ((b1 & 15) << 8 | b2) + 1
+                    if d > len(out):
+                        return None
+                    for _k in range((b1 >> 4) + 3):
+                        out.append(out[-d])
+                else:
+                    out.append(r[p])
+                    p += 1
+                f = (f << 1) & 0xFF
+    except IndexError:
+        return None
+    return bytes(out[:n]), p - o
+
+
+def tm_scan(rom):
+    r = bytes(rom)
+    n = len(r)
+    a = array('I')
+    a.frombytes(r[:n & ~3])
+    if sys.byteorder == 'big':
+        a.byteswap()
+    base = 0x08000000
+    offs = sorted({w - base for w in a if base <= w < base + n and not w & 3})
+    out = []
+    for o in offs:
+        if r[o] != 0x10:
+            continue
+        sz = r[o + 1] | r[o + 2] << 8 | r[o + 3] << 16
+        if sz % 32 == 0 or sz % 2 or sz < 68:
+            continue
+        x = _tmnt_lz10(r, o)
+        if not x:
+            continue
+        d = x[0]
+        w = d[0] | d[1] << 8
+        h = d[2] | d[3] << 8
+        if not (1 <= w <= 128 and 1 <= h <= 128 and 4 + w * h * 2 == len(d)):
+            continue
+        b = bios_probe(r, o, 0x40000, strict=False)
+        if not b or b[2] != 'lz77':
+            continue
+        out.append([o, b[0], b[1], 'lz77', None])
+    return out
+
+
+def _tmnt_detect(rom, platform):
+    return platform == 'gba' and bytes(rom[0xA0:0xAC]) in _TM_TITLES
+
+
+def _tmnt_scan_tables(rom, platform):
+    return tm_scan(rom) if _tmnt_detect(rom, platform) else []
+
+
+def _tmnt_scan_full(rom, platform, opt):
+    return []
+
+
+def _tmnt_unpack(rom, e):
+    return None
+
+
+def _tmnt_pack(data, kind, meta):
+    raise ValueError('Цей плагін не має власних форматів.')
+
+
+# ---- спільний вхід плагіна (TMNT (GBA) (колишній tmnt_gba.py) додано сюди) ----
+_TMNT_PLATFORMS = ('gba',)
+_TMNT_KINDS = set({})
+
+_TMNT_T_PLATFORMS = PLATFORMS
+PLATFORMS = tuple(dict.fromkeys(tuple(PLATFORMS) + tuple(_TMNT_PLATFORMS)))
+
+def detect(rom, platform):
+    return (platform in _TMNT_T_PLATFORMS and _kon_detect(rom, platform)) or (platform in _TMNT_PLATFORMS and _tmnt_detect(rom, platform))
+
+
+def scan_tables(rom, platform):
+    out = []
+    if platform in _TMNT_T_PLATFORMS and _kon_detect(rom, platform):
+        r = _kon_scan_tables(rom, platform)
+        out += r or []
+    if platform in _TMNT_PLATFORMS and _tmnt_detect(rom, platform):
+        r = _tmnt_scan_tables(rom, platform)
+        out += r or []
+    return out
+
+
+def scan_full(rom, platform, opt):
+    out = []
+    if platform in _TMNT_T_PLATFORMS and _kon_detect(rom, platform):
+        r = _kon_scan_full(rom, platform, opt)
+        if r is None:
+            return None
+        out += r or []
+    if platform in _TMNT_PLATFORMS and _tmnt_detect(rom, platform):
+        r = _tmnt_scan_full(rom, platform, opt)
+        if r is None:
+            return None
+        out += r or []
+    return out
+
+
+def unpack(rom, e):
+    if entry_fmt(e) in _TMNT_KINDS:
+        return _tmnt_unpack(rom, e)
+    return _kon_unpack(rom, e)
+
+
+def pack(data, kind, meta):
+    if kind in _TMNT_KINDS:
+        return _tmnt_pack(data, kind, meta)
+    return _kon_pack(data, kind, meta)
+
+
+def probe_block(rom, off, kind, max_size, strict):
+    return _kon_probe_block(rom, off, kind, max_size, strict)
+
+
+FORMATS = dict(FORMATS, **{})
+BEHAVIORS = dict(BEHAVIORS, **{})

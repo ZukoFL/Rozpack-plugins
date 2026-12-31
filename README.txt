@@ -32,6 +32,8 @@
                    вказівником можна переносити в межах 32-КБ банку
                    The King of Dragons (SNES): тайли, закодовані по площинах (186 блоків з таблиці ресурсів);
                    кількість тайлів лишається; блок можна переносити куди завгодно
+                   The Little Mermaid (GB, Capcom): RLE тайлів і карти екрана; адреси в коді без банку — лише заміна на місці (раніше little_mermaid.py — старий файл видаліть)
+                   TaleSpin (GB, Capcom): тайли з повтором байта «через один»; блоки лежать ланцюжками — лише заміна на місці (раніше talespin.py — старий файл видаліть)
   kemco.py         Kemco: LZSS ресурсів тайлів і карт (Batman Beyond: Return of the Joker, GBC);
                    LZSS і RLE тайлів, карт екранів і рівнів (Bugs Bunny Crazy Castle 3 і 4, GBC);
                    RLE екранів 20×18 (Bugs Bunny Crazy Castle II, GB);
@@ -44,14 +46,11 @@
                    (8 КБ на кадр, ширина 32 тайли). Кількість кадрів лишається; блок переноситься — зсув
                    у таблиці ресурсів переписується
   rtype_dx.py      R-Type DX (GBC): тайли з масками нульових байтів; кількість тайлів задана в коді — лише заміна на місці
-  spiderman_gb.py  The Amazing Spider-Man (GB): тайли з палітрою на пів тайла; заміна на місці, таблиця гри виправляється
   dracula_gb.py    Bram Stoker's Dracula (GB): LZ тайлів, карт рівнів і екранів; блоки з адресою й банком можна переносити
   irem.py          Hammerin' Harry: Ghost Building Company (GB): бітова різниця — тайли, карти екранів, буфери рівнів
                    зі скриптів завантаження; довший блок переноситься, на старому місці лишається виклик нового
-  little_mermaid.py The Little Mermaid (GB, Capcom): RLE тайлів і карти екрана; адреси в коді без банку — лише заміна на місці
   sf2_gb.py        Street Fighter II (GB): тайли й карти з масками нулів і XOR рядків; блоки з таблиці гри переносяться
                    в будь-який банк до $1F (гра не бачить ROM понад 512 КБ)
-  talespin.py      TaleSpin (GB, Capcom): тайли з повтором байта «через один»; блоки лежать ланцюжками — лише заміна на місці
   zen_gb.py        Zen: Intergalactic Ninja (GB, Konami): LZSS тайлів і карт (кільце 1 КБ); розмір і адреса — у коді й таблицях рівнів,
                    лише заміна на місці
   konami_gba.py    Castlevania GBA (Konami). Aria of Sorrow: LZ77 BIOS із вкладеним заголовком [00][розмір] — дані
@@ -60,11 +59,11 @@
                    Yu-Gi-Oh! Ultimate Masters: WCT 2006 (GBA): арти карт, запаковані по 6 біт на піксель — 2331 арт
                    80×80 (дивитися в режимі GBA 8bpp, ширина 10 тайлів, кольори 0–63; палітра арту — 128 байтів,
                    адресу показано в описі блока); лише заміна на місці, розмір завжди той самий
+                   Teenage Mutant Ninja Turtles (GBA, Konami 2003): LZ77-карти екранів із заголовком [ширина][висота]
+                   (розмір не кратний 32, напр. 1204, 1284, 2052) (раніше tmnt_gba.py — старий файл видаліть)
   ffta.py          Final Fantasy Tactics Advance (GBA, Square): LZ77 в архіві карт; LZSS Square (тайли полів бою —
                    на місці; портрети з набору ресурсів і блоки з вказівником — переносяться); архіви «41 37»
                    зі словником (меню); LZ77 спрайтів із заголовком [x][y][FD 7F]
-  ff6a.py          Final Fantasy VI Advance (GBA, Square): LZSS як у SNES-версії FF6 (таблиці зсувів і 3-байтових адрес,
-                   як у SNES; адреси в коді) і LZ77 ресурсів GBA-версії, які фільтр «кратні 32» відкидає
   minish_cap.py    The Legend of Zelda: The Minish Cap (GBA): LZ77 тайлсетів, карт кімнат і групової графіки,
                    заданий зсувами від баз даних гри в 12-байтових записах (переноситься: зсуви переписуються)
   fluid_studios.py Fluid Studios (GBA): Worms World Party — власне LZ гри (літерали, 2 байти з близької відстані,
@@ -88,8 +87,6 @@
                    спрайтів бійців), X-Men: Reign of Apocalypse (2054 блоки: фони, спрайти, інтерфейс),
                    Lara Croft Tomb Raider: The Prophecy (129 блоків: тайли рівнів, екрани), Gekido Advance (110 блоків:
                    фони рівнів, бійці, заставки); лише заміна на місці
-  tmnt_gba.py      Teenage Mutant Ninja Turtles (GBA, Konami 2003): LZ77-карти екранів із заголовком [ширина][висота]
-                   (розмір не кратний 32, напр. 1204, 1284, 2052)
   magic_pockets.py Magic Pockets (GBA; раніше baldurs_gate.py — старий файл видаліть).
                    Baldur's Gate: Dark Alliance: стиснення EZ00 (LZ із кодами Хаффмана) у файлах
                    файлової таблиці: екрани, зображення; блок можна переносити (зсув і розмір у таблиці переписуються)
@@ -115,8 +112,6 @@
                    Gyakuten Saiban 2–3: набори кадрів персонажів (RLE по 16 біт, 140 і 169 наборів, лише на місці)
   nfsu2.py         Need for Speed: Underground 2 (GBA): LZ77 із кільцем 0xFF у таблицях зображень (екрани,
                    спрайти, текстури); блок можна переносити (зсув у таблиці переписується)
-  pmd_gba.py       Pokémon Mystery Dungeon: Red Rescue Team (GBA): стиснення AT4PX (929 блоків); ROM має 32 МБ,
-                   тож перенесені блоки йдуть у прогалини з FF усередині ROM
   sfa3_gba.py      Street Fighter Alpha 3 (GBA, Capcom): стиснення LZNP (спрайти бійців, фони, інтерфейс)
   millionaire_jr.py Who Wants to Be a Millionaire Junior (GBA): LZ77 у банках зображень (зсуви від початку банку)
   gba_rle_over.py  F-Zero: Maximum Velocity (GBA): RLE BIOS, у якому остання серія довша за розмір у заголовку
@@ -129,11 +124,11 @@
                    Final Fantasy V Advance (частина графіки й даних поряд зі звичайним LZ77), Dragon Quest
                    Monsters: Caravan Heart (996 блоків: графіка, карти); LZ + Хаффман + дельта-фільтри;
                    блоки можна переносити
+                   Final Fantasy VI Advance (GBA, Square): LZSS як у SNES-версії FF6 (таблиці зсувів і 3-байтових адрес,
+                   як у SNES; адреси в коді) і LZ77 ресурсів GBA-версії, які фільтр «кратні 32» відкидає (раніше ff6a.py — старий файл видаліть)
   sabafs_gba.py    Mazes of Fate (GBA): файлова система SABAfs!! — файли *.blz (анімації чарів) і *.sfz (обличчя
                    в діалогах), стиснені LZ77 (624); файл можна переносити, зсув і розмір у каталозі
                    оновлюються, ім'я файлу видно в описі блоку
-  fire_emblem_gba.py Fire Emblem: The Sacred Stones і Fire Emblem (Blazing Sword) (GBA): LZ77 карт (розмір не кратний 32) і аркуші кадрів
-                   бойових анімацій (лише заміна на місці)
   mlss_gba.py      Mario & Luigi: Superstar Saga (GBA, AlphaDream): власне стиснення в архівах (лише заміна на
                    місці) і блоки з прямими вказівниками (можна переносити)
   max_payne_gba.py Max Payne (GBA): власне LZ (вікно 512 байтів) карт рівнів і даних рівнів (967 блоків);
@@ -202,6 +197,7 @@
                    словники будуються заново; ROM уже 4 МБ і без вільного місця, тож на практиці — заміна на місці
                    Killer Instinct (GB): 40 блоків (портрети, арени, заставки, рамка SGB); ресурси з таблиць можна
                    переносити (до 512 КБ), але ROM заповнений, тож на практиці — заміна на місці
+                   The Amazing Spider-Man (GB): тайли з палітрою на пів тайла; заміна на місці, таблиця гри виправляється (раніше spiderman_gb.py — старий файл видаліть)
   nintendo.py      Super Mario Kart, LZ2 Zelda: A Link to the Past, Nintendo RLE (Wario Land, Tetris DX), тайлсети Wario Land,
                    рівні Super Mario Land 2, LZSS Donkey Kong (GB, 1994), LZSS Game & Watch Gallery (GB), Game & Watch Gallery 2 і 3 (GBC)
   square.py        Chrono Trigger; Square LZSS (Final Fantasy III US / VI, Final Fantasy V); архіви Super Mario RPG
@@ -487,7 +483,7 @@
                    (у межах одного 32-КБ банку), Rozpack перепише банк і адресу в таблиці
   ballistic.py     Double Dragon (Mega Drive, Ballistic): PackBits по стовпцях — 18 блоків (фони рівнів, спрайти);
                    блоки за 32-бітними вказівниками можна переносити, розмір даних лишається тим самим
-  triace.py        tri-Ace: стиснення чипа S-DD1 у Star Ocean (SNES): спрайти, тайлсети, анімації тайлів
+  sdd1.py          Чип S-DD1 (раніше triace.py — старий файл видаліть): Star Ocean (SNES): спрайти, тайлсети, анімації тайлів
                    і Street Fighter Alpha 2 (SNES): графіка персонажів (записи DMA) і потоки з коду
   blizzard.py      Blizzard Entertainment: LZSS ресурсів Blackthorne, The Lost Vikings, Lost Vikings II, RoboCop vs The Terminator,
                    Pitfall: The Mayan Adventure, The Death and Return of Superman (SNES, 237 блоків; можна переносити);
@@ -579,6 +575,8 @@
   intsys.py        Intelligent Systems: LZ Pokémon Puzzle Challenge (GBC) — заставки, меню, вибір етапу, портрети,
                    поля й фони (302 блоки, тайли і карти); блоки з адресою в коді можна переносити (Rozpack перепише
                    адресу й банк), блоки з таблиць гри — лише на місці
+                   Fire Emblem: The Sacred Stones і Fire Emblem (Blazing Sword) (GBA): LZ77 карт (розмір не кратний 32) і аркуші кадрів
+                   бойових анімацій (лише заміна на місці) (раніше fire_emblem_gba.py — старий файл видаліть)
   twilight.py      Бітовий LZ (GB): Twilight — Alfred Chicken (заставки, меню, тайли й карти світів, 21 блок);
                    Ocean — Jurassic Park (заставки, титул, тайли рівнів, 62 блоки);
                    блоки з адресою в коді можна переносити (Rozpack перепише адресу й банк; у MBC1 — у межах 512 КБ),
@@ -664,6 +662,8 @@
                    лише заміна на місці;
                    Dragon Quest V (SNES): RLE у два проходи — 164 ресурси (лого, замки, села, кораблі, персонажі;
                    ланцюжки ресурсів від перевірених у грі початків), лише заміна на місці
+                   Pokémon Mystery Dungeon: Red Rescue Team (GBA): стиснення AT4PX (929 блоків); ROM має 32 МБ,
+                   тож перенесені блоки йдуть у прогалини з FF усередині ROM (раніше pmd_gba.py — старий файл видаліть)
 
 Тека шукається поруч із rozpack.exe (або rozpack.py). Інше місце можна задати змінною
 середовища ROZPACK_PLUGINS.

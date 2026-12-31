@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
-"""Плагін Rozpack. tri-Ace / Enix: стиснення S-DD1 у Star Ocean (SNES).
+"""Плагін Rozpack. Чип S-DD1 (SNES): стиснення графіки у Star Ocean (tri-Ace / Enix) і Street Fighter Alpha 2 (Capcom).
+Колишня назва файлу — triace.py.
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…

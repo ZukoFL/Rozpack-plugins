@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Плагін Rozpack. Capcom: Capcom LZ (Mega Man & Bass, Rockman & Forte), Capcom MMX (Mega Man X), Breath of Fire I/II,
-Capcom 8 (Aladdin SNES), Capcom FF3 (Final Fight 3), Final Fight 2, Demon's Crest, Super Street Fighter II і Knights of the Round (SNES), Capcom GB (Mega Man Xtreme), Zelda: Oracle of Seasons/Ages, Darkwing Duck (GB), Mega Man: The Wily Wars (MD).
+Capcom 8 (Aladdin SNES), Capcom FF3 (Final Fight 3), Final Fight 2, Demon's Crest, Super Street Fighter II і Knights of the Round (SNES), Capcom GB (Mega Man Xtreme), Zelda: Oracle of Seasons/Ages, Darkwing Duck (GB), Mega Man: The Wily Wars (MD),
+The Little Mermaid і TaleSpin (GB; колишні little_mermaid.py і talespin.py).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
@@ -4006,7 +4007,7 @@ class CapcomGTFmt(Fmt):
         return [[target, len(x[0]), x[1], 'gtgm', m]]
 
 
-def scan_full(rom, platform, opt):
+def _cap_scan_full(rom, platform, opt):
     if platform == 'snes':
         return cap8_scan(rom) + cff3_scan(rom)
     if platform == 'gb':
@@ -4932,7 +4933,7 @@ def bn_pack(data):
     return z + bytes(-len(z) % 4)
 
 
-def scan_tables(rom, platform):
+def _cap_scan_tables(rom, platform):
     if platform == 'snes':
         return mmx_scan(rom) + capsnes_scan(rom) + bofm_scan(rom) + bof2_scan(rom) + dc_scan(rom) + ff2_scan(rom) + wg_scan(rom) + sf_scan(rom) + kr_scan(rom) + bk_scan(rom) + kd_scan(rom) + gt_scan(rom)
     if platform == 'gb':
@@ -4944,7 +4945,7 @@ def scan_tables(rom, platform):
     return []
 
 
-def unpack(rom, e):
+def _cap_unpack(rom, e):
     f = e[3]
     if f == 'bnlz':
         p = probe(rom, e[0])
@@ -4994,7 +4995,7 @@ def unpack(rom, e):
     return None
 
 
-def pack(data, kind, meta):
+def _cap_pack(data, kind, meta):
     if kind == 'bnlz':
         return bn_pack(data)
     if kind == 'mmww':
@@ -5049,7 +5050,7 @@ def pack(data, kind, meta):
     raise ValueError(kind)
 
 
-def probe_block(rom, off, kind, max_size, strict):
+def _cap_probe_block(rom, off, kind, max_size, strict):
     if kind == 'bnlz':
         p = probe(rom, off)
         return (p[0], p[1]) if p else None
@@ -5069,3 +5070,505 @@ BEHAVIORS = {'capcom': CapcomTableFmt, 'mmx': CapcomTableFmt, 'bofm': CapcomBoFF
              'cap8': Capcom8Fmt, 'gbcap': CapcomGBFmt, 'oosz': CapcomOraFmt, 'dwrl': CapcomDWFmt,
              'cff3': CapcomFF3Fmt, 'dcbg': CapcomDCFmt, 'dcsp': CapcomDCFmt, 'cff2': CapcomFF2Fmt,
              'wglz': CapcomWGFmt, 'wgsz': CapcomWGFmt, 'wgtl': CapcomWGFmt, 'ssf2': CapcomSFFmt, 'krlz': CapcomKRFmt, 'sgng': CapcomSGFmt, 'mqgm': CapcomMQFmt, 'gtgm': CapcomGTFmt, 'kdpl': CapcomKDFmt, 'mmww': CapcomWWFmt, 'bnlz': CapcomBNFmt}
+
+
+# =====================================================================
+#  The Little Mermaid (GB) — RLE тайлів і карт (колишній little_mermaid.py)
+# =====================================================================
+# =====================================================================
+#  Потік: байт c; c < $80 — c байтів як є; c ≥ $80 — (c & $7F) повторів наступного байта (0 означає 256).
+#  Кінця немає: скільки байтів розпакувати, задає код (LD BC перед викликом розпаковувача).
+#  Адреса потоку — LD HL у коді або слово в таблиці рівнів; банк — LD A,bb / CALL перемикача банку
+#  перед викликом. Ті самі адреси трапляються в різних банках, тому — лише заміна на місці.
+# =====================================================================
+_LM_DEC = _re.compile(rb'\x7e\xcb\x7f\x28\x09\xcb\xbf\xcd..\x18\xf4\xc1\xc9\xc5\x47\x23\xf3\x7e\xcd', _re.S)
+_LM_BANK = bytes.fromhex('f3ea0021ea00c1fbc9')
+
+
+def lm_dec(r, p, n):
+    """(дані, кінець, перебіг) або None — потік має лежати в одному банку."""
+    out = bytearray()
+    lim = min(len(r), (p // 0x4000 + 1) * 0x4000)
+    while len(out) < n:
+        if p >= lim:
+            return None
+        c = r[p]
+        p += 1
+        k = (c & 0x7F) or 256
+        if c & 0x80:
+            if p >= lim:
+                return None
+            out += bytes((r[p],)) * k
+            p += 1
+        else:
+            if p + k > lim:
+                return None
+            out += r[p:p + k]
+            p += k
+    return bytes(out[:n]), p, len(out) - n
+
+
+def lm_enc(data):
+    d = bytes(data)
+    N = len(d)
+    INF = 1 << 60
+    run = [1] * (N + 1)
+    for i in range(N - 2, -1, -1):
+        run[i] = run[i + 1] + 1 if d[i] == d[i + 1] else 1
+    cost = [INF] * (N + 1)
+    how = [None] * (N + 1)
+    cost[N] = 0
+    for i in range(N - 1, -1, -1):
+        best, h = INF, None
+        rl = min(run[i], 127)
+        if rl >= 2:
+            for L in range(2, rl + 1):
+                v = 2 + cost[i + L]
+                if v < best:
+                    best, h = v, ('r', L)
+        for L in range(1, min(127, N - i) + 1):
+            v = 1 + L + cost[i + L]
+            if v < best:
+                best, h = v, ('l', L)
+        cost[i], how[i] = best, h
+    out = bytearray()
+    i = 0
+    while i < N:
+        t, L = how[i]
+        if t == 'r':
+            out += bytes((0x80 | L, d[i]))
+        else:
+            out.append(L)
+            out += d[i:i + L]
+        i += L
+    return bytes(out)
+
+
+def lm_scan(rom):
+    r = bytes(rom)
+    m = _LM_DEC.search(r, 0, 0x4000)
+    bsw = r.find(_LM_BANK, 0, 0x4000)
+    if not m or bsw < 0:
+        return []
+    dec = m.start()
+    nb = len(r) // 0x4000
+    call = _re.compile(rb'[\xcd\xc3]' + _re.escape(bytes((dec & 0xFF, dec >> 8))))
+    bset = _re.compile(rb'\x3e(.)[\xcd\xc3]' + _re.escape(bytes((bsw & 0xFF, bsw >> 8))), _re.S)
+    found = {}
+    for mc in call.finditer(r):
+        s = mc.start()
+        w0 = max(0, s - 48)
+        w = r[w0:s]
+        hl = None
+        for mm in _re.finditer(rb'\x21(..)', w, _re.S):
+            hl = (mm.start(), mm.group(1)[0] | mm.group(1)[1] << 8, w0 + mm.start() + 1)
+        for mm in _re.finditer(rb'\xfa(..)\x6f\xfa(..)\x67', w, _re.S):
+            a = mm.group(1)[0] | mm.group(1)[1] << 8
+            a2 = mm.group(2)[0] | mm.group(2)[1] << 8
+            if a2 == a + 1 and a < 0x4000 and (hl is None or mm.start() > hl[0]):
+                hl = (mm.start(), r[a] | r[a + 1] << 8, a)
+        bc = None
+        for mm in _re.finditer(rb'\x01(..)', w, _re.S):
+            if hl is None or mm.start() > hl[0] - 6:
+                bc = mm.group(1)[0] | mm.group(1)[1] << 8
+        if hl is None or bc is None or not 0x4000 <= hl[1] < 0x8000 or not 0 < bc <= 0x2000:
+            continue
+        a = hl[1]
+        if s >= 0x4000:
+            bk = s // 0x4000
+        else:
+            bk = None
+            for mm in bset.finditer(r, max(0, s - 600), s):
+                bk = mm.group(1)[0]
+        cand = []
+        if bk is not None and 0 < bk < nb:
+            o = bk * 0x4000 + (a & 0x3FFF)
+            x = lm_dec(r, o, bc)
+            if x and x[2] <= 2:
+                cand = [(o, x)]
+        if not cand:
+            for b in range(1, nb):
+                o = b * 0x4000 + (a & 0x3FFF)
+                x = lm_dec(r, o, bc)
+                if x and x[2] == 0:
+                    cand.append((o, x))
+            if len(cand) != 1:
+                continue
+        o, x = cand[0]
+        old = found.get(o)
+        if old and old[0] != bc:
+            if bc < old[0]:
+                continue
+        found[o] = (bc, x[1] - o)
+    out = []
+    last = -1
+    for o in sorted(found):
+        n, cl = found[o]
+        if o < last:
+            continue
+        out.append([o, n, cl, 'lmrl', {'n': n}])
+        last = o + cl
+    return out
+
+
+class LMFmt(Fmt):
+    WARN_BIGGER = True
+
+    def in_place(self, dlg):
+        return True
+
+    def in_place_why(self, dlg):
+        return 'адреса записана в коді без номера банку (та сама адреса — в різних банках)'
+
+    def go_check(self, dlg, tgt, blob):
+        if len(blob) > dlg.entry[2]:
+            return ('Не поміщається', 'Стиснені дані на %d байт довші за оригінал, а перенести блок не можна.'
+                    % (len(blob) - dlg.entry[2]))
+        return None
+
+    def reprobe(self, app, e):
+        x = lm_dec(app.rom, e[0], e[1])
+        return [e[0], e[1], x[1] - e[0], e[3], e[4]] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        return []
+
+
+def _lm_detect(rom, platform):
+    r = bytes(rom)
+    return platform == 'gb' and bool(_LM_DEC.search(r, 0, 0x4000)) and r.find(_LM_BANK, 0, 0x4000) >= 0
+
+
+def _lm_scan_tables(rom, platform):
+    return lm_scan(rom) if platform == 'gb' else []
+
+
+def _lm_scan_full(rom, platform, opt):
+    return []
+
+
+def _lm_unpack(rom, e):
+    n = (e[4] or {}).get('n', e[1])
+    x = lm_dec(rom, e[0], n)
+    return (x[0], x[1] - e[0]) if x else None
+
+
+def _lm_pack(data, kind, meta):
+    data = bytes(data)
+    n = (meta or {}).get('n')
+    if n is not None and len(data) != n:
+        raise ValueError('Розмір має бути рівно %d байтів: його задає код гри.' % n)
+    return lm_enc(data)
+
+
+def _lm_probe_block(rom, off, kind, max_size, strict):
+    return None
+
+
+# ---- спільний вхід плагіна (The Little Mermaid (GB) додано сюди) ----
+_LM_PLATFORMS = ('gb',)
+_LM_KINDS = set({'lmrl': 'Capcom RLE (The Little Mermaid, GB)'})
+
+_LM_T_PLATFORMS = PLATFORMS
+PLATFORMS = tuple(dict.fromkeys(tuple(PLATFORMS) + tuple(_LM_PLATFORMS)))
+
+def _cap2_detect(rom, platform):
+    return (platform in _LM_T_PLATFORMS and True) or (platform in _LM_PLATFORMS and _lm_detect(rom, platform))
+
+
+def _cap2_scan_tables(rom, platform):
+    out = []
+    if platform in _LM_T_PLATFORMS and True:
+        r = _cap_scan_tables(rom, platform)
+        out += r or []
+    if platform in _LM_PLATFORMS and _lm_detect(rom, platform):
+        r = _lm_scan_tables(rom, platform)
+        out += r or []
+    return out
+
+
+def _cap2_scan_full(rom, platform, opt):
+    out = []
+    if platform in _LM_T_PLATFORMS and True:
+        r = _cap_scan_full(rom, platform, opt)
+        if r is None:
+            return None
+        out += r or []
+    if platform in _LM_PLATFORMS and _lm_detect(rom, platform):
+        r = _lm_scan_full(rom, platform, opt)
+        if r is None:
+            return None
+        out += r or []
+    return out
+
+
+def _cap2_unpack(rom, e):
+    if entry_fmt(e) in _LM_KINDS:
+        return _lm_unpack(rom, e)
+    return _cap_unpack(rom, e)
+
+
+def _cap2_pack(data, kind, meta):
+    if kind in _LM_KINDS:
+        return _lm_pack(data, kind, meta)
+    return _cap_pack(data, kind, meta)
+
+
+def _cap2_probe_block(rom, off, kind, max_size, strict):
+    if kind in _LM_KINDS:
+        return _lm_probe_block(rom, off, kind, max_size, strict)
+    return _cap_probe_block(rom, off, kind, max_size, strict)
+
+
+FORMATS = dict(FORMATS, **{'lmrl': 'Capcom RLE (The Little Mermaid, GB)'})
+BEHAVIORS = dict(BEHAVIORS, **{'lmrl': LMFmt})
+
+
+# =====================================================================
+#  TaleSpin (GB) — повтор байта через один (колишній talespin.py)
+# =====================================================================
+# =====================================================================
+#  Блок: [розмір lo hi] + групи: байт прапорців (від старшого біта) і до 8 байтів;
+#  біт 1 — байт із потоку, 0 — той самий байт, що два байти тому (на початку — нулі).
+#  Блоки лежать у банках ланцюжками один за одним; адреси — у коді (LD HL / LD A,банк / CALL)
+#  і в описах світів. Тому — лише заміна на місці.
+# =====================================================================
+_TS_DEC = bytes.fromhex('afeaffc0ea00c1cb38cb19cb38cb19cb38cb19c52a4f0608cb1130032a1803faffc012')
+
+
+def ts_dec(r, o):
+    """(дані, кінець) або None."""
+    if o + 2 > len(r):
+        return None
+    n = r[o] | r[o + 1] << 8
+    if n == 0 or n % 8:
+        return None
+    p = o + 2
+    lim = min(len(r), (o // 0x4000 + 1) * 0x4000)
+    out = bytearray(2)
+    for _ in range(n // 8):
+        if p >= lim:
+            return None
+        f = r[p]
+        p += 1
+        for _k in range(8):
+            if f & 0x80:
+                if p >= lim:
+                    return None
+                out.append(r[p])
+                p += 1
+            else:
+                out.append(out[-2])
+            f = (f << 1) & 0xFF
+    return bytes(out[2:]), p
+
+
+def ts_enc(data):
+    d = bytes(data)
+    if not d or len(d) % 8 or len(d) > 0xFFF8:
+        raise ValueError('Розмір даних має бути кратним 8 байтам.')
+    out = bytearray((len(d) & 0xFF, len(d) >> 8))
+    prev = bytearray(2) + d
+    for g in range(0, len(d), 8):
+        f = 0
+        lit = bytearray()
+        for k in range(8):
+            i = g + k
+            f <<= 1
+            if d[i] != prev[i]:
+                f |= 1
+                lit.append(d[i])
+        out.append(f)
+        out += lit
+    return bytes(out)
+
+
+def _ok(r, o):
+    if o + 2 > len(r):
+        return None
+    n = r[o] | r[o + 1] << 8
+    if n % 16 or not 16 <= n <= 0x2000:
+        return None
+    return ts_dec(r, o)
+
+
+def ts_scan(rom):
+    r = bytes(rom)
+    dp = r.find(_TS_DEC, 0, 0x4000)
+    if dp < 0:
+        return []
+    # точка входу: LD A,(банк) / PUSH AF / ... — шукаємо CALL на «вхід з банком у A»
+    ent = None
+    for m in _re.finditer(rb'\x4f\xfa(..)\xf5\x79\xea\1\xcd..\xf1\xea\1\xc9', r[:0x4000], _re.S):
+        ent = m.start()
+    if ent is None:
+        return []
+    nb = len(r) // 0x4000
+    seeds = set()
+    call = _re.compile(rb'\x3e(.)\xcd' + _re.escape(bytes((ent & 0xFF, ent >> 8))), _re.S)
+    var_banks = []
+    for m in call.finditer(r):
+        s = m.start()
+        bk = m.group(1)[0]
+        w = r[max(0, s - 10):s]
+        for mm in _re.finditer(rb'\x21(..)', w, _re.S):
+            a = mm.group(1)[0] | mm.group(1)[1] << 8
+            if 0x4000 <= a < 0x8000 and 0 < bk < nb:
+                seeds.add(bk * 0x4000 + (a & 0x3FFF))
+        if _re.search(rb'\x2a\x66\x6f\x11..$', w, _re.S):
+            var_banks.append(bk)
+    # описи світів: таблиця адрес (LD HL,таблиця / ADD HL,DE / LD A,(HL+) / LD H,(HL) / LD L,A),
+    # у кожному описі за зсувом 5 — адреса тайлів світу
+    for m in _re.finditer(rb'\x21(..)\x19\x2a\x66\x6f', r, _re.S):
+        t = m.group(1)[0] | m.group(1)[1] << 8
+        if t >= 0x4000:
+            continue
+        for i in range(16):
+            w = r[t + 2 * i] | r[t + 2 * i + 1] << 8
+            if not 0x150 <= w < 0x3FF0:
+                break
+            a = r[w + 5] | r[w + 6] << 8
+            if 0x4000 <= a < 0x8000:
+                for bk in var_banks:
+                    o = bk * 0x4000 + (a & 0x3FFF)
+                    if _ok(r, o):
+                        seeds.add(o)
+    blocks = {}
+
+    def chain(o):
+        c = []
+        while True:
+            x = _ok(r, o)
+            if not x:
+                break
+            c.append((o, x))
+            o = x[1]
+        return c
+
+    for s in seeds:
+        for o, x in chain(s):
+            blocks[o] = x
+    for b in range(1, nb):
+        c = chain(b * 0x4000)
+        if any(o in seeds for o, _ in c):
+            for o, x in c:
+                blocks[o] = x
+    out = []
+    last = -1
+    for o in sorted(blocks):
+        x = blocks[o]
+        if o < last:
+            continue
+        out.append([o, len(x[0]), x[1] - o, 'tsp2', {'n': len(x[0])}])
+        last = x[1]
+    return out
+
+
+class TSFmt(Fmt):
+    WARN_BIGGER = True
+
+    def in_place(self, dlg):
+        return True
+
+    def in_place_why(self, dlg):
+        return 'блоки лежать ланцюжком, а адреси записані в коді й описах світів'
+
+    def go_check(self, dlg, tgt, blob):
+        if len(blob) > dlg.entry[2]:
+            return ('Не поміщається', 'Стиснені дані на %d байт довші за оригінал, а перенести блок не можна.'
+                    % (len(blob) - dlg.entry[2]))
+        return None
+
+    def reprobe(self, app, e):
+        x = ts_dec(app.rom, e[0])
+        return [e[0], len(x[0]), x[1] - e[0], e[3], e[4]] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        return []
+
+
+def _tsg_detect(rom, platform):
+    return platform == 'gb' and bytes(rom).find(_TS_DEC, 0, 0x4000) >= 0
+
+
+def _tsg_scan_tables(rom, platform):
+    return ts_scan(rom) if platform == 'gb' else []
+
+
+def _tsg_scan_full(rom, platform, opt):
+    return []
+
+
+def _tsg_unpack(rom, e):
+    return ts_dec(rom, e[0])
+
+
+def _tsg_pack(data, kind, meta):
+    data = bytes(data)
+    n = (meta or {}).get('n')
+    if n is not None and len(data) != n:
+        raise ValueError('Розмір має бути рівно %d байтів: його задає гра.' % n)
+    return ts_enc(data)
+
+
+def _tsg_probe_block(rom, off, kind, max_size, strict):
+    return None
+
+
+# ---- спільний вхід плагіна (TaleSpin (GB) додано сюди) ----
+_TSG_PLATFORMS = ('gb',)
+_TSG_KINDS = set({'tsp2': 'Capcom TaleSpin: повтор байта через один (тайли)'})
+
+_TSG_T_PLATFORMS = PLATFORMS
+PLATFORMS = tuple(dict.fromkeys(tuple(PLATFORMS) + tuple(_TSG_PLATFORMS)))
+
+def detect(rom, platform):
+    return (platform in _TSG_T_PLATFORMS and _cap2_detect(rom, platform)) or (platform in _TSG_PLATFORMS and _tsg_detect(rom, platform))
+
+
+def scan_tables(rom, platform):
+    out = []
+    if platform in _TSG_T_PLATFORMS and _cap2_detect(rom, platform):
+        r = _cap2_scan_tables(rom, platform)
+        out += r or []
+    if platform in _TSG_PLATFORMS and _tsg_detect(rom, platform):
+        r = _tsg_scan_tables(rom, platform)
+        out += r or []
+    return out
+
+
+def scan_full(rom, platform, opt):
+    out = []
+    if platform in _TSG_T_PLATFORMS and _cap2_detect(rom, platform):
+        r = _cap2_scan_full(rom, platform, opt)
+        if r is None:
+            return None
+        out += r or []
+    if platform in _TSG_PLATFORMS and _tsg_detect(rom, platform):
+        r = _tsg_scan_full(rom, platform, opt)
+        if r is None:
+            return None
+        out += r or []
+    return out
+
+
+def unpack(rom, e):
+    if entry_fmt(e) in _TSG_KINDS:
+        return _tsg_unpack(rom, e)
+    return _cap2_unpack(rom, e)
+
+
+def pack(data, kind, meta):
+    if kind in _TSG_KINDS:
+        return _tsg_pack(data, kind, meta)
+    return _cap2_pack(data, kind, meta)
+
+
+def probe_block(rom, off, kind, max_size, strict):
+    if kind in _TSG_KINDS:
+        return _tsg_probe_block(rom, off, kind, max_size, strict)
+    return _cap2_probe_block(rom, off, kind, max_size, strict)
+
+
+FORMATS = dict(FORMATS, **{'tsp2': 'Capcom TaleSpin: повтор байта через один (тайли)'})
+BEHAVIORS = dict(BEHAVIORS, **{'tsp2': TSFmt})
