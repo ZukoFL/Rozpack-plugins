@@ -9,7 +9,7 @@ Phantasy Star II (тайли з масками), Evander Holyfield's 'Real Deal'
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Sega (Comix Zone, Sonic the Hedgehog 2, Sonic Compilation, Sonic Crackers, Streets of Rage, Golden Axe II, Shinobi III, Batman Returns, Ghouls\'n Ghosts, Home Alone 2, Ristar, Phantasy Star II, Evander Holyfield\'s Boxing, TaleSpin)'
+NAME = 'Sega (Comix Zone, Sonic the Hedgehog 2, Sonic Compilation, Sonic Crackers, Streets of Rage, Golden Axe II, Shinobi III, Batman Returns, Ghouls\'n Ghosts, Home Alone 2, Ristar, Phantasy Star II, Evander Holyfield\'s Boxing, TaleSpin, Garfield: Caught in the Act)'
 PLATFORMS = ('md',)
 ORDER = 62
 FORMATS = {'czl': 'Sega LZSS (тайли)', 'czm': 'Sega LZSS (карта)', 'czb': 'Sega, словник',
@@ -20,7 +20,8 @@ FORMATS = {'czl': 'Sega LZSS (тайли)', 'czm': 'Sega LZSS (карта)', 'cz
            'shp': 'Shinobi III LZ (Sonic Crackers, блок)', 'shc': 'Shinobi III LZ (Sonic Crackers, запис списку)',
            'ps2t': 'Phantasy Star II: тайли з масками',
            'ehsp': "Evander Holyfield: набір спрайтів (словник половинок тайлів)",
-           'tssp': 'TaleSpin: splay-дерево Джонса'}
+           'tssp': 'TaleSpin: splay-дерево Джонса',
+           'gfsp': 'Garfield: бітовий потік довгих слів', 'gfdw': 'Garfield: словник слів'}
 
 
 # =====================================================================
@@ -3412,6 +3413,609 @@ class TSSpFmt(BatmanReturnsFmt):
         return [[target, len(x[0]), x[1], 'tssp', entry[4]]] if x else []
 
 
+
+# =====================================================================
+#  Garfield: Caught in the Act (MD). Таблиця ресурсів [слово метод][u32 потік][слово розмір] (знаходиться
+#  за кодом movea.l #таблиця,a2 / asl.w #3,d0 / lea (a2,d0.w),a2 …). Два кодеки графіки:
+#   метод $1C — бітовий потік довгих слів (розпаковувач $7C40): 4 набори кодів, повтори попередніх слів,
+#     зсуви на піксель, копії з VRAM, рядки через «перенеси наперед» (MTF) — пише одразу у VDP;
+#   метод $14 — словник слів (розпаковувач $7242, у фоні по шматках): [n словника][n літералів][словник]
+#     [літерали][байти-команди; $FF — кінець]; команди — розгорнуті послідовності «нуль / слово словника /
+#     літерал / наступне слово словника».
+#  Обидва — лише графіка у VRAM; карти рівнів (метод $20 у RAM) сюди не входять. Блоки можна переносити.
+# =====================================================================
+_GF_M = 0xFFFFFFFF
+_GF_OPT=(bytes(range(16)),bytes([0,1,2,3,4,5,6,7,8,16,17,11,12,13,14,15]),
+      bytes([0,1,2,3,19,5,6,7,8,9,10,11,12,21,14,20]),bytes([18,1,2,3,4,5,6,7,8,9,10,11,19,13,14,15]))
+class _GfBr:
+    def __init__(s,r,o): s.r=r; s.p=o; s.cur=0; s.n=0; s.used=0
+    def bits(s,k):
+        v=0
+        for _ in range(k):
+            if s.n==0:
+                if s.p+4>len(s.r): raise ValueError('eof')
+                s.cur=int.from_bytes(s.r[s.p:s.p+4],'big'); s.p+=4; s.n=32
+            s.n-=1; s.used+=1; v=(v<<1)|((s.cur>>s.n)&1)
+        return v
+def _gf_sub(br,op,w5,w6,vr,low):
+    if op==0: return w6
+    if op==1: return w5
+    if op==2: return ((w5<<4)|(w5&15))&0xffff
+    if op==3: return (w5>>4)|(w5&0xf000)
+    if op==4: return br.bits(4)*0x1111
+    if op==5:
+        v=vr(br.bits(4)+3); return v&0xffff if low else v>>16
+    if op==6: return (w5&0xfff0)|br.bits(4)
+    if op==7: return (w5&0x0fff)|(br.bits(4)<<12)
+    if op==8: return ((w5<<4)|br.bits(4))&0xffff
+    if op==9: return (w5&0xff00)|br.bits(8)
+    if op==10: return (w5&0xff)|(br.bits(8)<<8)
+    if op==11: return ((w5<<4)&0xff00)|br.bits(8)
+    if op==12: return ((w5>>4)&0xff)|(br.bits(8)<<8)
+    if op==13:
+        n=br.bits(4); return (w5&0xf000)|(n<<8)|br.bits(8)
+    if op==14:
+        b=br.bits(8); return (b<<8)|(w5&15)|(br.bits(4)<<4)
+    b=br.bits(8); return (b<<8)|br.bits(8)
+def gf_dec(r,o,nbytes,limit=None):
+    """-> (bytes, stream length) or None"""
+    n=nbytes>>2
+    if n<=0: return None
+    try:
+        br=_GfBr(r,o); out=[]; d5=d6=0
+        mtf=list(range(16))
+        def put(v):
+            nonlocal d5,d6
+            d6=d5; d5=v&_GF_M; out.append(d5)
+        def vr(dist):
+            i=len(out)-dist
+            if i<0: raise ValueError('back')
+            return out[i]
+        tab=_GF_OPT[br.bits(4) & 3] if True else None
+        while len(out)<n:
+            h=tab[br.bits(4)]
+            if h==0:
+                for _ in range(br.bits(4)+1): put(0)
+            elif h==1: put(d5)
+            elif h==2: put(d6)
+            elif h==3: put(br.bits(4)*0x11111111)
+            elif h==4: put(br.bits(8)*0x01010101)
+            elif h==5: put((d5<<4)|br.bits(4))
+            elif h==6: put((d5>>4)|(br.bits(4)<<28))
+            elif h==7: put(vr(br.bits(4)+3))
+            elif h==8: put(vr(br.bits(8)+0x13))
+            elif h==11: put((d5>>4)|(d5&0xf0000000))
+            elif h==12: put(((d5<<4)&0xffffff00)|br.bits(8))
+            elif h in (13,21):
+                a,b=(5,2) if h==13 else (7,5)
+                if br.bits(1): dist=(1<<a)+1+br.bits(12)
+                else: dist=1+br.bits(a)
+                L=br.bits(b)+4
+                for _ in range(L): put(vr(dist))
+            elif h==14: put((br.bits(8)<<24)|(d5&0xffffff))
+            elif h==15:
+                v=vr(br.bits(4)+3); put((v<<4)|br.bits(4))
+            elif h==18:
+                if br.bits(1)==0:
+                    for _ in range(br.bits(3)+1): put(0)
+                else:
+                    k=br.bits(3)+1; v=br.bits(4)*0x11111111
+                    for _ in range(k): put(v)
+            elif h==19: put((d5<<4)|(d5&15))
+            elif h==20: put((d5&0xffffff00)|br.bits(8))
+            elif h in (9,10,16,17):
+                if h in (9,16): cnt=1
+                elif br.bits(1): cnt=br.bits(4)+6
+                else: cnt=br.bits(2)+2
+                for _ in range(cnt):
+                    if len(out)>=n: break
+                    if h in (9,10) and br.bits(1)==0:
+                        v=0
+                        for _ in range(8):
+                            k=0
+                            while br.bits(1)==0: k+=1
+                            if k>15: raise ValueError('mtf')
+                            x=mtf.pop(k); mtf.insert(0,x); v=(v<<4)|x
+                    else:
+                        hi=_gf_sub(br,br.bits(4),d5>>16,d6>>16,vr,False)
+                        lo=_gf_sub(br,br.bits(4),d5&0xffff,d6&0xffff,vr,True)
+                        v=(hi<<16)|lo
+                        if h in (9,10):
+                            for s in range(28,-1,-4):
+                                x=(v>>s)&15; mtf.remove(x); mtf.insert(0,x)
+                    put(v)
+            if limit and br.p-o>limit: return None
+        if len(out)>n: out=out[:n]  # decoder overruns too (VRAM)
+        return b''.join(x.to_bytes(4,'big') for x in out), (br.used+15)//16*2
+    except (ValueError,IndexError):
+        return None
+
+class _GfBw:
+    def __init__(s): s.v=0; s.n=0
+    def put(s,val,k): s.v=(s.v<<k)|(val&((1<<k)-1)); s.n+=k
+    def bytes(s):
+        k=(-s.n)%16; v=s.v<<k; n=s.n+k
+        return v.to_bytes(n//8,'big') if n else b''
+
+def _gf_subcost(t,w5,w6,dv):
+    """cheapest sub-op producing word t; dv(dist)->word or None. -> (bits, op, args)"""
+    if t==w6: return (4,0,())
+    if t==w5: return (4,1,())
+    if t==((w5<<4)|(w5&15))&0xffff: return (4,2,())
+    if t==(w5>>4)|(w5&0xf000): return (4,3,())
+    if t==(t&15)*0x1111: return (8,4,(t&15,))
+    for d in range(3,19):
+        if dv(d)==t: return (8,5,(d-3,))
+    if t&0xfff0==w5&0xfff0: return (8,6,(t&15,))
+    if t&0x0fff==w5&0x0fff: return (8,7,(t>>12,))
+    if t>>4==(w5&0xfff): return (8,8,(t&15,))
+    if t&0xff00==w5&0xff00: return (12,9,(t&255,))
+    if t&0xff==w5&0xff: return (12,10,(t>>8,))
+    if t&0xff00==(w5<<4)&0xff00: return (12,11,(t&255,))
+    if t&0xff==(w5>>4)&0xff: return (12,12,(t>>8,))
+    if t&0xf000==w5&0xf000: return (16,13,((t>>8)&15,t&255))
+    if t&0xf==w5&0xf: return (16,14,(t>>8,(t>>4)&15))
+    return (20,15,(t>>8,t&255))
+
+def _gf_subput(bw,op,args):
+    bw.put(op,4)
+    if op==5 or op in (4,6,7,8): bw.put(args[0],4)
+    elif op in (9,10,11,12): bw.put(args[0],8)
+    elif op==13: bw.put(args[0],4); bw.put(args[1],8)
+    elif op==14: bw.put(args[0],8); bw.put(args[1],4)
+    elif op==15: bw.put(args[0],8); bw.put(args[1],8)
+
+def _gf_enc_mode(data,mode):
+    n=len(data)//4
+    D=[int.from_bytes(data[i*4:i*4+4],'big') for i in range(n)]
+    tab=_GF_OPT[mode]; code={}
+    for nib,h in enumerate(tab): code.setdefault(h,nib)
+    hasm=9 in code
+    ops=[]; mtf=list(range(16)); heads={}; reg=0
+    i=0
+    while i<n:
+        while reg+4<=i:
+            heads.setdefault(tuple(D[reg:reg+4]),[]).append(reg); reg+=1
+        t=D[i]; d5=D[i-1] if i>=1 else 0; d6=D[i-2] if i>=2 else 0
+        best=[None]
+        def cand(cost,nl,tok):
+            b=best[0]
+            if b is None or cost*b[1]<b[0]*nl or (cost*b[1]==b[0]*nl and nl>b[1]): best[0]=(cost,nl,tok)
+        if t==0:
+            k=1
+            while i+k<n and D[i+k]==0 and k<16: k+=1
+            if 0 in code: cand(8,k,(0,[(k-1,4)]))
+            if 18 in code: cand(8,min(k,8),(18,[(0,1),(min(k,8)-1,3)]))
+        if 18 in code and t==(t&15)*0x11111111:
+            k=1
+            while i+k<n and D[i+k]==t and k<8: k+=1
+            cand(12,k,(18,[(1,1),(k-1,3),(t&15,4)]))
+        if i>=1 and t==d5 and 1 in code: cand(4,1,(1,[]))
+        if i>=2 and t==d6 and 2 in code: cand(4,1,(2,[]))
+        if t==(t&15)*0x11111111 and 3 in code: cand(8,1,(3,[(t&15,4)]))
+        if t==(t&255)*0x01010101 and 4 in code: cand(12,1,(4,[(t&255,8)]))
+        if (t>>4)==(d5&0x0fffffff) and 5 in code: cand(8,1,(5,[(t&15,4)]))
+        if (t&0x0fffffff)==(d5>>4) and 6 in code: cand(8,1,(6,[(t>>28,4)]))
+        if t==((d5>>4)|(d5&0xf0000000)) and 11 in code: cand(4,1,(11,[]))
+        if t==(((d5<<4)|(d5&15))&_GF_M) and 19 in code: cand(4,1,(19,[]))
+        if (t&0xffffff00)==((d5<<4)&0xffffff00) and 12 in code: cand(12,1,(12,[(t&255,8)]))
+        if (t&0xffffff)==(d5&0xffffff) and 14 in code: cand(12,1,(14,[(t>>24,8)]))
+        if (t&0xffffff00)==(d5&0xffffff00) and 20 in code: cand(12,1,(20,[(t&255,8)]))
+        if 7 in code:
+            for d in range(3,min(i,18)+1):
+                if D[i-d]==t: cand(8,1,(7,[(d-3,4)])); break
+        if 8 in code:
+            for d in range(19,min(i,274)+1):
+                if D[i-d]==t: cand(12,1,(8,[(d-19,8)])); break
+        if 15 in code:
+            for d in range(3,min(i,18)+1):
+                if (((D[i-d]<<4)&_GF_M)|(t&15))==t: cand(12,1,(15,[(d-3,4),(t&15,4)])); break
+        if i+4<=n and (13 in code or 21 in code):
+            bl=0; bd=0
+            for j in reversed(heads.get(tuple(D[i:i+4]),())):
+                d=i-j
+                if d>4224: break
+                L=4
+                while i+L<n and L<35 and D[i+L]==D[i+L-d]: L+=1
+                if L>bl: bl,bd=L,d
+                if L==35: break
+            for d in (1,2,3):
+                if i-d>=0:
+                    L=0
+                    while i+L<n and L<35 and D[i+L]==D[i+L-d]: L+=1
+                    if L>=4 and L>bl: bl,bd=L,d
+            if bl>=4:
+                for h,a,b in ((13,5,2),(21,7,5)):
+                    if h not in code: continue
+                    L=min(bl,(1<<b)+3); d=bd
+                    if d<=(1<<a): f=[(0,1),(d-1,a)]; c=5+a+b
+                    elif d<=(1<<a)+4096: f=[(1,1),(d-(1<<a)-1,12)]; c=17+b
+                    else: continue
+                    cand(c,L,(h,f+[(L-4,b)]))
+        def dvh(d): return (D[i-d]>>16) if i-d>=0 else None
+        def dvl(d): return (D[i-d]&0xffff) if i-d>=0 else None
+        hi=_gf_subcost(t>>16,d5>>16,d6>>16,dvh); lo=_gf_subcost(t&0xffff,d5&0xffff,d6&0xffff,dvl)
+        if hasm:
+            m=mtf[:]; c=0
+            for s in range(28,-1,-4):
+                x=(t>>s)&15; k=m.index(x); c+=k+1; m.pop(k); m.insert(0,x)
+            lit=('m',None,c+1) if c<=hi[0]+lo[0] else ('s',(hi,lo),hi[0]+lo[0]+1)
+        else:
+            lit=('s',(hi,lo),hi[0]+lo[0])
+        cand(4+lit[2]-(1 if hasm else 0)+ (1 if hasm else 0),1,('L',lit))
+        cost,nl,tok=best[0]
+        if tok[0]=='L' and hasm:
+            for s in range(28,-1,-4):
+                x=(t>>s)&15; mtf.remove(x); mtf.insert(0,x)
+        ops.append((tok,i,nl)); i+=nl
+    bw=_GfBw(); bw.put(mode,4)
+    blk=10 if hasm else 17; sng=9 if hasm else 16
+    mtf=list(range(16)); k=0
+    while k<len(ops):
+        tok,i,nl=ops[k]
+        if tok[0]!='L':
+            bw.put(code[tok[0]],4)
+            for v,b in tok[1]: bw.put(v,b)
+            k+=1; continue
+        j=k
+        while j<len(ops) and ops[j][0][0]=='L' and j-k<21: j+=1
+        cnt=j-k
+        if cnt>=2:
+            bw.put(code[blk],4)
+            if cnt>=6: bw.put(1,1); bw.put(cnt-6,4)
+            else: bw.put(0,1); bw.put(cnt-2,2)
+        else: bw.put(code[sng],4)
+        for q in range(k,j):
+            (_,lit),i,_=ops[q]; t=D[i]
+            if hasm: bw.put(0 if lit[0]=='m' else 1,1)
+            if lit[0]=='m':
+                for s in range(28,-1,-4):
+                    x=(t>>s)&15; kk=mtf.index(x); bw.put(1,kk+1); mtf.pop(kk); mtf.insert(0,x)
+            else:
+                (hc,ho,ha),(lc,lo_,la)=lit[1]
+                _gf_subput(bw,ho,ha); _gf_subput(bw,lo_,la)
+                if hasm:
+                    for s in range(28,-1,-4):
+                        x=(t>>s)&15; mtf.remove(x); mtf.insert(0,x)
+        k=j
+    return bw.bytes()
+
+def gf_enc(data):
+    best=None
+    for mode in range(4):
+        b=_gf_enc_mode(data,mode)
+        if best is None or len(b)<len(best): best=b
+    return best
+
+_DW_OPS = tuple(['Z' * k for k in range(1, 32)] + ['D' * k for k in range(1, 49)] + ['L' * k for k in range(1, 9)]
+                + ['d' * k for k in range(1, 5)] + ['ZD' * k for k in range(1, 25)] + ['ZL' * k for k in range(1, 9)]
+                + ['Zd' * k for k in range(1, 4)] + ['L' + 'D' * k for k in range(1, 33)]
+                + ['d' + 'D' * k for k in range(1, 31)] + ['LDL' + 'D' * k for k in range(1, 31)]
+                + ['S' * k for k in range(1, 17)] + ['ZS' * k for k in range(1, 17)]
+                + [('RUN', k) for k in range(2, 7)] + [None])
+def dw_dec(r,o):
+    try:
+        n0,n1=struct.unpack_from('>HH',r,o)
+        dic=o+4; lit=dic+2*n0; p=lit+2*n1
+        if p>len(r): return None
+        def W(a): return r[a]<<8|r[a+1]
+        out=bytearray(); li=0; si=1
+        while True:
+            op=r[p]; p+=1
+            pr=_DW_OPS[op]
+            if pr is None: break
+            if isinstance(pr,tuple):
+                b=r[p]; p+=1
+                if b>=n0: return None
+                w=W(dic+2*b)
+                for _ in range(pr[1]): out+=b'\0\0'+bytes([w>>8,w&255])
+                continue
+            for c in pr:
+                if c=='Z': out+=b'\0\0'
+                elif c=='L':
+                    if li>=n1: return None
+                    out+=r[lit+2*li:lit+2*li+2]; li+=1
+                elif c=='S':
+                    out+=r[dic+2*si:dic+2*si+2]; si+=1
+                else:
+                    b=r[p]+(256 if c=='d' else 0); p+=1
+                    if b>=n0: return None
+                    out+=r[dic+2*b:dic+2*b+2]
+            if len(out)>0x10000: return None
+        return bytes(out), (p-o+1)&~1, (n0,n1,li,si)
+    except IndexError:
+        return None
+
+def _dw_pats():
+    pats=[]
+    for op,p in enumerate(_DW_OPS):
+        if p is None or isinstance(p,tuple) or 'S' in p: continue
+        pats.append((op,p))
+    return pats
+_DW_PATS=None
+def dw_enc(data):
+    global _DW_PATS
+    if _DW_PATS is None: _DW_PATS=_dw_pats()
+    if len(data)%2: return None
+    W=[(data[i]<<8)|data[i+1] for i in range(0,len(data),2)]
+    n=len(W)
+    import collections
+    fr=collections.Counter(w for w in W if w)
+    order=[w for w,f in sorted(fr.items(),key=lambda x:(-x[1],x[0])) if f>=2]
+    best=_dw_enc2(W)
+    b3=_dw_enc3(W)
+    if b3 and len(b3)<len(best): best=b3
+    for nd1 in (0,64,128,256):
+        d0=order[:256]; d1=order[256:256+nd1]
+        res=_dw_enc1(W,d0,d1)
+        if best is None or len(res)<len(best): best=res
+        if len(order)<=256: break
+    return best
+
+def _dw_enc1(W,d0,d1):
+    n=len(W)
+    i0={w:i for i,w in enumerate(d0)}; i1={w:i for i,w in enumerate(d1)}
+    INF=1<<30
+    cost=[INF]*(n+1); back=[None]*(n+1); cost[0]=0
+    # pattern matching by class
+    for i in range(n):
+        c0=cost[i]
+        if c0==INF: continue
+        for op,p in _DW_PATS:
+            L=len(p)
+            if i+L>n: continue
+            c=1; ok=True
+            for k,ch in enumerate(p):
+                w=W[i+k]
+                if ch=='Z':
+                    if w: ok=False; break
+                elif ch=='D':
+                    if w not in i0: ok=False; break
+                    c+=1
+                elif ch=='d':
+                    if w not in i1: ok=False; break
+                    c+=1
+                else: c+=2
+            if ok and c0+c<cost[i+L]: cost[i+L]=c0+c; back[i+L]=(i,op,None)
+        # RUN: (Z, D0[b]) * k, k=2..6
+        if i+1<n and W[i]==0 and W[i+1] in i0:
+            w=W[i+1]
+            for k in range(2,7):
+                if i+2*k>n or W[i+2*k-2]!=0 or W[i+2*k-1]!=w: break
+                if c0+2<cost[i+2*k]: cost[i+2*k]=c0+2; back[i+2*k]=(i,0xf8+k,None)
+    # backtrack
+    ops=[]; j=n
+    while j>0:
+        i,op,_=back[j]; ops.append((i,op)); j=i
+    ops.reverse()
+    cmd=bytearray(); lit=bytearray()
+    for i,op in ops:
+        cmd.append(op)
+        if op>=0xfa:
+            cmd.append(i0[W[i+1]]); continue
+        for k,ch in enumerate(_DW_OPS[op]):
+            w=W[i+k]
+            if ch=='D': cmd.append(i0[w])
+            elif ch=='d': cmd.append(i1[w])
+            elif ch=='L': lit+=bytes([w>>8,w&255])
+    cmd.append(0xff)
+    dic=d0+[0]*(256-len(d0))+d1 if d1 else d0
+    if not d0: dic=[0]
+    out=struct.pack('>HH',len(dic),len(lit)//2)+b''.join(struct.pack('>H',w) for w in dic)+bytes(lit)+bytes(cmd)
+    if len(out)%2: out+=b'\0'
+    return out
+
+_DW_PATS_S=None
+def _dw_enc2(W):
+    global _DW_PATS_S
+    if _DW_PATS_S is None:
+        _DW_PATS_S=[(op,p) for op,p in enumerate(_DW_OPS) if p is not None and not isinstance(p,tuple)]
+    n=len(W)
+    dic=[0]; idx={}
+    cls=[]
+    for w in W:
+        if w==0: cls.append('Z'); continue
+        if w not in idx:
+            idx[w]=len(dic); dic.append(w); cls.append('S')
+        else:
+            k=idx[w]; cls.append('D' if k<256 else 'd' if k<512 else 'L')
+    INF=1<<30
+    cost=[INF]*(n+1); back=[None]*(n+1); cost[0]=0
+    for i in range(n):
+        c0=cost[i]
+        if c0==INF: continue
+        for op,p in _DW_PATS_S:
+            L=len(p)
+            if i+L>n: continue
+            c=1; ok=True
+            for k,ch in enumerate(p):
+                q=cls[i+k]
+                if ch!=q: ok=False; break
+                if ch in 'Dd': c+=1
+                elif ch=='L': c+=2
+            if ok and c0+c<cost[i+L]: cost[i+L]=c0+c; back[i+L]=(i,op)
+        if i+1<n and cls[i]=='Z' and cls[i+1]=='D':
+            w=W[i+1]
+            for k in range(2,7):
+                if i+2*k>n or W[i+2*k-2]!=0 or W[i+2*k-1]!=w or cls[i+2*k-1]!='D': break
+                if c0+2<cost[i+2*k]: cost[i+2*k]=c0+2; back[i+2*k]=(i,0xf8+k)
+    if cost[n]==INF: return None
+    ops=[]; j=n
+    while j>0:
+        i,op=back[j]; ops.append((i,op)); j=i
+    ops.reverse()
+    cmd=bytearray(); lit=bytearray()
+    for i,op in ops:
+        cmd.append(op)
+        if op>=0xfa: cmd.append(idx[W[i+1]]); continue
+        for k,ch in enumerate(_DW_OPS[op]):
+            w=W[i+k]
+            if ch=='D': cmd.append(idx[w])
+            elif ch=='d': cmd.append(idx[w]-256)
+            elif ch=='L': lit+=bytes([w>>8,w&255])
+    cmd.append(0xff)
+    out=struct.pack('>HH',len(dic),len(lit)//2)+b''.join(struct.pack('>H',w) for w in dic)+bytes(lit)+bytes(cmd)
+    if len(out)%2: out+=b'\0'
+    return out
+
+def _dw_dp(W,cls,flex):
+    """cls per pos: Z/F/R or fixed S/D/d/L. flex=True: F matches S(0) or D(1); R matches D(1); L any nonzero (2)."""
+    global _DW_PATS_S
+    if _DW_PATS_S is None:
+        _DW_PATS_S=[(op,p) for op,p in enumerate(_DW_OPS) if p is not None and not isinstance(p,tuple)]
+    n=len(W); INF=1<<30
+    cost=[INF]*(n+1); back=[None]*(n+1); cost[0]=0
+    for i in range(n):
+        c0=cost[i]
+        if c0==INF: continue
+        for op,p in _DW_PATS_S:
+            L=len(p)
+            if i+L>n: continue
+            c=1; ok=True
+            for k,ch in enumerate(p):
+                q=cls[i+k]
+                if flex:
+                    if ch=='Z':
+                        if q!='Z': ok=False; break
+                    elif ch=='S':
+                        if q!='F': ok=False; break
+                    elif ch=='D':
+                        if q=='Z': ok=False; break
+                        c+=1
+                    elif ch=='L':
+                        if q=='Z': ok=False; break
+                        c+=2
+                    else: ok=False; break
+                else:
+                    if ch!=q: ok=False; break
+                    if ch in 'Dd': c+=1
+                    elif ch=='L': c+=2
+            if ok and c0+c<cost[i+L]: cost[i+L]=c0+c; back[i+L]=(i,op)
+        if i+1<n and cls[i]=='Z' and cls[i+1] in ('D','F','R'):
+            w=W[i+1]
+            for k in range(2,7):
+                if i+2*k>n or W[i+2*k-2]!=0 or W[i+2*k-1]!=w: break
+                if not flex and cls[i+2*k-1]!='D': break
+                if c0+2<cost[i+2*k]: cost[i+2*k]=c0+2; back[i+2*k]=(i,0xf8+k)
+    if cost[n]==INF: return None
+    ops=[]; j=n
+    while j>0:
+        i,op=back[j]; ops.append((i,op)); j=i
+    ops.reverse()
+    return ops
+
+def _dw_enc3(W):
+    n=len(W); seen=set(); cls=[]
+    for w in W:
+        if w==0: cls.append('Z')
+        elif w in seen: cls.append('R')
+        else: seen.add(w); cls.append('F')
+    ops=_dw_dp(W,cls,True)
+    # which positions were emitted with S
+    sw=[]; usedS=set()
+    for i,op in ops:
+        if op>=0xfa: continue
+        for k,ch in enumerate(_DW_OPS[op]):
+            if ch=='S': sw.append(W[i+k]); usedS.add(i+k)
+    import collections
+    fr=collections.Counter(w for w in W if w)
+    rest=[w for w,f in sorted(fr.items(),key=lambda x:-x[1]) if w not in set(sw)]
+    dic=[rest[0] if rest else 0]+sw+rest[1:]
+    idx={}
+    for k,w in enumerate(dic):
+        if k==0 or w not in idx: idx.setdefault(w,k)
+    cls2=[]
+    for p,w in enumerate(W):
+        if w==0: cls2.append('Z')
+        elif p in usedS: cls2.append('S')
+        else:
+            k=idx[w]; cls2.append('D' if k<256 else 'd' if k<512 else 'L')
+    ops=_dw_dp(W,cls2,False)
+    if ops is None: return None
+    cmd=bytearray(); lit=bytearray()
+    for i,op in ops:
+        cmd.append(op)
+        if op>=0xfa: cmd.append(idx[W[i+1]]); continue
+        for k,ch in enumerate(_DW_OPS[op]):
+            w=W[i+k]
+            if ch=='D': cmd.append(idx[w])
+            elif ch=='d': cmd.append(idx[w]-256)
+            elif ch=='L': lit+=bytes([w>>8,w&255])
+    cmd.append(0xff)
+    # trim dict entries never referenced (tail)
+    out=struct.pack('>HH',len(dic),len(lit)//2)+b''.join(struct.pack('>H',w) for w in dic)+bytes(lit)+bytes(cmd)
+    if len(out)%2: out+=b'\0'
+    return out
+
+
+_GF_TAB_RE = _re.compile(rb'\x24\x7c(....)\xe7\x40\x45\xf2\x00\x00\x20\x6a\x00\x02\x32\x2a\x00\x06\x30\x12\x4e\xb9', _re.S)
+_GF_SIG1 = bytes.fromhex('47f8effc70001780000052400c400010')
+_GF_SIG2 = bytes.fromhex('ba7900c0000865e072001218d241303b105a4efb0056')
+
+
+def gf_scan(rom):
+    r = bytes(rom)
+    if r.find(_GF_SIG1) < 0 or r.find(_GF_SIG2) < 0:
+        return []
+    out = {}
+    for m in _GF_TAB_RE.finditer(r):
+        t = struct.unpack('>I', m.group(1))[0]
+        i = t
+        while i + 8 <= len(r):
+            meth, a, n = struct.unpack_from('>HIH', r, i)
+            if meth not in (0, 4, 0x14, 0x1C) or (meth and not 0 < a < len(r)):
+                break
+            if meth in (0x14, 0x1C) and a % 2 == 0 and a not in out:
+                if meth == 0x1C:
+                    x = gf_dec(r, a, n) if n and n % 4 == 0 else None
+                    if x:
+                        out[a] = [a, n, x[1], 'gfsp', {'refs': (i + 2,), 'n': n}]
+                else:
+                    x = dw_dec(r, a)
+                    if x:
+                        out[a] = [a, len(x[0]), x[1], 'gfdw', {'refs': (i + 2,)}]
+            i += 8
+    return [out[a] for a in sorted(out)]
+
+
+def _gf_unpack(rom, e):
+    if e[3] == 'gfsp':
+        return gf_dec(bytes(rom), e[0], e[4]['n'])
+    x = dw_dec(bytes(rom), e[0])
+    return (x[0], x[1]) if x else None
+
+
+class GFFmt(BatmanReturnsFmt):
+    """Garfield: блоки можна переносити (u32 у таблиці ресурсів)."""
+
+    def in_place(self, dlg):
+        return False
+
+    def pointers(self, app, e):
+        return list(e[4]['refs'])
+
+    def pack_for(self, rom, e, data):
+        x = _gf_unpack(rom, e)
+        if x and x[0] == bytes(data):
+            return bytes(rom[e[0]:e[0] + e[2]])
+        if e[3] == 'gfsp':
+            if len(data) != e[4]['n']:
+                raise ValueError('розмір даних має лишитися %d байт' % e[4]['n'])
+            return gf_enc(bytes(data))
+        return dw_enc(bytes(data))
+
+    def reprobe(self, app, e):
+        x = _gf_unpack(app.rom, e)
+        return [e[0], len(x[0]), x[1], e[3], e[4]] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        e = [target, entry[1], 0, entry[3], entry[4]]
+        x = _gf_unpack(app.rom, e)
+        return [[target, len(x[0]), x[1], entry[3], entry[4]]] if x else []
+
+
 def scan_tables(rom, platform):
     if platform != 'md':
         return []
@@ -3425,7 +4029,7 @@ def scan_tables(rom, platform):
             if 0 < a[0] + a[2] - c[0] <= 2:
                 a[2] = c[0] - a[0]       # останнє слово потоку brlz — перше слово наступного блоку
     return (cz_scan(rom) + s2_scan(rom) + ga_scan(rom) + sh_scan(rom) + br + eh + nemw_scan(rom) + h2_scan(rom)
-            + ts_scan(rom)
+            + ts_scan(rom) + gf_scan(rom)
             + kosp_scan(rom) + ps2_scan(rom))
 
 
@@ -3433,6 +4037,8 @@ def unpack(rom, e):
     f = e[3]
     if f == 'tssp':
         return ts_sp_dec(bytes(rom), e[0], 0x10000)
+    if f in ('gfsp', 'gfdw'):
+        return _gf_unpack(rom, e)
     if f == 'czl':
         return czl_decompress(rom, e[0])
     if f == 'czm':
@@ -3465,6 +4071,10 @@ def unpack(rom, e):
 def pack(data, kind, meta):
     if kind == 'tssp':
         return ts_sp_enc(bytes(data))
+    if kind == 'gfsp':
+        return gf_enc(bytes(data))
+    if kind == 'gfdw':
+        return dw_enc(bytes(data))
     if kind == 'czl':
         return czl_compress(data)
     if kind == 'czm' and isinstance(meta, (bytes, bytearray)):
@@ -3528,4 +4138,4 @@ def probe_block(rom, off, kind, max_size, strict):
 BEHAVIORS = {'czl': ComixChainFmt, 'czm': ComixChainFmt, 'czb': ComixDictFmt,
              'kosw': KosTabFmt, 'nemw': KosTabFmt, 'garl': GaRleFmt, 'shr': ShinobiFmt, 'sht': ShinobiFmt, 'shl': ShinobiFmt,
              'brlz': BatmanReturnsFmt, 'shp': CrackersFmt, 'shc': CrackersFmt, 'h2rw': H2Fmt, 'h2sp': H2Fmt, 'kosp': MDGameBigFmt,
-             'ps2t': PS2Fmt, 'ehsp': EHFmt, 'tssp': TSSpFmt}
+             'ps2t': PS2Fmt, 'ehsp': EHFmt, 'tssp': TSSpFmt, 'gfsp': GFFmt, 'gfdw': GFFmt}
