@@ -6,10 +6,10 @@ from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, до
 from collections import deque
 
 API = 1
-NAME = 'Codemasters (Micro Machines 2, Mega Drive)'
+NAME = 'Codemasters (Micro Machines 2, Fantastic Dizzy, Mega Drive)'
 PLATFORMS = ('md',)
 ORDER = 80
-FORMATS = {'imp': 'Imploder «IMP!» (Codemasters)'}
+FORMATS = {'imp': 'Imploder «IMP!» (Codemasters)', 'fdzt': 'Fantastic Dizzy: контекстний кодек тайлів'}
 
 
 # =====================================================================
@@ -510,12 +510,473 @@ class ImpFmt(Fmt):
         return [[target, len(x[0]), x[1], 'imp', entry[4]]] if x else []
 
 
+# =====================================================================
+#  Fantastic Dizzy (MD): власний контекстний кодек тайлів (розпаковувач $C500, таблиці $C5BE).
+#  Потік бітів словами (старший біт першим): [8+2 біти к-сть тайлів][к-сть наборів кольорів — «усічене
+#  двійкове»][набори: 16-бітна маска або попередній набір з одним зміненим бітом]; на тайл — вибір набору
+#  (0 = наступний новий), біт режиму: 0 — копія одного з попередніх тайлів зі зміненими рядками/пікселями
+#  (нові кольори ≠ старого), 1 — новий тайл: прапорці повторів рядків і стовпців, колір кожного пікселя
+#  передбачається з лівого й верхнього сусіда (з перемиканням «основного» передбачувача).
+#  Потоки: тайли кімнат (таблиця кімнат по $34 байти, зсув на +0) і потоки, дописані одразу після
+#  блоків IMP! (зсув +8 від кінця заголовка $32) — тайли предметів, персонажів, заставок. Лише на місці.
+# =====================================================================
+def FDZ_bits(n):   # floor(log2 n), n>=1 ; n=256 -> 8
+    return n.bit_length()-1
+class FDZ_BR:
+    def __init__(s,r,p): s.r=r; s.p=p; s.buf=0; s.n=0
+    def bit(s):
+        if s.n==0:
+            s.buf=s.r[s.p]<<8|s.r[s.p+1]; s.p+=2; s.n=16
+        s.n-=1
+        return (s.buf>>s.n)&1
+    def get(s,k):
+        v=0
+        for _ in range(k): v=v<<1|s.bit()
+        return v
+    def tb(s,N):
+        if N<=1: return 0
+        k=FDZ_bits(N); T=(1<<(k+1))-1-N
+        v=s.get(k)
+        if v>T: v=(v<<1|s.bit())-T-1
+        return v
+    def tbr(s,N):
+        if N<=0x100: return s.tb(N)
+        M=N-1; lo=(M&0xff)+1; hn=(M>>8)+1
+        h=s.tb(hn)
+        if h==0: return s.tb(lo)
+        return lo+(h-1)*256+s.get(8)
+class FDZ_Bad(Exception): pass
+def FDZ_pick(br,mask):
+    cols=[c for c in range(16) if mask>>c&1]
+    if not cols: raise FDZ_Bad('empty')
+    v=br.tb(len(cols))
+    if v>=len(cols): raise FDZ_Bad('v')
+    return cols[v]
+def FDZ_fd_decode(r,o):
+    br=FDZ_BR(r,o)
+    cnt=br.get(8); cnt|=br.get(2)<<8
+    if cnt==0: raise FDZ_Bad('cnt')
+    nsets=br.tbr(min(cnt,0x200))+1
+    sets=[br.get(16)]
+    for i in range(1,nsets):
+        if br.bit(): sets.append(br.get(16))
+        else:
+            idx=br.tb(len(sets)); d2=sets[len(sets)-1-idx]
+            sets.append(d2^(1<<br.get(4)))
+    out=bytearray(); c=1
+    for t in range(cnt):
+        v=br.tbr(c)
+        if v==0: si=c-1; c+=1
+        else: si=c-1-v
+        if not 0<=si<len(sets): raise FDZ_Bad('set')
+        S=sets[si]
+        if br.bit()==0: FDZ_copytile(br,out,t,S)
+        else: FDZ_newtile(br,out,S)
+    return bytes(out), br.p-o
+def FDZ_nib4(br):
+    # 4-bit part: bit? (15 - tb15) : 0   for C1A0
+    if br.bit(): return ((~br.tb(15))&0xff)<<4 &0xff
+    return 0
+def FDZ_copytile(br,out,t,S):
+    if t==0: raise FDZ_Bad('copy0')
+    v=br.tbr(t)
+    src=len(out)-(v+1)*32
+    if src<0: raise FDZ_Bad('src')
+    def mk():
+        d=0
+        if br.bit(): d=(((~br.tb(15))&0xff)<<4)&0xff
+        if br.bit(): d|=15; d^=br.tb(15)
+        return d
+    colmask=mk(); rowmask=mk()
+    rows=rowmask; rot=rowmask
+    for row in range(8):
+        flag=(rot>>7)&1; rot=(rot<<1)&0xff
+        a=src+row*4
+        if flag:
+            rot|=1
+            out+=out[a:a+4]; continue
+        d2=colmask
+        if rot!=0xfe:
+            for j in range(8):
+                cy=(d2>>7)&1; d2=((d2<<1)|cy)&0xff
+                if cy: continue
+                if d2==0xfe: continue
+                if br.bit(): d2|=1
+        # now pixels
+        for b in range(4):
+            sb=out[a+b]
+            hi_copy=(d2>>7)&1; d2=(d2<<1)&0xff
+            if not hi_copy:
+                ph=FDZ_pick(br, S & ~(1<<(sb>>4)) &0xffff)
+                lo_copy=(d2>>7)&1; d2=(d2<<1)&0xff
+                if lo_copy: pl=sb&15
+                else: pl=FDZ_pick(br, S & ~(1<<(sb&15)) &0xffff)
+            else:
+                lo_copy=(d2>>7)&1; d2=(d2<<1)&0xff
+                ph=sb>>4
+                if lo_copy: pl=sb&15
+                else: pl=FDZ_pick(br, S & ~(1<<(sb&15)) &0xffff)
+            out.append(ph<<4|pl)
+def FDZ_flagbyte(br):
+    d=0
+    if br.bit(): d=(15^br.tb(15))<<3
+    if br.bit(): d|=7; d^=br.tb(7)
+    if d&8: d^=7
+    return d&0xff
+def FDZ_newtile(br,out,S):
+    rowf=FDZ_flagbyte(br); pixf=FDZ_flagbyte(br)
+    base=len(out)
+    # row 0
+    f=pixf<<1
+    px=[FDZ_pick(br,S)]
+    for j in range(1,8):
+        forced=(f>>7)&1; f=(f<<1)&0xff
+        left=px[-1]
+        if forced or not br.bit(): px.append(left)
+        else: px.append(FDZ_pick(br,S & ~(1<<left) &0xffff))
+    for k in range(0,8,2): out.append(px[k]<<4|px[k+1])
+    mode=0
+    rf=rowf<<1
+    for row in range(1,8):
+        rcopy=(rf>>7)&1; rf=(rf<<1)&0xff
+        if rcopy:
+            out+=out[-4:]; continue
+        up=[(out[-4+k//2]>>(4 if k%2==0 else 0))&15 for k in range(8)]
+        f=pixf<<1
+        px=[]
+        p0=up[0]
+        if br.bit(): p0=FDZ_pick(br,S & ~(1<<up[0]) &0xffff)
+        px.append(p0)
+        for j in range(1,8):
+            forced=(f>>7)&1; f=(f<<1)&0xff
+            left=px[-1]; u=up[j]
+            if forced: px.append(left); continue
+            if mode==0:
+                if not br.bit(): px.append(left); continue
+                if u==left: px.append(FDZ_pick(br,S & ~(1<<left)&0xffff)); continue
+                if not br.bit(): mode=0xff; px.append(u); continue
+                px.append(FDZ_pick(br,S & ~(1<<u) & ~(1<<left) &0xffff))
+            else:
+                if not br.bit(): px.append(u); continue
+                if u==left: px.append(FDZ_pick(br,S & ~(1<<u)&0xffff)); continue
+                if not br.bit(): mode=0; px.append(left); continue
+                px.append(FDZ_pick(br,S & ~(1<<u) & ~(1<<left) &0xffff))
+        for k in range(0,8,2): out.append(px[k]<<4|px[k+1])
+
+# ================= encoder =================
+class FDZ_BW:
+    def __init__(s): s.bits=[]
+    def bit(s,b): s.bits.append(b&1)
+    def put(s,v,k):
+        for i in range(k-1,-1,-1): s.bits.append((v>>i)&1)
+    def tb(s,N,v):
+        if N<=1: return
+        k=FDZ_bits(N); T=(1<<(k+1))-1-N
+        if v<=T: s.put(v,k)
+        else:
+            w=v+T+1      # w = 2*x + b, x>T
+            s.put(w>>1,k); s.bit(w&1)
+    def tbr(s,N,v):
+        if N<=0x100: return s.tb(N,v)
+        M=N-1; lo=(M&0xff)+1; hn=(M>>8)+1
+        if v<lo: s.tb(hn,0); s.tb(lo,v)
+        else:
+            q=v-lo; s.tb(hn,q//256+1); s.put(q%256,8)
+    def bytes(s):
+        b=s.bits+[0]*((-len(s.bits))%16)
+        out=bytearray()
+        for i in range(0,len(b),8):
+            v=0
+            for x in b[i:i+8]: v=v<<1|x
+            out.append(v)
+        return bytes(out)
+def FDZ_tbcost(N,v):
+    if N<=1: return 0
+    k=FDZ_bits(N); T=(1<<(k+1))-1-N
+    return k if v<=T else k+1
+def FDZ_wpick(bw,mask,c):
+    cols=[x for x in range(16) if mask>>x&1]
+    bw.tb(len(cols),cols.index(c))
+def FDZ_px(t):
+    return [[(t[r*4+k//2]>>(4 if k%2==0 else 0))&15 for k in range(8)] for r in range(8)]
+def FDZ_w_flagbyte(bw,d):
+    a=d>>3; b=d&7
+    if d&8: b^=7
+    if a==0: bw.bit(0)
+    else: bw.bit(1); bw.tb(15,15^a)
+    if b==0: bw.bit(0)
+    else: bw.bit(1); bw.tb(7,7^b)
+def FDZ_enc_new(bw,t,S,use_flags=True):
+    P=FDZ_px(t)
+    rowf=0
+    if use_flags:
+        for r in range(1,8):
+            if P[r]==P[r-1]: rowf|=1<<(7-r)
+    nonc=[0]+[r for r in range(1,8) if not rowf>>(7-r)&1]
+    pixf=0
+    if use_flags:
+        for j in range(1,8):
+            if all(P[r][j]==P[r][j-1] for r in nonc): pixf|=1<<(7-j)
+    FDZ_w_flagbyte(bw,rowf); FDZ_w_flagbyte(bw,pixf)
+    row=P[0]
+    FDZ_wpick(bw,S,row[0])
+    for j in range(1,8):
+        if pixf>>(7-j)&1: continue
+        if row[j]==row[j-1]: bw.bit(0)
+        else: bw.bit(1); FDZ_wpick(bw,S&~(1<<row[j-1]),row[j])
+    mode=0
+    for r in range(1,8):
+        if rowf>>(7-r)&1: continue
+        up=P[r-1]; row=P[r]
+        if row[0]==up[0]: bw.bit(0)
+        else: bw.bit(1); FDZ_wpick(bw,S&~(1<<up[0]),row[0])
+        for j in range(1,8):
+            if pixf>>(7-j)&1: continue
+            px=row[j]; left=row[j-1]; u=up[j]
+            if mode==0:
+                if px==left: bw.bit(0); continue
+                bw.bit(1)
+                if u==left: FDZ_wpick(bw,S&~(1<<left),px); continue
+                if px==u: bw.bit(0); mode=0xff; continue
+                bw.bit(1); FDZ_wpick(bw,S&~(1<<u)&~(1<<left),px)
+            else:
+                if px==u: bw.bit(0); continue
+                bw.bit(1)
+                if u==left: FDZ_wpick(bw,S&~(1<<u),px); continue
+                if px==left: bw.bit(0); mode=0; continue
+                bw.bit(1); FDZ_wpick(bw,S&~(1<<u)&~(1<<left),px)
+def FDZ_w_nib(bw,hi,lo):
+    if hi==0: bw.bit(0)
+    else: bw.bit(1); bw.tb(15,15-hi)
+    if lo==0: bw.bit(0)
+    else: bw.bit(1); bw.tb(15,15^lo)
+def FDZ_enc_copy(bw,t,src,v,tidx,S):
+    P=FDZ_px(t); Q=FDZ_px(src)
+    bw.tbr(tidx,v)
+    eq=[[P[r][j]==Q[r][j] for j in range(8)] for r in range(8)]
+    rowmask=0
+    for r in range(8):
+        if all(eq[r]): rowmask|=0x80>>r
+    mod=[r for r in range(8) if not rowmask&(0x80>>r)]
+    colmask=0
+    if mod:
+        for j in range(8):
+            if all(eq[r][j] for r in mod): colmask|=0x80>>j
+    FDZ_w_nib(bw,colmask>>4,colmask&15)
+    FDZ_w_nib(bw,rowmask>>4,rowmask&15)
+    rot=rowmask
+    for r in range(8):
+        flag=(rot>>7)&1; rot=(rot<<1)&0xff
+        if flag: rot|=1; continue
+        d2=colmask
+        if rot!=0xfe:
+            for j in range(8):
+                cy=(d2>>7)&1; d2=((d2<<1)|cy)&0xff
+                if cy: continue
+                if d2==0xfe:
+                    if eq[r][j]: return False
+                    continue
+                b=1 if eq[r][j] else 0
+                bw.bit(b)
+                if b: d2|=1
+        flags=d2
+        for j in range(8):
+            if not (flags>>(7-j))&1:
+                if eq[r][j]: return False   # cannot express
+                FDZ_wpick(bw,S&~(1<<Q[r][j]),P[r][j])
+    return True
+
+def FDZ_mask(t):
+    m=0
+    for b in t: m|=1<<(b>>4)|1<<(b&15)
+    return m
+def FDZ_chg(t,src):
+    m=0
+    for a,b in zip(t,src):
+        if (a>>4)!=(b>>4): m|=1<<(a>>4)
+        if (a&15)!=(b&15): m|=1<<(a&15)
+    return m
+def FDZ_newcost(t,S):
+    best=None
+    for rf in (True,False):
+        bw=FDZ_BW(); FDZ_enc_new(bw,t,S,rf)
+        c=len(bw.bits)
+        if best is None or c<best[0]: best=(c,'n' if rf else 'n0')
+    return best
+def FDZ_fd_encode(data, window=8):
+    tiles=[bytes(data[k:k+32]) for k in range(0,len(data),32)]
+    n=len(tiles)
+    if n==0 or n>1023: raise ValueError('кількість тайлів має бути 1..1023')
+    sets=[]
+    plan=[]
+    c=1
+    ints=[int.from_bytes(t,'big') for t in tiles]
+    M1=int('1'*64,16)//15
+    for t_i,t in enumerate(tiles):
+        need=FDZ_mask(t)
+        sc=[]
+        x0=ints[t_i]
+        for j in range(t_i):
+            x=x0^ints[j]
+            x=(x|x>>1|x>>2|x>>3)&M1
+            sc.append((bin(x).count('1'),t_i-1-j))
+        sc.sort()
+        cands=[b for d,b in sc[:window]]
+        def setcost(S):
+            for si,T in enumerate(sets):
+                if T==S: return si,(FDZ_tbcost(c,c-1-si) if c<=256 else 9)
+            extra=17
+            for j2,T in enumerate(sets):
+                x=T^S
+                if x and not x&(x-1): extra=min(extra,1+FDZ_tbcost(len(sets),len(sets)-1-j2)+4)
+            return None,(FDZ_tbcost(c,0) if c<=256 else 9)+extra
+        best=None
+        # новий тайл
+        opts=[]
+        for si,T in enumerate(sets):
+            if T&need==need: opts.append(T)
+        opts.append(need)
+        for S in opts:
+            si,sc_=setcost(S)
+            nc,kind=FDZ_newcost(t,S)
+            cost=sc_+1+nc
+            if best is None or cost<best[0]: best=(cost,S,(kind,))
+        for back in cands:
+            src=tiles[t_i-1-back]
+            chg=FDZ_chg(t,src)
+            Ss=[T for T in sets if T&chg==chg]
+            if chg: Ss.append(chg)
+            else: Ss.append(sets[-1] if sets else need)
+            for S in Ss:
+                bw=FDZ_BW()
+                if not FDZ_enc_copy(bw,t,src,back,t_i,S): continue
+                si,sc_=setcost(S)
+                cost=sc_+1+len(bw.bits)
+                if cost<best[0]: best=(cost,S,('c',back))
+        cost,S,opt=best
+        si=sets.index(S) if S in sets else None
+        if si is None:
+            sets.append(S); si=len(sets)-1
+        plan.append((si,opt))
+        if si==c-1: c+=1
+    if len(sets)>min(n,0x200): raise ValueError('забагато наборів кольорів')
+    bw=FDZ_BW()
+    bw.put(n&0xff,8); bw.put(n>>8,2)
+    bw.tbr(min(n,0x200),len(sets)-1)
+    bw.put(sets[0],16)
+    for i in range(1,len(sets)):
+        best=None
+        for j in range(i):
+            x=sets[j]^sets[i]
+            if x and not x&(x-1): best=(j,x.bit_length()-1); break
+        if best:
+            bw.bit(0); bw.tb(i,i-1-best[0]); bw.put(best[1],4)
+        else:
+            bw.bit(1); bw.put(sets[i],16)
+    c=1
+    for t_i,(t,(si,opt)) in enumerate(zip(tiles,plan)):
+        v=0 if si==c-1 else c-1-si
+        bw.tbr(c,v)
+        if v==0: c+=1
+        S=sets[si]
+        if opt[0]=='c':
+            bw.bit(0); assert FDZ_enc_copy(bw,t,tiles[t_i-1-opt[1]],opt[1],t_i,S)
+        else:
+            bw.bit(1); FDZ_enc_new(bw,t,S,opt[0]=='n')
+    return bw.bytes()
+
+
+_FDZ_SIG = bytes.fromhex('2a48284945f8d4ca')
+
+
+def fdz_scan(rom):
+    r = bytes(rom)
+    e0 = r.find(_FDZ_SIG)
+    if e0 < 0:
+        return []
+    S = set()
+    m = _re.search(rb'\x41\xf9(....)\x30\x38..\xc0\xfc\x00\x34', r, _re.S)
+    if m:
+        B = int.from_bytes(m.group(1), 'big')
+        for i in range(512):
+            a = B + 0x34 * i
+            if a + 4 > len(r):
+                break
+            off = struct.unpack_from('>I', r, a)[0]
+            if not 0 < off < len(r) - B:
+                break
+            S.add(B + off)
+    # потоки після блоків IMP!
+    for mm in _re.finditer(b'IMP!', r):
+        a = mm.start()
+        if a & 1 or a + 0x32 > len(r):
+            continue
+        S.add(a + 0x32 + struct.unpack_from('>I', r, a + 8)[0])
+    # адреси в коді перед викликом розпаковувача
+    call = b'\x4e\xb9' + e0.to_bytes(4, 'big')
+    for mm in _re.finditer(_re.escape(call), r):
+        w = r[max(0, mm.start() - 24):mm.start()]
+        for k in _re.finditer(rb'\x41\xf9(....)', w, _re.S):
+            S.add(int.from_bytes(k.group(1), 'big'))
+        k = _re.search(rb'\x41\xfa(..)', w, _re.S)
+    out = []
+    for a in sorted(S):
+        if a & 1 or a >= len(r):
+            continue
+        try:
+            x = FDZ_fd_decode(r, a)
+        except (FDZ_Bad, IndexError):
+            continue
+        if len(x[0]) < 32 * 8 or x[1] >= len(x[0]):
+            continue
+        out.append([a, len(x[0]), x[1], 'fdzt', {}])
+    res = []
+    last = -1
+    for e in out:
+        if e[0] >= last:
+            res.append(e)
+            last = e[0] + e[2]
+    return res
+
+
+def fdz_unpack(rom, e):
+    try:
+        return FDZ_fd_decode(bytes(rom), e[0])
+    except (FDZ_Bad, IndexError):
+        return None
+
+
+class FDZFmt(Fmt):
+    """Тайли Fantastic Dizzy: лише на місці."""
+
+    def in_place(self, dlg):
+        return True
+
+    def in_place_why(self, dlg):
+        return 'потоки тайлів дописані впритул до інших даних (блоків IMP!) і замінюються лише на місці'
+
+    def in_place_err(self, dlg):
+        return 'тайли можна лише замінити на місці.'
+
+    def pack_for(self, rom, e, data):
+        x = fdz_unpack(rom, e)
+        if x and x[0] == bytes(data):
+            return bytes(rom[e[0]:e[0] + e[2]])
+        if len(data) % 32:
+            raise ValueError('розмір має бути кратний 32 байтам')
+        return FDZ_fd_encode(bytes(data))
+
+    def reprobe(self, app, e):
+        x = fdz_unpack(app.rom, e)
+        return [e[0], len(x[0]), x[1], 'fdzt', {}] if x else None
+
+
 def detect(rom, platform):
-    return platform == 'md' and bytes(rom).find(_SIG) >= 0
+    return platform == 'md' and (bytes(rom).find(_SIG) >= 0 or bytes(rom).find(_FDZ_SIG) >= 0)
 
 
 def scan_tables(rom, platform):
-    return imp_scan(rom) if platform == 'md' else []
+    return (imp_scan(rom) + fdz_scan(rom)) if platform == 'md' else []
 
 
 def scan_full(rom, platform, opt):
@@ -523,17 +984,23 @@ def scan_full(rom, platform, opt):
 
 
 def unpack(rom, e):
+    if e[3] == 'fdzt':
+        return fdz_unpack(rom, e)
     return imp_decode(rom, e[0])
 
 
 def pack(data, kind, meta):
+    if kind == 'fdzt':
+        return FDZ_fd_encode(bytes(data))
     t = (meta or {}).get('t')
     return imp_encode(data, bytes.fromhex(t) if t else None)
 
 
 def probe_block(rom, off, kind, max_size, strict):
+    if kind == 'fdzt':
+        return None
     x = imp_decode(rom, off)
     return (len(x[0]), x[1]) if x else None
 
 
-BEHAVIORS = {'imp': ImpFmt}
+BEHAVIORS = {'imp': ImpFmt, 'fdzt': FDZFmt}
