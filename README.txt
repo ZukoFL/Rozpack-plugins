@@ -363,7 +363,8 @@
   baby_felix.py    бітовий LZ «ZY» (Baby Felix: Halloween, GBC: тайли й карти — лише заміна на місці)
   taz_mania.py     зворотний RLE/LZ (Taz-Mania, GB: тайли й карти рівнів — лише заміна на місці)
   brainware.py     Recreational Brainware: коди змінної довжини для пікселів (Taz-Mania, X-Men 2, Spider-Man vs
-                   The Kingpin, Chakan, MD): ресурси спрайтів, ресурси кадрів $13 і блоки тайлів
+                   The Kingpin, Chakan, MD): ресурси спрайтів, ресурси кадрів $13 і блоки тайлів;
+                   ресурси спрайтів $19 (Taz in Escape from Mars — 24, X-Men 2 — 43; можна переносити)
   nextech.py       Nextech: LZSS Окумури (кільце із заповненням, як у Magical Pop'n) в архівах Crusader of Centy
                    (Mega Drive) — 492 блоки (тайли місць, персонажі, меню); блок можна переносити (Rozpack перепише
                    зсув в архіві чи адресу в коді), але лише в межах ROM до $200000 (далі SRAM збережень)

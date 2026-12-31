@@ -6,10 +6,11 @@
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Recreational Brainware (Taz-Mania, X-Men 2, Chakan)'
+NAME = 'Recreational Brainware (Taz-Mania, Taz in Escape from Mars, X-Men 2, Chakan)'
 PLATFORMS = ('md',)
 ORDER = 80
-FORMATS = {'rbs': 'Taz-Mania: ресурс спрайтів', 'rb13': 'Brainware: ресурс кадрів ($13)', 'rbt': 'Taz-Mania: блок тайлів'}
+FORMATS = {'rbs': 'Taz-Mania: ресурс спрайтів', 'rb13': 'Brainware: ресурс кадрів ($13)', 'rbt': 'Taz-Mania: блок тайлів',
+           'rb19': 'Taz in Escape from Mars: ресурс спрайтів ($19)'}
 
 
 # =====================================================================
@@ -246,6 +247,62 @@ def rb_res13(r, R):
         return None
 
 
+def rb_res19(r, R):
+    """Ресурс $19 (Taz in Escape from Mars): [$19][к-сть анімацій][зсув таблиці кодів][палітра 32 байти],
+    анімації по 20 байтів з +$24 (+$10 — к-сть кадрів, +$12 — зсув списку), у списку записи по 8 байтів
+    [x][y][атрибути: біти 0–3 — розмір спрайта][зсув кадру від початку ресурсу, ≤0 — порожній];
+    кадр — одразу потік (розмір — з атрибутів). $18 із нульовим зсувом таблиці — кадри без стискання."""
+    try:
+        if r[R] != 0x19 or not 0 < r[R + 1] <= 64:
+            return None
+        T = R + _w(r, R + 2)
+        if T < R + 0x24:
+            return None
+        t = rb_table(r, T)
+        if not t:
+            return None
+        tab, tend = t
+        fr = {}
+        lrefs = []
+        for a in range(r[R + 1]):
+            A = R + 0x24 + 20 * a
+            nf = r[A + 0x10]
+            fl = R + _w(r, A + 0x12)
+            if fl < R + 0x24 or fl + 8 * nf > T:
+                return None
+            for k in range(nf):
+                q = fl + 8 * k
+                off = _w(r, q + 6)
+                if off == 0 or off >= 0x8000:
+                    continue
+                sz = _w(r, q + 4) & 15
+                if fr.setdefault(off, sz) != sz:
+                    return None
+                lrefs.append(q + 6 - R)
+        if not fr:
+            return None
+        frames = []
+        end = 0
+        for off in sorted(fr):
+            F = R + off
+            if F < tend or F < end - 2:
+                return None
+            x = rb_decode(r, F, tab, _RB_SZ[fr[off]] * 8)
+            if not x:
+                return None
+            frames.append((off, fr[off], x[0]))
+            end = x[1]
+        return {'tab': tab, 'tend': tend, 'first': R + frames[0][0], 'end': end, 'frames': frames,
+                'lrefs': tuple(lrefs)}
+    except IndexError:
+        return None
+
+
+def _rb19_meta(r, R, d, refs):
+    return {'refs': tuple(refs), 'hdr': bytes(r[R:d['first']]), 'lrefs': d['lrefs'],
+            'frames': tuple((o, sz) for o, sz, _ in d['frames'])}
+
+
 def rb_scan(rom):
     r = bytes(rom)
     if r.find(_RB_SIG) < 0:
@@ -275,6 +332,15 @@ def rb_scan(rom):
             continue
         refs = tuple(j + 4 for j in (mm.start() for mm in _re.finditer(rb'\x60\xfe\x4e\xf9' + _re.escape(R.to_bytes(4, 'big')), r)))
         res.append([R, sum(len(f[2]) for f in d['frames']), d['end'] - R, 'rb13', _rb13_meta(r, R, d, refs)])
+        used.append((R, d['end']))
+    for R in sorted(seen):
+        if r[R] != 0x19:
+            continue
+        d = rb_res19(r, R)
+        if not d:
+            continue
+        refs = tuple(j + 4 for j in (mm.start() for mm in _re.finditer(rb'\x60\xfe\x4e\xf9' + _re.escape(R.to_bytes(4, 'big')), r)))
+        res.append([R, sum(len(f[2]) for f in d['frames']), d['end'] - R, 'rb19', _rb19_meta(r, R, d, refs)])
         used.append((R, d['end']))
     used.sort()
     # окремі блоки тайлів: [рядки][таблиця] + потік; рядків — ціле число тайлів
@@ -322,6 +388,9 @@ def rb_unpack(rom, e):
     if e[3] == 'rb13':
         d = rb_res13(r, e[0])
         return (b''.join(f[2] for f in d['frames']), e[2]) if d else None
+    if e[3] == 'rb19':
+        d = rb_res19(r, e[0])
+        return (b''.join(f[2] for f in d['frames']), e[2]) if d else None
     d = rb_resource(r, e[0])
     if not d:
         return None
@@ -337,6 +406,27 @@ def rb_pack(data, kind, meta):
             raise ValueError('Розмір даних має бути %d байт (як у блоці).' % (rows * 4))
         tab = rb_table(hdr, 2)[0]
         return bytes(hdr) + rb_encode(data, tab)
+    if kind == 'rb19':
+        tab = rb_table(hdr, _w(hdr, 2))[0]
+        frames = meta['frames']
+        total = sum(_RB_SZ[sz] * 32 for _o, sz in frames)
+        if len(data) != total:
+            raise ValueError('Розмір даних має бути %d байт (усі кадри ресурсу).' % total)
+        out = bytearray(hdr)
+        if len(out) & 1:
+            out.append(0)
+        newo = {}
+        pos = 0
+        for o, sz in frames:
+            k = _RB_SZ[sz] * 32
+            newo[o] = len(out)
+            out += rb_encode(data[pos:pos + k], tab)
+            pos += k
+        if len(out) >= 0x8000:
+            raise ValueError('Ресурс завеликий: зсуви кадрів мають бути менші за 32 КБ.')
+        for q in meta['lrefs']:
+            struct.pack_into('>H', out, q, newo[_w(hdr, q)])
+        return bytes(out)
     if kind == 'rb13':
         n = hdr[1]
         tab = rb_table(hdr, 2 + 2 * n)[0]
@@ -430,6 +520,10 @@ def rb_scan_one(rom, o, entry):
         d = rb_res13(r, o)
         return [o, sum(len(f[2]) for f in d['frames']), d['end'] - o, 'rb13',
                 _rb13_meta(r, o, d, entry[4].get('refs', ()))] if d else None
+    if entry[3] == 'rb19':
+        d = rb_res19(r, o)
+        return [o, sum(len(f[2]) for f in d['frames']), d['end'] - o, 'rb19',
+                _rb19_meta(r, o, d, entry[4].get('refs', ()))] if d else None
     if entry[3] == 'rbt':
         t = rb_table(r, o + 2)
         if not t:
@@ -474,4 +568,4 @@ def probe_block(rom, off, kind, max_size, strict):
     return None
 
 
-BEHAVIORS = {'rbs': RBFmt, 'rb13': RBFmt, 'rbt': RBFmt}
+BEHAVIORS = {'rbs': RBFmt, 'rb13': RBFmt, 'rbt': RBFmt, 'rb19': RBFmt}
