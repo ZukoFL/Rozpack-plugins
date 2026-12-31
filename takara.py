@@ -1,14 +1,14 @@
 # -*- coding: utf-8 -*-
-"""Плагін Rozpack. Takara: бітовий LZ Battle Arena Toshinden (GB).
+"""Плагін Rozpack. Takara: бітовий LZ Battle Arena Toshinden (GB), набори тайлів Samurai Shodown (MD).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Takara (бітовий LZ на GB: Battle Arena Toshinden)'
-PLATFORMS = ('gb',)
+NAME = 'Takara (Battle Arena Toshinden GB, Samurai Shodown MD)'
+PLATFORMS = ('gb', 'md')
 ORDER = 80
-FORMATS = {'tkbt': 'Takara LZ (GB)'}
+FORMATS = {'tkbt': 'Takara LZ (GB)', 'tkss': 'Samurai Shodown: набір тайлів (маски)'}
 
 
 # =====================================================================
@@ -348,11 +348,185 @@ class TKFmt(Fmt):
         return []
 
 
+# =====================================================================
+#  Samurai Shodown (MD): набори тайлів. Таблиці за індексом набору (знаходяться за кодом $1FD0/$20E2):
+#  режим, к-сть тайлів (0 = 256) і три байти адреси (старший, середній, молодший — окремі таблиці).
+#  Режими тайла: 0 — 8 байтів маски непорожніх пікселів + півбайти кольорів (молодший першим);
+#  1 — 4 площини, на площину байт-маска «новий байт / повтор попереднього» по рядках;
+#  2 — те саме по стовпцях. Розпаковувач $2248 пише в буфер $FFD000, звідти DMA; бійців гра потім
+#  складає з цих тайлів. Режим 3 — карти фонів (не графіка, не показуються). Набори можна переносити.
+# =====================================================================
+_TKS_SIG = _re.compile(rb'\x41\xf9(....)\x10\x30\x20\x00\x48\x40\x41\xf9(....)\x10\x30\x20\x00\xe1\x48'
+                       rb'\x41\xf9(....)\x10\x30\x20\x00\x20\x40\x43\xf9(....)', _re.S)
+_TKS_CNT = _re.compile(rb'\x41\xf9(....)\x10\x30\x10\x00\x66\x04\x30\x3c\x01\x00', _re.S)
+
+
+def tks_dec_tile(d,o,m):
+    t=bytearray(32)
+    if m==0:
+        mk=d[o:o+8]; q=o+8; ph=1; cur=0
+        for r in range(8):
+            row=0
+            for c in range(8):
+                v=0
+                if mk[r]>>(7-c)&1:
+                    ph^=1
+                    if ph==0: cur=d[q]; q+=1; v=cur&15
+                    else: v=cur>>4
+                row=row<<4|v
+            t[4*r:4*r+4]=row.to_bytes(4,'big')
+        return bytes(t),q
+    q=o
+    for pl in range(4):
+        hb=0x10<<pl; lb=0x01<<pl
+        mk=d[q]; q+=1; cur=0
+        for k in range(8):
+            if mk>>(7-k)&1: cur=d[q]; q+=1
+            if m==1:   # row k
+                for j in range(8):
+                    if cur>>(7-j)&1: t[4*k+(j>>1)]|= hb if j%2==0 else lb
+            else:      # column k
+                for rr in range(8):
+                    if cur>>(7-rr)&1: t[4*rr+(k>>1)]|= hb if k%2==0 else lb
+    return bytes(t),q
+def tks_dec_set(d,p,m,n):
+    out=bytearray(); q=p
+    for _ in range(n):
+        t,q=tks_dec_tile(d,q,m); out+=t
+    return bytes(out),q-p
+def tks_enc_tile(t,m):
+    if m==0:
+        mk=bytearray(8); nib=[]
+        for r in range(8):
+            row=int.from_bytes(t[4*r:4*r+4],'big')
+            for c in range(8):
+                v=row>>(28-4*c)&15
+                if v: mk[r]|=0x80>>c; nib.append(v)
+        if len(nib)&1: nib.append(0)
+        return bytes(mk)+bytes(nib[k]|nib[k+1]<<4 for k in range(0,len(nib),2))
+    out=bytearray()
+    for pl in range(4):
+        hb=0x10<<pl; lb=0x01<<pl
+        bs=[]
+        for k in range(8):
+            v=0
+            for j in range(8):
+                if m==1: r,c=k,j
+                else: r,c=j,k
+                if t[4*r+(c>>1)]&(hb if c%2==0 else lb): v|=0x80>>j
+            bs.append(v)
+        mk=0; dat=bytearray(); prev=0
+        for k,v in enumerate(bs):
+            if v!=prev: mk|=0x80>>k; dat.append(v); prev=v
+        out.append(mk); out+=dat
+    return bytes(out)
+def tks_enc_set(u,m):
+    return b''.join(tks_enc_tile(u[k:k+32],m) for k in range(0,len(u),32))
+
+
+def tks_tables(rom):
+    r = bytes(rom)
+    m = _TKS_SIG.search(r)
+    c = _TKS_CNT.search(r)
+    if not m or not c:
+        return None
+    hi, mid, lo, md = (int.from_bytes(m.group(k), 'big') for k in (1, 2, 3, 4))
+    cnt = int.from_bytes(c.group(1), 'big')
+    n = hi - mid
+    if not (0 < n < 0x400 and mid - lo == n and max(hi, md, cnt) + n <= len(r)):
+        return None
+    return hi, mid, lo, md, cnt, n
+
+
+def tks_scan(rom):
+    t = tks_tables(rom)
+    if not t:
+        return []
+    hi, mid, lo, md, cnt, n = t
+    r = bytes(rom)
+    out = []
+    for i in range(n):
+        m = r[md + i]
+        if m > 2:
+            continue
+        k = r[cnt + i] or 256
+        p = r[hi + i] << 16 | r[mid + i] << 8 | r[lo + i]
+        if p + 8 > len(r):
+            continue
+        try:
+            u, cl = tks_dec_set(r, p, m, k)
+        except IndexError:
+            continue
+        out.append([p, len(u), cl, 'tkss', {'i': i, 'm': m, 'n': k, 'refs': (lo + i,), 'tab': (hi, mid, lo)}])
+    if len(out) < 16:
+        return []
+    out.sort(key=lambda e: e[0])
+    return out
+
+
+class TKSFmt(Fmt):
+    """Samurai Shodown: набір тайлів можна переносити (адреса — у трьох байтових таблицях)."""
+    WARN_BIGGER = True
+
+    def pointers(self, app, e):
+        return list(e[4]['refs'])
+
+    def meta_lines(self, app, e):
+        return ['набір тайлів №%d, режим %d (%s), %d тайлів' % (e[4]['i'], e[4]['m'],
+                ('маска + півбайти', 'площини по рядках', 'площини по стовпцях')[e[4]['m']], e[4]['n'])]
+
+    def pack_for(self, rom, e, data):
+        try:
+            u, cl = tks_dec_set(bytes(rom), e[0], e[4]['m'], e[4]['n'])
+        except IndexError:
+            u = None
+        if u == bytes(data):
+            return bytes(rom[e[0]:e[0] + e[2]])
+        return tks_pack(data, e[4])
+
+    def repoint(self, app, entry, target, ptrs):
+        m = entry[4]
+        if m['refs'][0] not in ptrs:
+            return 0
+        hi, mid, lo = m['tab']
+        i = m['i']
+        app.rom[hi + i] = target >> 16 & 0xFF
+        app.rom[mid + i] = target >> 8 & 0xFF
+        app.rom[lo + i] = target & 0xFF
+        return 1
+
+    def reprobe(self, app, e):
+        try:
+            u, cl = tks_dec_set(bytes(app.rom), e[0], e[4]['m'], e[4]['n'])
+        except IndexError:
+            return None
+        return [e[0], len(u), cl, 'tkss', e[4]]
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        try:
+            u, cl = tks_dec_set(bytes(app.rom), target, entry[4]['m'], entry[4]['n'])
+        except IndexError:
+            return []
+        return [[target, len(u), cl, 'tkss', entry[4]]]
+
+
+def tks_pack(data, meta):
+    if len(data) != meta['n'] * 32:
+        raise ValueError('розмір даних має лишитися %d байтів (%d тайлів)' % (meta['n'] * 32, meta['n']))
+    return tks_enc_set(bytes(data), meta['m'])
+
+
 def detect(rom, platform):
+    if platform == 'md':
+        return tks_tables(rom) is not None
     return platform == 'gb' and _TK_SIG.search(bytes(rom), 0, 0x4000) is not None
 
 
 def scan_tables(rom, platform):
+    if platform == 'md':
+        return tks_scan(rom)
     return tk_scan(rom) if platform == 'gb' else []
 
 
@@ -361,17 +535,26 @@ def scan_full(rom, platform, opt):
 
 
 def unpack(rom, e):
+    if e[3] == 'tkss':
+        try:
+            return tks_dec_set(bytes(rom), e[0], e[4]['m'], e[4]['n'])
+        except IndexError:
+            return None
     x = tk_decode(rom, e[0])
     return (x[0], e[2]) if x else None
 
 
 def pack(data, kind, meta):
+    if kind == 'tkss':
+        return tks_pack(data, meta)
     return tk_encode(data)
 
 
 def probe_block(rom, off, kind, max_size, strict):
+    if kind == 'tkss':
+        return None
     x = tk_decode(rom, off)
     return (len(x[0]), x[1]) if x else None
 
 
-BEHAVIORS = {'tkbt': TKFmt}
+BEHAVIORS = {'tkbt': TKFmt, 'tkss': TKSFmt}
