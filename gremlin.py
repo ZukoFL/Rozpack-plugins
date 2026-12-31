@@ -1,14 +1,14 @@
 # -*- coding: utf-8 -*-
-"""Плагін Rozpack. Gremlin Graphics: LZ графіки Top Gear (SNES).
+"""Плагін Rozpack. Gremlin Graphics: LZ графіки Top Gear (SNES), байт-коди графіки Top Gear 2 (SNES).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Gremlin Graphics (Top Gear SNES)'
+NAME = 'Gremlin Graphics (Top Gear, Top Gear 2 SNES)'
 PLATFORMS = ('snes',)
 ORDER = 78
-FORMATS = {'grtg': 'Gremlin LZ (Top Gear SNES)'}
+FORMATS = {'grtg': 'Gremlin LZ (Top Gear SNES)', 'tg2s': 'Байт-коди Top Gear 2 (SNES)'}
 
 
 # =====================================================================
@@ -314,12 +314,215 @@ class GremlinFmt(Fmt):
         return [x] if x else []
 
 
+# =====================================================================
+#  Top Gear 2 (SNES): байт-коди Activision/Top Gear 2 MD зі словами в порядку SNES (молодший байт перший) —
+#  розпаковувачі $9F:BF14 і $81:DE85. Адреси блоків розкидані по різних місцях (імедіати в коді, записи трас
+#  $87:8000, таблиця машин $8B:F350 з 16-байтними записами…), тож перелік 171 блоку графіки зібрано заздалегідь
+#  (за кодом, таблицями й трасою розпаковувачів в емуляторі) і перевіряється при скануванні. Лише на місці.
+# =====================================================================
+def _tg2_dec(r, o, maxo=0x10000, be=False):
+    """(дані, довжина потоку) або None."""
+    out = bytearray(); q = o; L = len(r)
+    try:
+        while True:
+            c = r[q]; q += 1
+            if c == 0: break
+            if c < 0x40:
+                out += r[q:q + c]; q += c
+                if q > L: return None
+            elif c < 0x50:
+                if len(out) < 2: return None
+                d = (out[-1] - out[-2]) & 255; v = out[-1]
+                for _ in range(c - 0x40 + 3): v = (v + d) & 255; out.append(v)
+            elif c < 0x60:
+                if len(out) < 4: return None
+                if be:
+                    w = out[-2] << 8 | out[-1]; p = out[-4] << 8 | out[-3]
+                else:
+                    w = out[-2] | out[-1] << 8; p = out[-4] | out[-3] << 8
+                d = (w - p) & 0xFFFF
+                for _ in range(c - 0x50 + 2):
+                    w = (w + d) & 0xFFFF
+                    out += bytes((w >> 8, w & 255)) if be else bytes((w & 255, w >> 8))
+            elif c < 0x70:
+                if len(out) < 1: return None
+                out += bytes((out[-1],)) * (c - 0x60 + 3)
+            elif c < 0x80:
+                if len(out) < 2: return None
+                out += bytes(out[-2:]) * (c - 0x70 + 2)
+            else:
+                if c < 0xC0: dist = c - 0x80 + 3; n = 3
+                elif c < 0xE0:
+                    b = r[q]; q += 1; dist = ((c & 3) << 8 | b) + 3; n = ((c - 0xC0) >> 2) + 4
+                else:
+                    b = r[q]; n = r[q + 1] + 5; q += 2; dist = ((c - 0xE0) << 8 | b) + 3
+                if dist > len(out): return None
+                for _ in range(n): out.append(out[-dist])
+            if len(out) > maxo: return None
+    except IndexError:
+        return None
+    return bytes(out), q - o
+
+
+def _tg2_enc(data, be=False):
+    data = bytes(data); n = len(data)
+    INF = 1 << 30
+    # match finder
+    heads = {}
+    m3 = [0] * n; m11 = [0] * n; d11 = [0] * n; mL = [0] * n; dL = [0] * n; d3 = [0] * n
+    for i in range(n):
+        if i + 3 <= n:
+            key = data[i:i + 3]
+            lst = heads.get(key)
+            if lst:
+                cnt = 0
+                for s in reversed(lst):
+                    d = i - s
+                    if d > 8194: break
+                    if d < 3: continue
+                    lim = min(260, n - i)
+                    L = 3
+                    while L < lim and data[s + L] == data[i + L]: L += 1
+                    if d <= 66 and not m3[i]: m3[i] = 1; d3[i] = d
+                    if d <= 1026 and L > m11[i]: m11[i] = min(L, 11); d11[i] = d
+                    if L > mL[i]: mL[i] = L; dL[i] = d
+                    cnt += 1
+                    if cnt > 512 or mL[i] == lim: break
+                lst.append(i)
+            else:
+                heads[key] = [i]
+    cost = [INF] * (n + 1); how = [None] * (n + 1); cost[n] = 1   # 00 в кінці
+    for i in range(n - 1, -1, -1):
+        best = INF; bh = None
+        for L in range(1, min(63, n - i) + 1):
+            v = 1 + L + cost[i + L]
+            if v < best: best, bh = v, ('L', L)
+        # повтори й арифметика
+        if i >= 1:
+            v0 = data[i - 1]; k = 0
+            while k < 18 and i + k < n and data[i + k] == v0: k += 1
+            for L in range(3, k + 1):
+                if 1 + cost[i + L] < best: best, bh = 1 + cost[i + L], ('R', L)
+        if i >= 2:
+            dd = (data[i - 1] - data[i - 2]) & 255; v = data[i - 1]; k = 0
+            while k < 18 and i + k < n:
+                v = (v + dd) & 255
+                if data[i + k] != v: break
+                k += 1
+            for L in range(3, k + 1):
+                if 1 + cost[i + L] < best: best, bh = 1 + cost[i + L], ('A', L)
+            k = 0
+            while k < 17 and i + 2 * k + 1 < n and data[i + 2 * k] == data[i - 2] and data[i + 2 * k + 1] == data[i - 1]: k += 1
+            for W in range(2, k + 1):
+                if 1 + cost[i + 2 * W] < best: best, bh = 1 + cost[i + 2 * W], ('W', W)
+        if i >= 4:
+            if be:
+                w = data[i - 2] << 8 | data[i - 1]; p = data[i - 4] << 8 | data[i - 3]
+            else:
+                w = data[i - 2] | data[i - 1] << 8; p = data[i - 4] | data[i - 3] << 8
+            dd = (w - p) & 0xFFFF; k = 0
+            while k < 17 and i + 2 * k + 1 < n:
+                w = (w + dd) & 0xFFFF
+                lo, hi = (w >> 8, w & 255) if be else (w & 255, w >> 8)
+                if data[i + 2 * k] != lo or data[i + 2 * k + 1] != hi: break
+                k += 1
+            for W in range(2, k + 1):
+                if 1 + cost[i + 2 * W] < best: best, bh = 1 + cost[i + 2 * W], ('V', W)
+        if m3[i] and 1 + cost[i + 3] < best: best, bh = 1 + cost[i + 3], ('C3', 3)
+        for L in range(4, m11[i] + 1):
+            if 2 + cost[i + L] < best: best, bh = 2 + cost[i + L], ('C11', L)
+        for L in range(5, mL[i] + 1):
+            if 3 + cost[i + L] < best: best, bh = 3 + cost[i + L], ('CL', L)
+        cost[i], how[i] = best, bh
+    out = bytearray(); i = 0
+    while i < n:
+        k, L = how[i]
+        if k == 'L': out.append(L); out += data[i:i + L]; i += L
+        elif k == 'R': out.append(0x60 + L - 3); i += L
+        elif k == 'A': out.append(0x40 + L - 3); i += L
+        elif k == 'W': out.append(0x70 + L - 2); i += 2 * L
+        elif k == 'V': out.append(0x50 + L - 2); i += 2 * L
+        elif k == 'C3': out.append(0x80 + d3[i] - 3); i += 3
+        elif k == 'C11':
+            d = d11[i] - 3; out += bytes((0xC0 | (L - 4) << 2 | d >> 8, d & 255)); i += L
+        else:
+            d = dL[i] - 3; out += bytes((0xE0 | d >> 8, d & 255, L - 5)); i += L
+    out.append(0)
+    return bytes(out)
+
+
+
+_TG2_OFFS = (
+    '800 15e30 940 4c6 140 3ea 6a0 4838 37c8 4134 393c 590 451e 3ae2 3a20 41fe 3e8 1d26 1fca 5a4 21c 26a 75a '
+    '2aa 8ae 8aa 6cc 6b4 6a6 7e 72 7e 72 7e 12 71d9 4ac0 6469 15d73 3dd9 2e8 534 2e8 50e 85c 944 8e2 946 a44 '
+    '4015 1028 1054 fc8 a84 ace 182f7 3e0 112 4e2 430 4e0 49c 3b0 4d0 304 3b0 486 4c8 4f6 3f6 634 88c 308 716 '
+    '38e 4b6 3ee 428 de f4 822 2fc 2dc 1aee 8e0 8a4 8b8 60a 656 55a 5a4 56a 4d4 5a2 48a 6e4 4da 5c4 498 55a '
+    'de 40a 538 446 722 118a 1b40 114e 260 504 6e0 8c2 2ae2 f04 10b0 82e b56 456 70a 316 bb2 b22 1279a 124e '
+    '2c5 1526 392 3bb 109 2a09 234c 7560 aa0 69fa 17aa 3a0 7c14 8a 133 bd 2f 1e8 e8f a5 279 81 26 8c 8e7 820 '
+    '48fd d33 56b 4c2 145 832 253 12b5 18 237 385 4c3 512 2f0a 730 7a 6220 1966 272 bf 5027 '
+)
+
+
+def _tg2_list():
+    o = 0
+    out = []
+    for x in ''.join(_TG2_OFFS).split():
+        o += int(x, 16)
+        out.append(o)
+    return out
+
+
+def tg2_detect(rom):
+    return len(rom) == 0x100000 and bytes(rom[0x7FC0:0x7FCA]) == b'TOP GEAR 2'
+
+
+def tg2_scan(rom):
+    if not tg2_detect(rom):
+        return []
+    r = bytes(rom)
+    out = []
+    for o in _tg2_list():
+        x = _tg2_dec(r, o, 0x10000, False)
+        if not x or len(x[0]) < 32:
+            continue
+        out.append([o, len(x[0]), x[1], 'tg2s', {}])
+    if len(out) < 160:      # інша версія гри: перелік не підходить
+        return []
+    return out
+
+
+class TopGear2Fmt(Fmt):
+    """Top Gear 2 (SNES): лише на місці (посилання на блоки дуже різнорідні)."""
+    WARN_BIGGER = True
+
+    def in_place(self, dlg):
+        return True
+
+    def in_place_why(self, dlg):
+        return 'адреси блоків записані в коді й таблицях гри у різних форматах, тож блок замінюється лише на місці'
+
+    def in_place_err(self, dlg):
+        return 'адреси блоків записані в коді й таблицях гри у різних форматах — блок можна лише замінити на місці.'
+
+    def pack_for(self, rom, e, data):
+        x = _tg2_dec(bytes(rom), e[0], 0x10000, False)
+        if x and x[0] == bytes(data):
+            return bytes(rom[e[0]:e[0] + e[2]])
+        return _tg2_enc(data, False)
+
+    def reprobe(self, app, e):
+        x = _tg2_dec(bytes(app.rom), e[0], 0x10000, False)
+        return [e[0], len(x[0]), x[1], 'tg2s', {}] if x else None
+
+
 def detect(rom, platform):
-    return platform == 'snes' and bytes(rom).find(_GR_SIG) >= 0
+    return platform == 'snes' and (bytes(rom).find(_GR_SIG) >= 0 or tg2_detect(rom))
 
 
 def scan_tables(rom, platform):
-    return gr_scan(rom) if platform == 'snes' else []
+    if platform != 'snes':
+        return []
+    return tg2_scan(rom) or gr_scan(rom)
 
 
 def scan_full(rom, platform, opt):
@@ -327,16 +530,23 @@ def scan_full(rom, platform, opt):
 
 
 def unpack(rom, e):
+    if e[3] == 'tg2s':
+        return _tg2_dec(bytes(rom), e[0], 0x10000, False)
     return gr_dec(bytes(rom), e[0])
 
 
 def pack(data, kind, meta):
+    if kind == 'tg2s':
+        return _tg2_enc(data, False)
     return gr_enc(data)
 
 
 def probe_block(rom, off, kind, max_size, strict):
+    if kind == 'tg2s':
+        x = _tg2_dec(bytes(rom), off, 0x10000, False)
+        return (len(x[0]), x[1]) if x else None
     x = gr_dec(bytes(rom), off)
     return [off, len(x[0]), x[1], 'grtg', {}] if x else None
 
 
-BEHAVIORS = {'grtg': GremlinFmt}
+BEHAVIORS = {'grtg': GremlinFmt, 'tg2s': TopGear2Fmt}
