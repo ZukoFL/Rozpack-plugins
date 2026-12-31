@@ -5,10 +5,11 @@
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Argonaut Games (SNES): Scooby-Doo Mystery'
+NAME = 'Argonaut Games (SNES): Scooby-Doo Mystery, Star Fox'
 PLATFORMS = ('snes',)
 ORDER = 66
-FORMATS = {'aglz': 'Argonaut LZ, 9-бітні коди (Scooby-Doo Mystery)'}
+FORMATS = {'aglz': 'Argonaut LZ, 9-бітні коди (Scooby-Doo Mystery)',
+           'sfxl': 'Star Fox: LZ з кінця потоку (Super FX)'}
 
 # =====================================================================
 #  Блок: [розмір, 2 байти][перший байт як є][потік бітів, молодший біт першим].
@@ -298,12 +299,306 @@ class AgFmt(Fmt):
         return max(entry[2], entry[4].get('room', 0))
 
 
+# =====================================================================
+#  Star Fox (SNES, Super FX). 2D-графіка (заставки, портрети, шрифти, панелі) стиснута LZ, який читає потік
+#  з кінця назад і пише результат теж з кінця: розпаковувач — програма Super FX $01:B302. Блок закінчується
+#  [2 байти][розмір, 2 байти, старший першим]; перед ними 32-бітні слова (старший байт першим), біти беруться
+#  з молодшого, у першому слові верхній одиничний біт — межа. Команди: 3 біти n (7 — довше: біт 0 → 4 біти + 7,
+#  біт 1 → 10 біт, 0 → 18 біт) — n байтів як є; далі повтор: 2 біти довжини (2 / 3 / 4 / ще 2 біти: 5, 6,
+#  7 + 2 біти, 8 біт) і відстань 8 / 12 / 14 / 16 біт. Гра передає Super FX адресу КІНЦЯ потоку
+#  (у коді: JSR $AB95/$ABCD з 6 байтами після нього або LDA #…/STA $700062 і банк у $700064).
+#  Потік не може перетинати межу банку (32 КБ). Блок можна переносити — адреси кінця переписуються.
+# =====================================================================
+class _SfBR:
+    def __init__(s,r,e):
+        s.r=r; s.p=e
+    def word(s):
+        s.p-=4
+        if s.p<0: raise ValueError('eof')
+        return int.from_bytes(s.r[s.p:s.p+4],'big')
+
+def sf_dec(r,e,maxsize=0x10000):
+    """e = end offset (exclusive) in ROM. -> (data, start offset)"""
+    if e<8: return None
+    size=(r[e-2]<<8)|r[e-1]
+    if size==0 or size>maxsize: return None
+    br=_SfBR(r,e-4)
+    buf=br.word()
+    out=bytearray(size); pos=size
+    def bit():
+        nonlocal buf
+        c=buf&1; buf>>=1
+        if buf==0:
+            w=br.word()
+            c=w&1; buf=(w>>1)|0x80000000
+        return c
+    def bits(n):
+        v=0
+        for _ in range(n): v=(v<<1)|bit()
+        return v
+    try:
+        while True:
+            n=bits(3)
+            if n:
+                if n==7:
+                    if bit()==0: n=bits(4)+7
+                    else:
+                        n=bits(10)
+                        if n==0: n=bits(18)
+                for _ in range(n):
+                    if pos<=0: return None
+                    pos-=1; out[pos]=bits(8)
+            if pos==0: break
+            k=bits(2); ob=8
+            if k==0: L=2
+            elif k==1:
+                L=3; ob=8 if bit() else 14
+            else:
+                if k==2: L=4
+                else:
+                    k2=bits(2)
+                    if k2==3: L=bits(8)
+                    elif k2==2: L=bits(2)+7
+                    else: L=k2+5
+                if bit()==0: ob=16
+                else: ob=8 if bit() else 12
+            d=bits(ob)
+            for _ in range(L):
+                if pos<=0: return None
+                pos-=1
+                if pos+d>=size or d==0: return None
+                out[pos]=out[pos+d]
+    except ValueError:
+        return None
+    return bytes(out), br.p
+
+def _sf_field(n):
+    if n<7: return 3
+    if n<23: return 8
+    if n<1024: return 14
+    return 32
+
+def sf_enc(data, extra=b'\0\0'):
+    N=len(data)
+    if not 0<N<0x10000: raise ValueError('size')
+    rev=data[::-1]
+    INF=1<<60
+    base=[INF]*(N+1); base[0]=0; bfrom=[None]*(N+1)
+    R=[INF]*(N+1); rfrom=[None]*(N+1)
+    heads={}
+    from collections import deque
+    dq=deque(); pm=[INF,None]
+    # windows: class -> (lo,hi,field)
+    for i in range(N+1):
+        # literal run ending at i: min over j of base[j]+8(i-j)+field(i-j)
+        best=INF; bj=None
+        for j in range(max(0,i-22),i+1):
+            if base[j]<INF:
+                c=base[j]+8*(i-j)+_sf_field(i-j)
+                if c<best: best=c; bj=j
+        # longer runs: approximate by scanning sparse candidates
+        if i>22:
+            # окно j в [i-1023, i-23]: монотонна черга мінімумів base[j]-8j
+            j=i-23
+            if base[j]<INF:
+                v=base[j]-8*j
+                while dq and dq[-1][0]>=v: dq.pop()
+                dq.append((v,j))
+            while dq and dq[0][1]<i-1023: dq.popleft()
+            if dq:
+                c=dq[0][0]+8*i+14
+                if c<best: best=c; bj=dq[0][1]
+            if i>1023:
+                j=i-1024
+                if base[j]<INF and base[j]-8*j<pm[0]: pm[0]=base[j]-8*j; pm[1]=j
+                if pm[1] is not None:
+                    c=pm[0]+8*i+32
+                    if c<best: best=c; bj=pm[1]
+        R[i]=best; rfrom[i]=bj
+        if i==N: break
+        # matches from i (after run)
+        if R[i]<INF and i+2<=N:
+            key=rev[i:i+2]
+            cands=heads.get(key,())
+            bestL={}
+            for j in reversed(cands[-256:]):
+                d=i-j
+                if d>=65536: break
+                L=2
+                while i+L<N and L<255 and rev[i+L]==rev[j+L]: L+=1
+                cls=0 if d<256 else 1 if d<4096 else 2 if d<16384 else 3
+                if L>bestL.get(cls,(0,0))[0]: bestL[cls]=(L,d)
+            for cls,(Lm,d) in bestL.items():
+                dc = 10 if d<256 else 14 if d<4096 else 17
+                for L in list(range(2,min(Lm,12)+1))+([Lm] if Lm>12 else []):
+                    if L==2:
+                        if d>=256: continue
+                        c=2+8
+                    elif L==3:
+                        if d<256: c=3+8
+                        elif d<16384: c=3+14
+                        else: continue
+                    else:
+                        lc=2 if L==4 else 4 if L<=6 else 6 if L<=10 else 12
+                        c=lc+dc
+                    v=R[i]+c
+                    if v<base[i+L]: base[i+L]=v; bfrom[i+L]=(i,L,d)
+        heads.setdefault(rev[i:i+2],[]).append(i)
+    # backtrack
+    toks=[]; i=N; mode='R'
+    while True:
+        if mode=='R':
+            j=rfrom[i]; toks.append(('lit',j,i-j)); i=j; mode='B'
+            if i==0: break
+        else:
+            s,L,d=bfrom[i]; toks.append(('m',L,d)); i=s; mode='R'
+    toks.reverse()
+    bits=[]
+    def put(v,n):
+        for k in range(n-1,-1,-1): bits.append((v>>k)&1)
+    for t in toks:
+        if t[0]=='lit':
+            _,j,n=t
+            if n<7: put(n,3)
+            elif n<23: put(7,3); put(0,1); put(n-7,4)
+            elif n<1024: put(7,3); put(1,1); put(n,10)
+            else: put(7,3); put(1,1); put(0,10); put(n,18)
+            for b in rev[j:j+n]: put(b,8)
+        else:
+            _,L,d=t
+            if L==2: put(0,2); put(d,8)
+            elif L==3:
+                put(1,2)
+                if d<256: put(1,1); put(d,8)
+                else: put(0,1); put(d,14)
+            else:
+                if L==4: put(2,2)
+                elif L<=6: put(3,2); put(L-5,2)
+                elif L<=10: put(3,2); put(2,2); put(L-7,2)
+                else: put(3,2); put(3,2); put(L,8)
+                if d<256: put(1,1); put(1,1); put(d,8)
+                elif d<4096: put(1,1); put(0,1); put(d,12)
+                else: put(0,1); put(d,16)
+    B=len(bits); m=B%32
+    words=[]
+    w0=1<<m
+    for t in range(m): w0|=bits[t]<<t
+    words.append(w0)
+    for k in range(m,B,32):
+        w=0
+        for t in range(32): w|=bits[k+t]<<t
+        words.append(w)
+    out=b''.join(w.to_bytes(4,'big') for w in reversed(words))
+    return out+bytes(extra[:2])+N.to_bytes(2,'big')
+
+
+_SF_SIG = bytes.fromhex('ae31ee11efee213defeeeeee13efee233defee12efee223def3da91621593ea1')
+
+
+def sf_scan(rom):
+    r = bytes(rom)
+    if r.find(_SF_SIG) < 0:
+        return []
+    found = {}
+    for pat in (b'\x20\x95\xab', b'\x20\xcd\xab'):
+        for m in _re.finditer(_re.escape(pat), r):
+            p = m.start()
+            if p >> 15 != 3:
+                continue
+            a = r[p + 3] | r[p + 4] << 8
+            if a >= 0x8000:
+                found.setdefault((r[p + 5], a), set()).add((p + 3, p + 5))
+    for m in _re.finditer(rb'\x8f\x62\x00\x70', r):
+        p = m.start()
+        if p < 3 or r[p - 3] != 0xA9:
+            continue
+        a = r[p - 2] | r[p - 1] << 8
+        if a < 0x8000:
+            continue
+        lo = max(0, p - 40)
+        for m2 in _re.finditer(rb'\x8f\x64\x00\x70', r[lo:p + 40]):
+            q = lo + m2.start()
+            if r[q - 3] == 0xA9:
+                bp = q - 2
+            elif r[q - 2] == 0xA9:
+                bp = q - 1
+            else:
+                continue
+            found.setdefault((r[bp], a), set()).add((p - 2, bp))
+    out = []
+    for (b, a), refs in found.items():
+        e = b * 0x8000 + (a - 0x8000)
+        if not 8 < e <= len(r):
+            continue
+        x = sf_dec(r, e, 0x10000)
+        if x:
+            out.append([x[1], len(x[0]), e - x[1], 'sfxl',
+                        {'E': e, 'refs': sorted(refs), 'room': e - x[1], 'x': r[e - 4:e - 2].hex()}])
+    out.sort()
+    res = []
+    last = -1
+    for o in out:
+        if o[0] >= last:
+            res.append(o)
+            last = o[0] + o[2]
+    return res
+
+
+class SFFmt(Fmt):
+    """Star Fox: гра знає адресу кінця потоку; при перенесенні переписуємо її (слово адреси + байт банку)."""
+
+    def pointers(self, app, e):
+        m = e[4]
+        E = m['E']
+        a = 0x8000 + (E & 0x7FFF)
+        r = app.rom
+        return [w for w, b in m['refs'] if (r[w] | r[w + 1] << 8) == a and r[b] == E >> 15]
+
+    def bank_size(self, dlg):
+        return 0x8000
+
+    def target_problem(self, dlg, tgt):
+        if tgt != dlg.entry[0] and not self.pointers(dlg.app, dlg.entry):
+            return ('Адреси кінця потоку в коді не знайдено: замінити можна лише на тому ж місці.', True)
+        return None
+
+    def repoint(self, app, entry, target, ptrs):
+        m = entry[4]
+        N = entry[1]
+        r = app.rom
+        tail = N.to_bytes(2, 'big')
+        E = None
+        for c in range(target + 8, min(len(r), (target | 0x7FFF) + 1) + 1):
+            if r[c - 2:c] == tail:
+                x = sf_dec(r, c, 0x10000)
+                if x and x[1] == target and len(x[0]) == N:
+                    E = c
+                    break
+        if E is None or (E - 1) >> 15 != target >> 15 or E & 0x7FFF == 0:
+            return 0
+        bmap = dict(m['refs'])
+        n = 0
+        for w in ptrs:
+            b = bmap.get(w)
+            if b is None:
+                continue
+            a = 0x8000 + (E & 0x7FFF)
+            r[w] = a & 0xFF
+            r[w + 1] = a >> 8
+            r[b] = E >> 15
+            n += 1
+        return n
+
+
 def detect(rom, platform):
-    return platform == 'snes' and bytes(rom).find(_SIG) >= 0
+    return platform == 'snes' and (bytes(rom).find(_SIG) >= 0 or bytes(rom).find(_SF_SIG) >= 0)
 
 
 def scan_tables(rom, platform):
-    return ag_scan(rom) if platform == 'snes' else []
+    if platform != 'snes':
+        return []
+    r = bytes(rom)
+    return (ag_scan(rom) if r.find(_SIG) >= 0 else []) + sf_scan(rom)
 
 
 def scan_full(rom, platform, opt):
@@ -311,11 +606,20 @@ def scan_full(rom, platform, opt):
 
 
 def unpack(rom, e):
+    if e[3] == 'sfxl':
+        x = sf_dec(bytes(rom), e[4]['E'], 0x10000)
+        return (x[0], e[2]) if x else None
     x = ag_dec(bytes(rom), e[0])
     return (x[0], max(x[1], e[2])) if x else None
 
 
 def pack(data, kind, meta):
+    if kind == 'sfxl':
+        m = meta or {}
+        b = sf_enc(bytes(data), bytes.fromhex(m.get('x', '0000')))
+        room = m.get('room', 0)
+        # потік читається з кінця: коротший блок вирівнюємо нулями спереду, щоб кінець лишився на місці
+        return bytes(room - len(b)) + b if len(b) < room else b
     n = (meta or {}).get('n')
     if n is not None and len(data) != n:
         raise ValueError('Розмір має бути рівно %d байтів.' % n)
@@ -326,4 +630,4 @@ def probe_block(rom, off, kind, max_size, strict):
     return None
 
 
-BEHAVIORS = {'aglz': AgFmt}
+BEHAVIORS = {'aglz': AgFmt, 'sfxl': SFFmt}
