@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """Плагін Rozpack. Square: Square LZ (Chrono Trigger), Square LZSS (Final Fantasy III/VI, Final Fantasy V),
-LZ і тайловий кодек Front Mission, LZ Secret of Mana, графіка Trials of Mana; Final Fantasy Legend III (Game Boy).
+LZ і тайловий кодек Front Mission, LZ Secret of Mana, графіка Trials of Mana, ресурси Front Mission: Gun Hazard; Final Fantasy Legend III (Game Boy).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
@@ -12,7 +12,8 @@ ORDER = 35
 FORMATS = {'ct': 'Square LZ', 'ff6': 'Square LZSS (FF6)', 'smrpg': 'Square (Super Mario RPG)', 'ff5': 'Square LZSS (FF5)',
            'fmlz': 'Square LZ (Front Mission)', 'fmtl': 'Square тайли (Front Mission)',
            'somlz': 'Square LZ (Secret of Mana)', 'f3z': 'Square: заповнювач + маска (Final Fantasy Legend III)',
-           'tomgs': 'Square: набори графіки (Trials of Mana)', 'tsp': 'Square: нулі + XOR (Trials of Mana)'}
+           'tomgs': 'Square: набори графіки (Trials of Mana)', 'tsp': 'Square: нулі + XOR (Trials of Mana)',
+           'ghz': 'Gun Hazard: ресурси (RLE, маски, LZSS, LZ)'}
 
 
 # ---- Square LZ (Chrono Trigger)
@@ -2602,6 +2603,458 @@ class SquareToMFmt(Fmt):
 
 
 # =====================================================================
+#  Front Mission Series: Gun Hazard (SNES). Таблиця 1112 3-байтних вказівників (C7:D400) на ресурси
+#  [тип 0x2k][дані]: k=0 — як є [u16 n][n]; 1 — RLE півбайтів (тайли 4bpp); 2 — маски нульових байтів
+#  (групи 1/2/4 байти, необов'язкова заміна кольорів); 3/5 — LZSS (12-біт відстань, довжина 3..18);
+#  4/6 — LZ з двома видами копій. 5 і 6 розпаковують «по два пікселі в байті» і переводять у 4bpp.
+#  Ресурс не може перетинати межу банку (64 КБ). Гра при старті рахує суму всіх 16-бітних слів ROM
+#  і порівнює зі словом за $FFAE, тож сума решти слів має бути 0: після кожної вставки її вирівнює
+#  слово за $FFB6 (зарезервоване поле заголовка).
+#  Декодер — E9:6FA2 (таблиця обробників E9:6FC0).
+# =====================================================================
+def gh_chunky2planar(b):
+    out=bytearray()
+    for t in range(0,len(b)-31,32):
+        tl=bytearray(32)
+        for r in range(8):
+            px=[]
+            for k in range(4):
+                v=b[t+r*4+k]; px+= [v>>4, v&15]
+            for pl in range(4):
+                byte=0
+                for p in px: byte=byte<<1|((p>>pl)&1)
+                tl[(pl>>1)*16+r*2+(pl&1)]=byte
+        out+=tl
+    return bytes(out)
+def gh_d_raw(d,o):
+    n=struct.unpack_from('<H',d,o)[0]; return d[o+2:o+2+n],2+n
+def gh_d_rle(d,o):
+    w=struct.unpack_from('<H',d,o)[0]; nt=w>>5
+    if nt==0: return None
+    pos=o+2; ph=0; last=None; px=[]
+    need=nt*64
+    def nib():
+        nonlocal pos,ph
+        v=d[pos]
+        if ph&1: r=v&15; pos+=1
+        else: r=v>>4
+        ph+=1; return r
+    while len(px)<need:
+        v=nib()
+        if v!=last: last=v; px.append(v)
+        else:
+            n=nib()+1; px+= [last]*n
+    px=px[:need]
+    out=bytearray()
+    for t in range(nt):
+        tl=bytearray(32)
+        for r in range(8):
+            for c in range(8):
+                p=px[t*64+r*8+c]
+                for pl in range(4):
+                    if (p>>pl)&1: tl[(pl>>1)*16+r*2+(pl&1)]|=0x80>>c
+        out+=tl
+    end=pos+(1 if ph&1 else 0)
+    return bytes(out),end-o
+def gh_d_mask(d,o):
+    n=struct.unpack_from('<H',d,o)[0]
+    if n==0 or n&31: return None
+    f=d[o+2]; g=f&0x7f
+    if g not in (1,2,4): return None
+    pos=o+3; mp=None
+    if f&0x80:
+        mp=[]
+        for b in d[pos:pos+8]: mp+=[b>>4,b&15]
+        pos+=8
+    groups=32//(8*g); out=bytearray()
+    for t in range(n//32):
+        buf=bytearray()
+        for _ in range(groups):
+            m=d[pos]; pos+=1
+            for bit in range(8):
+                if m>>bit&1: buf+=d[pos:pos+g]; pos+=g
+                else: buf+=bytes(g)
+        if mp:
+            nb=bytearray(32)
+            for r in range(8):
+                for c in range(8):
+                    p=sum(((buf[q*8+r]>>(7-c))&1)<<pl for pl,q in ((0,0),(1,2),(2,1),(3,3)))
+                    p=mp[p]
+                    for pl,q in ((0,0),(1,2),(2,1),(3,3)):
+                        if p>>pl&1: nb[q*8+r]|=0x80>>c
+            buf=nb
+        tl=bytearray(32)
+        for k in range(16): tl[2*k]=buf[k]; tl[2*k+1]=buf[16+k]
+        out+=tl
+    return bytes(out),pos-o
+def gh_d_lzss(d,o):
+    n=struct.unpack_from('<H',d,o)[0]; pos=o+2; out=bytearray()
+    if n==0: return None
+    while True:
+        fl=d[pos]; pos+=1
+        for b in range(8):
+            if fl>>b&1:
+                out.append(d[pos]); pos+=1
+            else:
+                b0,b1=d[pos],d[pos+1]; pos+=2
+                L=(b1&15)+3; dist=b0|(b1>>4)<<8
+                for _ in range(L):
+                    s=len(out)-dist
+                    out.append(out[s] if 0<=s<len(out) else 0)
+                    if len(out)>=n: break
+            if len(out)>=n: return bytes(out[:n]),pos-o
+def gh_d_lz3(d,o):
+    n=struct.unpack_from('<H',d,o)[0]; pos=o+2; out=bytearray()
+    if n==0: return None
+    fl=0; cnt=0
+    def bit():
+        nonlocal fl,cnt,pos
+        if cnt==0: fl=d[pos]; pos+=1; cnt=8
+        b=fl&1; fl>>=1; cnt-=1; return b
+    while len(out)<n:
+        if bit():
+            out.append(d[pos]); pos+=1; continue
+        if bit():
+            b0,b1=d[pos],d[pos+1]
+            if b1&7: L=(b1&7)+2; pos+=2
+            else: L=d[pos+2]+1; pos+=3
+            dist=b0|(b1>>3)<<8
+        else:
+            a=bit(); a=a<<1|bit(); L=a+3   # 3 incs
+            dist=d[pos]; pos+=1
+        for _ in range(L):
+            s=len(out)-dist
+            out.append(out[s] if 0<=s<len(out) else 0)
+            if len(out)>=n: break
+    return bytes(out[:n]),pos-o
+def gh_decode(d,o):
+    t=d[o]
+    f={0:gh_d_raw,1:gh_d_rle,2:gh_d_mask,3:gh_d_lzss,4:gh_d_lz3,5:gh_d_lzss,6:gh_d_lz3}.get(t&15)
+    if t>>4!=2 or not f: return None
+    x=f(d,o+1)
+    if not x: return None
+    u,c=x
+    if t&15 in (5,6): u=gh_chunky2planar(u)
+    return u,c+1
+
+def gh_planar2chunky(b):
+    out=bytearray()
+    for t in range(0,len(b),32):
+        for r in range(8):
+            px=[]
+            for c in range(8):
+                p=0
+                for pl in range(4):
+                    if b[t+(pl>>1)*16+r*2+(pl&1)]&(0x80>>c): p|=1<<pl
+                px.append(p)
+            for k in range(0,8,2): out.append(px[k]<<4|px[k+1])
+    return bytes(out)
+def gh_cands(d,i,head,prev,win,limit=48):
+    n=len(d); res=[]
+    if i+2>n: return res
+    key=d[i]|d[i+1]<<8
+    j=head.get(key,-1); k=0
+    while j>=0 and i-j<=win and k<limit:
+        L=2; m=min(n-i,256)
+        while L<m and d[j+L]==d[i+L]: L+=1
+        res.append((i-j,L)); j=prev[j]; k+=1
+    return res
+def gh_ins(d,i,head,prev):
+    if i+1<len(d):
+        key=d[i]|d[i+1]<<8; prev[i]=head.get(key,-1); head[key]=i
+def gh_lz3_enc(d):
+    n=len(d); INF=1<<60
+    cost=[INF]*(n+1); cost[n]=0; how=[None]*(n+1)
+    head={}; prev=[-1]*n; C=[None]*n
+    for i in range(n):
+        C[i]=gh_cands(d,i,head,prev,8191); gh_ins(d,i,head,prev)
+    for i in range(n-1,-1,-1):
+        best=9+cost[i+1]; bh=None
+        cs=C[i]
+        if cs:
+            ms=max([L for dd,L in cs if dd<=255]+[0]); ma=max(L for dd,L in cs)
+            ma=min(ma,n-i)
+            ms=min(ms,n-i)
+            for L in range(2,min(ma,9)+1):
+                if L>=3 and L<=6 and ms>=L: c=12
+                elif L>=3: c=18
+                else: c=26
+                v=c+cost[i+L]
+                if v<best: best=v; bh=L
+            if ma>9:
+                for L in (ma,):
+                    v=26+cost[i+L]
+                    if v<best: best=v; bh=L
+        cost[i]=best; how[i]=bh
+    # emit
+    bits=[];byts=[];out=bytearray(struct.pack('<H',n))
+    flags=[];stream=[]  # interleave flag bytes lazily
+    res=bytearray(); fpos=-1; fcnt=8
+    def putbit(b):
+        nonlocal fpos,fcnt
+        if fcnt==8: fpos=len(res); res.append(0); fcnt=0
+        if b: res[fpos]|=1<<fcnt
+        fcnt+=1
+    i=0
+    while i<n:
+        L=how[i]
+        if L is None:
+            putbit(1); res.append(d[i]); i+=1; continue
+        cs=C[i]
+        sh=[dd for dd,LL in cs if dd<=255 and LL>=L]
+        if 3<=L<=6 and sh:
+            putbit(0); putbit(0); a=L-3; putbit(a>>1&1); putbit(a&1); res.append(sh[0])
+        else:
+            dd=min(dd for dd,LL in cs if LL>=L)
+            putbit(0); putbit(1)
+            if 3<=L<=9: res+=bytes([dd&255,(dd>>8)<<3|(L-2)])
+            else: res+=bytes([dd&255,(dd>>8)<<3,L-1])
+        i+=L
+    return bytes(out+res)
+def gh_lzss_enc(d):
+    n=len(d); INF=1<<60
+    cost=[INF]*(n+1); cost[n]=0; how=[None]*(n+1)
+    head={}; prev=[-1]*n; C=[None]*n
+    for i in range(n):
+        C[i]=gh_cands(d,i,head,prev,4095); gh_ins(d,i,head,prev)
+    for i in range(n-1,-1,-1):
+        best=9+cost[i+1]; bh=None
+        if C[i]:
+            ma=min(max(L for dd,L in C[i]),18,n-i)
+            for L in range(3,ma+1):
+                v=17+cost[i+L]
+                if v<best: best=v; bh=L
+        cost[i]=best; how[i]=bh
+    res=bytearray(); fpos=-1; fcnt=8
+    def putbit(b):
+        nonlocal fpos,fcnt
+        if fcnt==8: fpos=len(res); res.append(0); fcnt=0
+        if b: res[fpos]|=1<<fcnt
+        fcnt+=1
+    i=0
+    while i<n:
+        L=how[i]
+        if L is None: putbit(1); res.append(d[i]); i+=1; continue
+        dd=min(dd for dd,LL in C[i] if LL>=L)
+        putbit(0); res+=bytes([dd&255,(dd>>8)<<4|(L-3)]); i+=L
+    return struct.pack('<H',n)+bytes(res)
+def gh_rle_enc(d,low5=0):
+    nt=len(d)//32; px=[]
+    for t in range(nt):
+        for r in range(8):
+            for c in range(8):
+                px.append(sum(((d[t*32+(pl>>1)*16+r*2+(pl&1)]>>(7-c))&1)<<pl for pl in range(4)))
+    nib=[]; last=None; i=0
+    while i<len(px):
+        p=px[i]; j=i
+        while j<len(px) and px[j]==p: j+=1
+        L=j-i
+        nib.append(p); last=p; L-=1
+        while L>0:
+            k=min(L,16); nib+= [p,k-1]; L-=k
+        i=j
+    if len(nib)&1: nib.append(0)
+    return struct.pack('<H',nt<<5|low5)+bytes(nib[k]<<4|nib[k+1] for k in range(0,len(nib),2))
+def gh_mask_enc(d):
+    best=None
+    for g in (1,2,4):
+        out=bytearray(struct.pack('<H',len(d))+bytes([g]))
+        for t in range(0,len(d),32):
+            tl=d[t:t+32]; buf=bytes(tl[2*k] for k in range(16))+bytes(tl[2*k+1] for k in range(16))
+            for q in range(0,32,8*g):
+                m=0; dat=bytearray()
+                for b in range(8):
+                    ch=buf[q+b*g:q+b*g+g]
+                    if any(ch): m|=1<<b; dat+=ch
+                out.append(m); out+=dat
+        if best is None or len(out)<len(best): best=bytes(out)
+    return best
+def gh_encode(t,u,meta=None):
+    k=t&15
+    if k==0: return bytes([t])+struct.pack('<H',len(u))+u
+    if k==1: return bytes([t])+gh_rle_enc(u,(meta or {}).get('w5',0))
+    if k==2: return bytes([t])+gh_mask_enc(u)
+    if k in (3,5): return bytes([t])+gh_lzss_enc(gh_planar2chunky(u) if k==5 else u)
+    if k in (4,6): return bytes([t])+gh_lz3_enc(gh_planar2chunky(u) if k==6 else u)
+def gh_px(tl):
+    return [[sum(((tl[(pl>>1)*16+r*2+(pl&1)]>>(7-c))&1)<<pl for pl in range(4)) for c in range(8)] for r in range(8)]
+def gh_tile(px):
+    tl=bytearray(32)
+    for r in range(8):
+        for c in range(8):
+            p=px[r][c]
+            for pl in range(4):
+                if p>>pl&1: tl[(pl>>1)*16+r*2+(pl&1)]|=0x80>>c
+    return tl
+gh_ORDER=sorted(range(16),key=lambda v:(bin(v).count('1'),v))
+def gh_mask_enc2(d,origmap=None):
+    import collections
+    P=[gh_px(d[t:t+32]) for t in range(0,len(d),32)]
+    cnt=collections.Counter(p for t in P for row in t for p in row)
+    maps=[None]
+    used=[c for c,_ in cnt.most_common()]
+    inv={c:gh_ORDER[k] for k,c in enumerate(used)}   # output colour -> stored code
+    m=[0]*16
+    for c,s in inv.items(): m[s]=c
+    free=[s for s in range(16) if s not in inv.values()]
+    rest=[c for c in range(16) if c not in inv]
+    for s,c in zip(free,rest): m[s]=c
+    maps.append(m)
+    if origmap and len(set(origmap))==16: maps.append(list(origmap))
+    best=None
+    for mp in maps:
+        if mp is None: src=d
+        else:
+            iv={c:s for s,c in enumerate(mp)}
+            src=b''.join(gh_tile([[iv[p] for p in row] for row in t]) for t in P)
+        for g in (1,2,4):
+            out=bytearray(struct.pack('<H',len(d))+bytes([g|(0x80 if mp else 0)]))
+            if mp: out+=bytes(mp[2*k]<<4|mp[2*k+1] for k in range(8))
+            for t in range(0,len(src),32):
+                tl=src[t:t+32]; buf=bytes(tl[2*k] for k in range(16))+bytes(tl[2*k+1] for k in range(16))
+                for q in range(0,32,8*g):
+                    mm=0; dat=bytearray()
+                    for b in range(8):
+                        ch=buf[q+b*g:q+b*g+g]
+                        if any(ch): mm|=1<<b; dat+=ch
+                    out.append(mm); out+=dat
+            if best is None or len(out)<len(best): best=bytes(out)
+    return best
+
+
+_GH_TAB = 0x7D400
+_GH_N = 1112
+
+
+def gh_detect(rom):
+    r = rom
+    if len(r) < 0x300000 or bytes(r[0xFFC0:0xFFCA]) != b'GUN HAZARD':
+        return False
+    for i in (0, 1, _GH_N - 1):
+        a = int.from_bytes(r[_GH_TAB + 3 * i:_GH_TAB + 3 * i + 3], 'little')
+        if a < 0xC00000 or (r[a & 0x3FFFFF] >> 4) != 2:
+            return False
+    return True
+
+
+def gh_scan(rom):
+    if not gh_detect(rom):
+        return []
+    r = bytes(rom)
+    out = []
+    for i in range(_GH_N):
+        p = _GH_TAB + 3 * i
+        a = int.from_bytes(r[p:p + 3], 'little') & 0x3FFFFF
+        t = r[a]
+        if t & 15 == 0 or t & 15 > 6:
+            continue                      # як є — не стиснено
+        try:
+            x = gh_decode(r, a)
+        except IndexError:
+            x = None
+        if not x:
+            continue
+        m = {'i': i, 'refs': (p,), 't': t}
+        if t & 15 == 1:
+            m['w5'] = r[a + 1] & 31
+        if t & 15 == 2 and r[a + 3] & 0x80:
+            m['map'] = tuple(v for b in r[a + 4:a + 12] for v in (b >> 4, b & 15))
+        out.append([a, len(x[0]), x[1], 'ghz', m])
+    out.sort(key=lambda e: e[0])
+    return out
+
+
+def gh_pack(data, meta):
+    t = meta['t']
+    k = t & 15
+    if k in (1, 2, 5, 6) and len(data) % 32:
+        raise ValueError('розмір має бути кратний 32 байтам (тайли 4bpp)')
+    if k == 2:
+        return bytes([t]) + gh_mask_enc2(bytes(data), meta.get('map'))
+    if len(data) > 0xFFFF:
+        raise ValueError('завеликий ресурс')
+    return gh_encode(t, bytes(data), meta)
+
+
+def gh_fix_sum(rom):
+    """Сума 16-бітних слів перших 3 МБ без слова $FFAE має бути 0 — вирівнюємо словом $FFB6."""
+    n = min(len(rom), 0x300000) & ~1
+    a = array('H')
+    a.frombytes(bytes(rom[:n]))
+    if sys.byteorder != 'little':
+        a.byteswap()
+    s = (sum(a) - a[0xFFAE // 2]) & 0xFFFF
+    if not s:
+        return False
+    v = (a[0xFFB6 // 2] - s) & 0xFFFF
+    struct.pack_into('<H', rom, 0xFFB6, v)
+    return True
+
+
+class SquareGHFmt(Fmt):
+    """Gun Hazard: ресурси з таблиці вказівників — можна переносити (у межах одного банку)."""
+    WARN_BIGGER = True
+
+    def pointers(self, app, e):
+        return list(e[4]['refs'])
+
+    def target_problem(self, dlg, tgt):
+        return None
+
+    def go_check(self, dlg, tgt, blob):
+        if (tgt >> 16) != ((tgt + len(blob) - 1) >> 16):
+            return ('Перетин банку', 'Ресурс не може перетинати межу банку (64 КБ): гра читає його в межах '
+                    'одного банку. Виберіть інше місце.')
+        if len(dlg.entry) > 4 and dlg.entry[4] and tgt >= 0x400000:
+            return ('Задалеко', 'HiROM не може бути більшим за 4 МБ.')
+        return None
+
+    def meta_lines(self, app, e):
+        names = {1: 'RLE півбайтів', 2: 'маски нульових байтів', 3: 'LZSS', 4: 'LZ', 5: 'LZSS (тайли)', 6: 'LZ (тайли)'}
+        return ['ресурс №%d з таблиці C7:D400, тип %02X (%s)' % (e[4]['i'], e[4]['t'], names.get(e[4]['t'] & 15, '?'))]
+
+    def pack_for(self, rom, e, data):
+        try:
+            x = gh_decode(bytes(rom), e[0])
+        except IndexError:
+            x = None
+        if x and x[0] == bytes(data):
+            return bytes(rom[e[0]:e[0] + e[2]])
+        if len(data) != e[1]:
+            raise ValueError('розмір даних має лишитися %d байтів' % e[1])
+        return gh_pack(data, e[4])
+
+    def repoint(self, app, entry, target, ptrs):
+        n = 0
+        for p in entry[4]['refs']:
+            if p in ptrs:
+                app.rom[p:p + 3] = (0xC00000 | target).to_bytes(3, 'little')
+                n += 1
+        return n
+
+    def after_refs(self, app, entry, target, ptrs, data_len, state):
+        return ', оновлено контрольну суму гри ($FFB6)' if gh_fix_sum(app.rom) else ''
+
+    def reprobe(self, app, e):
+        try:
+            x = gh_decode(bytes(app.rom), e[0])
+        except IndexError:
+            x = None
+        return [e[0], len(x[0]), x[1], 'ghz', e[4]] if x else None
+
+    REPROBE_KEEP_OFF = False
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        try:
+            x = gh_decode(bytes(app.rom), target)
+        except IndexError:
+            x = None
+        return [[target, len(x[0]), x[1], 'ghz', entry[4]]] if x else []
+
+
+# =====================================================================
 #  Підключення до Rozpack
 # =====================================================================
 def scan_tables(rom, platform):
@@ -2609,13 +3062,13 @@ def scan_tables(rom, platform):
         return f3_scan(rom)
     if platform != 'snes':
         return []
-    return fm_scan(rom) or tom_scan(rom) or som_scan(rom)
+    return fm_scan(rom) or tom_scan(rom) or som_scan(rom) or gh_scan(rom)
 
 
 def scan_full(rom, platform, opt):
     if platform != 'snes':
         return []
-    if fm_table(rom) is not None or _SOM_SIG.search(bytes(rom)) or _TOM_SIG.search(bytes(rom)):
+    if fm_table(rom) is not None or _SOM_SIG.search(bytes(rom)) or _TOM_SIG.search(bytes(rom)) or gh_detect(rom):
         return []
     if ff6_decoder(rom) is not None:
         return ff6_scan(rom)
@@ -2629,6 +3082,11 @@ def scan_full(rom, platform, opt):
 
 
 def unpack(rom, e):
+    if entry_fmt(e) == 'ghz':
+        try:
+            return gh_decode(bytes(rom), e[0])
+        except IndexError:
+            return None
     if entry_fmt(e) == 'tomgs':
         return tom_dec(rom, e[0])
     if entry_fmt(e) == 'tsp':
@@ -2657,6 +3115,8 @@ def pack(data, kind, meta):
     m = meta or {}
     if kind in ('tomgs', 'tsp') and m.get('n', m.get('tiles', 0) * 32) and len(data) != m.get('n', m.get('tiles', 0) * 32):
         raise ValueError('Розмір даних має лишитися %d байтів.' % m.get('n', m.get('tiles', 0) * 32))
+    if kind == 'ghz':
+        return gh_pack(data, m)
     if kind == 'tomgs':
         return tom_enc(data, m['h'])
     if kind == 'tsp':
@@ -2683,4 +3143,4 @@ def pack(data, kind, meta):
 
 BEHAVIORS = {'ct': SquareCTFmt, 'ff6': SquareFF6Fmt, 'smrpg': SquareSMRPGFmt, 'ff5': SquareFF5Fmt,
              'fmlz': SquareFMFmt, 'fmtl': SquareFMFmt, 'somlz': SquareSoMFmt, 'f3z': SquareF3Fmt,
-             'tomgs': SquareToMFmt, 'tsp': SquareToMFmt}
+             'tomgs': SquareToMFmt, 'tsp': SquareToMFmt, 'ghz': SquareGHFmt}
