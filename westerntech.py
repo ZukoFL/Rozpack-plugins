@@ -5,10 +5,10 @@
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Western Technologies (Spider-Man: The Animated Series)'
+NAME = 'Western Technologies (Spider-Man: The Animated Series, X-Men)'
 PLATFORMS = ('md',)
 ORDER = 82
-FORMATS = {'wtsm': 'Western Technologies LZ (Spider-Man MD)'}
+FORMATS = {'wtsm': 'Western Technologies LZ (Spider-Man MD)', 'xmbk': 'X-Men: банк спрайтів (тайли з маскою нулів)'}
 
 
 # =====================================================================
@@ -186,25 +186,313 @@ class WesternTechFmt(MDGameBigFmt):
         return [[target, len(x[0]), x[1], 'wtsm', m]]
 
 
+# =====================================================================
+#  X-Men (MD): спрайти. Банк тайлів B: слово перед B — зсув до таблиці кадрів [n][n записів по 6 байтів:
+#  слово зсув кадру, байт, байт прапорців, слово зсув списку тайлів]. Кадр: байт прапорців (біт 7 завжди;
+#  біт 3 — «показати інший кадр» + слово зсуву, далі наступний кадр; біт 0 — +4 байти), 8 байтів, далі
+#  шматки [байт розмір/прапорці][5 байтів][слова тайлів]; байт із бітом 7 — кінець кадру (і початок
+#  наступного), біти 7+6 — перехід на слово-зсув. Список: [слово][n][n слів]…[0].
+#  Слово тайла: біт 15 — тайл із маскою нулів (4 групи: байт-прапорці, старший біт першим, 1 = нульовий
+#  байт, 0 = байт іде далі), інакше 32 байти як є; решта бітів — зсув від B. Блок = усі тайли банку за
+#  порядком зсувів; вставка — на місці, кожен тайл у свій розмір (тайл із маскою доповнюється нульовими
+#  байтами як даними, тож непрозорих байтів може бути не більше, ніж в оригіналі).
+# =====================================================================
+_XM_SIG = bytes.fromhex('343c0003323c00071018e308650812d851c9fff8600812fc000051c9ffee51caffe4')
+_XM_TAB = bytes.fromhex('01020304020406080306090c04080c10') + b'\x01' * 16 + bytes(224)
+
+
+def _xm_w(r, o):
+    return (r[o] << 8) | r[o + 1]
+
+
+def _xm_s(r, o):
+    v = (r[o] << 8) | r[o + 1]
+    return v - 0x10000 if v & 0x8000 else v
+
+
+def _xm_frames(r, start, pos, seen, limit=6000):
+    """Обійти кадри від start; pos: позиція слова тайла -> слово. False — щось не так."""
+    N = len(r)
+    todo = [start]
+    jseen = set()
+    while todo:
+        a = todo.pop()
+        if a in seen or a in jseen:
+            continue
+        if not 0 <= a < N - 12:
+            return False
+        f0 = r[a]
+        if not f0 & 0x80:
+            continue
+        if f0 & 0x40:
+            jseen.add(a)
+            todo.append(a + _xm_s(r, a))
+            continue
+        seen.add(a)
+        if len(seen) > limit:
+            return False
+        if f0 & 8:
+            todo.append(a + 2 + _xm_s(r, a + 2))
+            todo.append(a + 4)
+            continue
+        q = a + (12 if f0 & 1 else 8)
+        special = f0 & 4
+        while True:
+            if q >= N:
+                return False
+            pf = r[q]
+            q += 1
+            if pf & 0x20:
+                q += 5
+            elif special:
+                q += 7
+            else:
+                q += 5
+                for _ in range(_XM_TAB[pf]):
+                    if q + 2 > N:
+                        return False
+                    pos[q] = _xm_w(r, q)
+                    q += 2
+            if q >= N:
+                return False
+            if r[q] & 0x80:
+                todo.append(q)
+                break
+    return True
+
+
+def _xm_mlen(r, o):
+    q = o
+    for _ in range(4):
+        if q >= len(r):
+            return None
+        f = r[q]
+        q += 9 - bin(f).count('1')
+    return q - o
+
+
+def xm_bank(r, B):
+    """-> dict(tiles=[(зсув, маска, довжина)], pos={позиція: слово}, start, end, gaps) або None"""
+    N = len(r)
+    if B < 4 or B >= N or B & 1:
+        return None
+    T = B - 2 + _xm_s(r, B - 2)
+    if not B - 0x8000 <= T < B - 2:
+        return None
+    cnt = _xm_w(r, T)
+    if not 0 < cnt < 0x100 or T + 2 + 6 * cnt > B:
+        return None
+    pos = {}
+    seen = set()
+    lo = T
+    for k in range(cnt):
+        a = T + 2 + 6 * k
+        st = a + _xm_s(r, a)
+        if not _xm_frames(r, st, pos, seen):
+            return None
+        off = _xm_s(r, a + 4)
+        if off:
+            q = a + 4 + off
+            if not 0 <= q < B:
+                return None
+            lo = min(lo, q)
+            q += 2
+            while True:
+                if q + 2 > B:
+                    return None
+                n = _xm_w(r, q)
+                q += 2
+                if n == 0:
+                    break
+                if n > 0x80:
+                    return None
+                for _ in range(n):
+                    pos[q] = _xm_w(r, q)
+                    q += 2
+    if not pos or min(pos) < B - 0x10000 or max(pos) >= B:
+        return None
+    lo = min(lo, min(seen) if seen else lo, min(pos))
+    byoff = {}
+    for w in pos.values():
+        o = w & 0x7FFF
+        m = bool(w & 0x8000)
+        if byoff.get(o, m) != m:
+            return None
+        byoff[o] = m
+    tiles = []
+    end = 0
+    gaps = False
+    for o in sorted(byoff):
+        if o < end:
+            return None                     # тайли перекриваються — це не банк
+        if o > end:
+            gaps = True
+        ln = _xm_mlen(r, B + o) if byoff[o] else 32
+        if ln is None or B + o + ln > N:
+            return None
+        tiles.append((o, byoff[o], ln))
+        end = o + ln
+    return {'tiles': tiles, 'pos': pos, 'start': lo, 'end': B + end, 'gaps': gaps}
+
+
+def _xm_mdec(r, o):
+    out = bytearray()
+    q = o
+    for _ in range(4):
+        f = r[q]
+        q += 1
+        for b in range(8):
+            if f & (0x80 >> b):
+                out.append(0)
+            else:
+                out.append(r[q])
+                q += 1
+    return bytes(out)
+
+
+def xm_unpack(r, B):
+    b = xm_bank(r, B)
+    if not b:
+        return None
+    d = b''.join(_xm_mdec(r, B + o) if m else bytes(r[B + o:B + o + 32]) for o, m, ln in b['tiles'])
+    return d, b
+
+
+def _xm_menc(t, size=None):
+    """Тайл із маскою; size — рівно стільки байтів (доповнюємо нульовими байтами як даними)."""
+    nz = [sum(1 for x in t[g * 8:g * 8 + 8] if x) for g in range(4)]
+    need = 4 + sum(nz)
+    if size is None:
+        size = need
+    if need > size or size > 36:
+        return None
+    extra = size - need
+    out = bytearray()
+    for g in range(4):
+        grp = t[g * 8:g * 8 + 8]
+        lit = [x != 0 for x in grp]
+        for b in range(8):
+            if extra and not lit[b]:
+                lit[b] = True
+                extra -= 1
+        f = 0
+        for b in range(8):
+            if not lit[b]:
+                f |= 0x80 >> b
+        out.append(f)
+        out += bytes(grp[b] for b in range(8) if lit[b])
+    return bytes(out)
+
+
+def xm_pack(r, e, data):
+    """Новий вміст області блоку e (від e[0], e[2] байтів)."""
+    B = e[4]['B']
+    b = xm_bank(r, B)
+    if not b:
+        raise ValueError('банк спрайтів не знайдено')
+    tiles = b['tiles']
+    if len(data) != 32 * len(tiles):
+        raise ValueError('у банку %d тайлів — розмір даних має лишитися %d байтів' % (len(tiles), 32 * len(tiles)))
+    st = e[0]
+    out = bytearray(r[st:st + e[2]])
+    new = [bytes(data[i * 32:i * 32 + 32]) for i in range(len(tiles))]
+    plan = []
+    ok = True
+    for (o, m, ln), t in zip(tiles, new):
+        if m:
+            x = _xm_menc(t, ln)
+            if x is None:
+                ok = False
+                break
+            plan.append((o, x))
+        else:
+            plan.append((o, t))
+    if ok:
+        for o, x in plan:
+            out[B + o - st:B + o - st + len(x)] = x
+        return bytes(out)
+    bad = sum(1 for (o, m, ln), t in zip(tiles, new) if m and _xm_menc(t, ln) is None)
+    raise ValueError('%d тайл(ів) мають більше непрозорих пікселів, ніж в оригіналі, і не влазять у свій розмір '
+                     '(кожен тайл банку лишається на своєму місці)' % bad)
+
+
+def xm_scan(rom):
+    r = bytes(rom)
+    if r.find(_XM_SIG) < 0:
+        return []
+    N = len(r)
+    cands = set()
+    for i in range(0, N - 4, 2):
+        v = (r[i] << 24) | (r[i + 1] << 16) | (r[i + 2] << 8) | r[i + 3]
+        if 0x200 <= v < N and not v & 1:
+            cands.add(v)
+    out = []
+    for B in sorted(cands):
+        b = xm_bank(r, B)
+        if not b:
+            continue
+        out.append([b['start'], 32 * len(b['tiles']), b['end'] - b['start'], 'xmbk', {'B': B}])
+    # області банків не мають перетинатися
+    res = []
+    last = -1
+    for e in sorted(out):
+        if e[0] >= last:
+            res.append(e)
+            last = e[0] + e[2]
+    return res
+
+
+class XMenFmt(Fmt):
+    """X-Men: банк спрайтів вставляється лише на своє місце."""
+
+    def in_place(self, dlg):
+        return True
+
+    def in_place_why(self, dlg):
+        return 'тайли банку знаходять за зсувами в кадрах'
+
+    def blob(self, dlg, d, comp):
+        try:
+            dlg.err = None
+            return xm_pack(bytes(dlg.app.rom), dlg.entry, d)
+        except ValueError as ex:
+            dlg.err = str(ex)
+            return bytes(dlg.app.rom[dlg.entry[0]:dlg.entry[0] + dlg.entry[2]])
+
+    def pack_for(self, rom, e, data):
+        return xm_pack(bytes(rom), e, data)
+
+    def reprobe(self, app, e):
+        x = xm_unpack(bytes(app.rom), e[4]['B'])
+        return [e[0], len(x[0]), e[2], 'xmbk', e[4]] if x else None
+
+
 def detect(rom, platform):
     return platform == 'md' and bytes(rom).find(_WS_SIG) >= 0
 
 
 def scan_tables(rom, platform):
-    return ws_scan(rom) if platform == 'md' else []
+    return ws_scan(rom) + xm_scan(rom) if platform == 'md' else []
 
 
 def unpack(rom, e):
+    if e[3] == 'xmbk':
+        x = xm_unpack(bytes(rom), e[4]['B'])
+        return (x[0], e[2]) if x else None
     return ws_decode(rom, e[0])
 
 
 def pack(data, kind, meta):
+    if kind == 'xmbk':
+        raise ValueError('банк X-Men пакується лише разом із ROM')
     return ws_encode(data)
 
 
 def probe_block(rom, off, kind, max_size, strict):
+    if kind == 'xmbk':
+        return None
     x = ws_decode(rom, off)
     return (len(x[0]), x[1]) if x else None
 
 
-BEHAVIORS = {'wtsm': WesternTechFmt}
+BEHAVIORS = {'wtsm': WesternTechFmt, 'xmbk': XMenFmt}
