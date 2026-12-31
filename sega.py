@@ -3,13 +3,13 @@
 (Kosinski з таблиці 16-бітних зсувів і з коду гри), Streets of Rage (Kosinski і Enigma з таблиць рівнів),
 Golden Axe II (RLE клітинок рівня), Shinobi III (LZ групами по 8 елементів), Batman Returns (LZ бітовим потоком),
 Ghouls'n Ghosts (Nemesis з таблиці 16-бітних зсувів), Home Alone 2 (рядки тайлів і кадри спрайтів), Ristar (Kosinski з байтами-описувачами),
-Phantasy Star II (тайли з масками).
+Phantasy Star II (тайли з масками), Evander Holyfield's 'Real Deal' Boxing (набори спрайтів зі словником половинок тайлів).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Sega (Comix Zone, Sonic the Hedgehog 2, Sonic Compilation, Sonic Crackers, Streets of Rage, Golden Axe II, Shinobi III, Batman Returns, Ghouls\'n Ghosts, Home Alone 2, Ristar, Phantasy Star II)'
+NAME = 'Sega (Comix Zone, Sonic the Hedgehog 2, Sonic Compilation, Sonic Crackers, Streets of Rage, Golden Axe II, Shinobi III, Batman Returns, Ghouls\'n Ghosts, Home Alone 2, Ristar, Phantasy Star II, Evander Holyfield\'s Boxing)'
 PLATFORMS = ('md',)
 ORDER = 62
 FORMATS = {'czl': 'Sega LZSS (тайли)', 'czm': 'Sega LZSS (карта)', 'czb': 'Sega, словник',
@@ -18,7 +18,8 @@ FORMATS = {'czl': 'Sega LZSS (тайли)', 'czm': 'Sega LZSS (карта)', 'cz
            'brlz': 'Batman Returns LZ (бітовий)', 'nemw': 'Nemesis (16-бітна таблиця)',
            'kosp': 'Kosinski з байтами-описувачами (Ristar)', 'h2rw': 'Home Alone 2: рядки тайлів', 'h2sp': 'Home Alone 2: кадри спрайтів',
            'shp': 'Shinobi III LZ (Sonic Crackers, блок)', 'shc': 'Shinobi III LZ (Sonic Crackers, запис списку)',
-           'ps2t': 'Phantasy Star II: тайли з масками'}
+           'ps2t': 'Phantasy Star II: тайли з масками',
+           'ehsp': "Evander Holyfield: набір спрайтів (словник половинок тайлів)"}
 
 
 # =====================================================================
@@ -3030,10 +3031,284 @@ class PS2Fmt(Fmt):
         return max(entry[2], entry[4].get('room', 0))
 
 
+# =====================================================================
+#  Evander Holyfield's 'Real Deal' Boxing: набори спрайтів зі словником половинок тайлів.
+#  Набір: [u32 зсув словника][u32 зсув списків][u32 розмір словника або вказівник][u32 к-сть груп кадрів]
+#  [u32 к-сть записів][u32 к-сть слів у списках], далі групи [слово к-сть][слово зсув], записи по 8 байтів
+#  [dx][dy][розмір спрайта][к-сть тайлів][s32 зсув списку від кінця запису], списки слів (по 2 на тайл:
+#  номер половинки = зсув у словнику / 4) і сам словник — шматки по 16 байтів (4 рядки тайла), що
+#  можуть перекриватися з кроком 4 байти. Набори лежать у ROM як є або всередині блоків brlz.
+#  Розпаковане — усі тайли всіх списків поспіль (у порядку списків). Пакування заново будує словник
+#  (жадібно, з перекриттями) і переписує номери в списках; розмір набору не змінюється.
+# =====================================================================
+def eh_parse(u, b=0, pool_len=None, absolute=False, dl=None):
+    """Повертає (заголовок, зсув словника, довжина словника, [(зсув списку, к-сть тайлів)…] за адресою) або None."""
+    n = len(u)
+    if b + 24 > n:
+        return None
+    h = struct.unpack_from('>6I', u, b)
+    if not (0 < h[4] < 0x1000 and 0 < h[5] < 0x10000 and h[1] < 0x40000):
+        return None
+    ne = h[1] - 0x18 - 8 * h[4]
+    if ne < 0 or ne & 3 or ne // 4 > 0x400:
+        return None
+    po = h[0]
+    if absolute and po >= b and po - b == h[1] + 2 * h[5]:
+        po -= b
+    if po != h[1] + 2 * h[5] or b + po > n:
+        return None
+    rs = b + 0x18 + ne
+    lists = []
+    for i in range(h[4]):
+        r = rs + 8 * i
+        c = u[r + 3]
+        o = struct.unpack_from('>i', u, r + 4)[0]
+        lists.append((r + 8 + o - b, c))
+    s = sorted(set(lists))
+    if len(s) != len(lists) or s[0][0] != h[1]:
+        return None
+    q = h[1]
+    for l, c in s:
+        if l != q or c == 0:
+            return None
+        q += 4 * c
+    if q != po:
+        return None
+    w = struct.unpack_from('>%dH' % h[5], u, b + h[1])
+    avail = n - b - po
+    if pool_len is not None:
+        avail = min(avail, pool_len)
+    cand = []
+    if not dl:
+        cand.append((4 * max(w) + 16, False, w))
+    if dl is None or dl:
+        # номери записано різницями (гра додає їх при завантаженні набору в RAM)
+        t = 0
+        ix = []
+        for x in w:
+            t = (t + x) & 0xFFFF
+            if t & 0x8000:
+                break
+            ix.append(t)
+        else:
+            cand.append((4 * max(ix) + 16, True, ix))
+    cand = [c for c in cand if c[0] <= avail]
+    if not cand:
+        return None
+    need, isdl, ix = min(cand, key=lambda c: c[0])
+    if pool_len is None:
+        pool_len = h[2] if not isdl and need <= h[2] <= min(need + 0x100, avail) else need
+    return h, po, pool_len, s, isdl, ix
+
+
+def eh_tiles(u, b, info):
+    h, po, pl, s, dl, ix = info
+    p = b + po
+    out = bytearray()
+    for i in ix:
+        out += u[p + 4 * i:p + 4 * i + 16]
+    return bytes(out)
+
+
+def eh_pool(halves):
+    pool = bytearray()
+    win = {}
+    idx = []
+    for hv in halves:
+        a = win.get(hv)
+        if a is not None:
+            idx.append(a >> 2)
+            continue
+        k = 0
+        for kk in (12, 8, 4):
+            if len(pool) >= kk and pool[-kk:] == hv[:kk]:
+                k = kk
+                break
+        st = len(pool) - k
+        pool += hv[k:]
+        for a in range(max(0, st - 12) & ~3, len(pool) - 15, 4):
+            win.setdefault(bytes(pool[a:a + 16]), a)
+        idx.append(st >> 2)
+    return pool, idx
+
+
+def eh_build(data, meta):
+    """Новий набір: незмінна голова + списки з новими номерами + словник (доповнений нулями)."""
+    pre = meta['pre']
+    s = meta['lists']
+    pl = meta['pool']
+    nt = sum(c for l, c in s)
+    if len(data) != nt * 32:
+        raise ValueError('розмір даних має бути рівно %d байтів (%d тайлів)' % (nt * 32, nt))
+    halves = [bytes(data[i:i + 16]) for i in range(0, len(data), 16)]
+    pool, idx = eh_pool(halves)
+    room = pl
+    if meta.get('grow'):
+        room = max(pl, meta['grow'] - len(pre) - 2 * len(idx))
+    if len(pool) > room:
+        raise ValueError('після змін різних шматків тайлів забагато: словник займає %d байтів, а місця лише %d — '
+                         'повторюйте однакові рядки або спростіть малюнок' % (len(pool), room))
+    if len(pool) > pl:
+        pl = (len(pool) + 3) & ~3
+    if max(idx) > (0x7FFF if meta.get('dl') else 0xFFFF):
+        raise ValueError('словник завеликий')
+    if meta.get('dl'):
+        dd = []
+        t = 0
+        for i in idx:
+            dd.append((i - t) & 0xFFFF)
+            t = i
+        idx = dd
+    lst = struct.pack('>%dH' % len(idx), *idx)
+    return bytes(pre) + lst + bytes(pool) + bytes(pl - len(pool))
+
+
+def eh_scan(rom, brl):
+    r = bytes(rom)
+    out = []
+    cnt = 0
+    grow = r[0x3180:0x3186] == bytes.fromhex('43f9ffff0000') and r[0x31a6:0x31b4] == bytes.fromhex('2c290010e58e06460018dc892346')
+    for e in brl:
+        x = br_decode(r, e[0])
+        if not x:
+            continue
+        u = x[0]
+        info = eh_parse(u, 0)
+        if not info:
+            continue
+        h, po, pl, s, dl, ix = info
+        cnt += 1
+        nt = sum(c for l, c in s)
+        m = {'z': 1, 'refs': e[4]['refs'], 'pre': u[:h[1]], 'lists': tuple(s), 'pool': len(u) - po, 'dl': dl}
+        if grow and any(0x31FC <= p < 0x322C for p in e[4]['refs']):
+            m['grow'] = 0x4400     # набір боксера: гра розпаковує його в $FF0000 або $FF4400
+        out.append([e[0], nt * 32, e[2], 'ehsp', m])
+    if not cnt:
+        return out
+    # набори без стискання прямо в ROM
+    n = len(r)
+    for b in range(0, n - 24, 2):
+        if r[b + 16] or r[b + 17] or r[b + 20] or r[b + 21] or r[b] or r[b + 4] or r[b + 5]:
+            continue
+        info = eh_parse(r, b, None, True)
+        if not info:
+            continue
+        h, po, pl, s, dl, ix = info
+        nt = sum(c for l, c in s)
+        out.append([b, nt * 32, po + pl, 'ehsp', {'z': 0, 'refs': (), 'pre': r[b:b + h[1]], 'lists': tuple(s),
+                                                   'pool': pl, 'dl': dl}])
+    out.sort(key=lambda e: e[0])
+    for a, c in zip(out, out[1:]):
+        if a[0] + a[2] > c[0]:
+            a[2] = c[0] - a[0]       # потік brlz «позичає» перше слово наступного блоку
+    return out
+
+
+def eh_unpack(rom, e):
+    m = e[4]
+    if m['z']:
+        x = br_decode(rom, e[0])
+        if not x:
+            return None
+        u, b = x[0], 0
+    else:
+        u, b = bytes(rom), e[0]
+    info = eh_parse(u, b, m['pool'], True, m.get('dl', False))
+    if not info:
+        return None
+    return eh_tiles(u, b, info), e[2]
+
+
+def eh_pack(data, meta):
+    st = eh_build(data, meta)
+    return br_encode(st) if meta['z'] else st
+
+
+class EHFmt(BatmanReturnsFmt):
+    """Набори спрайтів Evander Holyfield: у ROM — лише на місці, у блоках brlz — як brlz."""
+
+    def in_place(self, dlg):
+        return not dlg.entry[4]['z'] or not dlg.entry[4]['refs']
+
+    def in_place_why(self, dlg):
+        return 'набір лежить у ROM поруч з іншими, і гра знаходить його за місцем, тож він замінюється лише на місці'
+
+    def in_place_err(self, dlg):
+        return 'набір лежить у ROM поруч з іншими, тож його можна лише замінити на місці.'
+
+    def pointers(self, app, e):
+        return list(e[4]['refs'])
+
+    def meta_lines(self, app, e):
+        m = e[4]
+        return ['набір спрайтів: %d кадрів-шматків, %d тайлів; словник половинок тайлів %d байтів%s'
+                % (len(m['lists']), sum(c for l, c in m['lists']), m['pool'], ' (у блоці brlz)' if m['z'] else '')]
+
+    def pack_for(self, rom, e, data):
+        x = eh_unpack(rom, e)
+        if x and x[0] == bytes(data):
+            return bytes(rom[e[0]:e[0] + e[2]])
+        return eh_pack(data, e[4])
+
+    def reprobe(self, app, e):
+        x = eh_unpack(app.rom, e)
+        if not x:
+            return None
+        if e[4]['z']:
+            y = br_decode(app.rom, e[0])
+            return [e[0], len(x[0]), y[1], 'ehsp', e[4]]
+        return [e[0], len(x[0]), e[2], 'ehsp', e[4]]
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found) or not entry[4]['z']:
+            return []
+        y = br_decode(app.rom, target)
+        x = eh_unpack(app.rom, [target] + list(entry[1:]))
+        return [[target, len(x[0]), y[1], 'ehsp', entry[4]]] if x and y else []
+
+
+def _br_extra(rom, br):
+    """Блоки brlz, які br_scan пропустив через перекриття (останнє слово попереднього блоку — перше слово
+    наступного): вказівники на них — 32-бітні в тих самих таблицях."""
+    r = bytes(rom)
+    have = {e[0] for e in br}
+    out = []
+    for e in br:
+        for p in e[4]['refs']:
+            for q in (p - 4, p + 4):
+                if q < 0 or q + 4 > len(r):
+                    continue
+                a = struct.unpack_from('>I', r, q)[0]
+                if a in have or a & 1 or not (e[0] < a < e[0] + e[2] + 4) or a + 0x100 > len(r):
+                    continue
+                x = br_decode(r, a)
+                if x and len(x[0]) >= 0x100 and x[1] * 10 < len(x[0]) * 9:
+                    have.add(a)
+                    pk = struct.pack('>I', a)
+                    refs = []
+                    i = r.find(pk)
+                    while i >= 0:
+                        if not i & 1:
+                            refs.append(i)
+                        i = r.find(pk, i + 1)
+                    refs = tuple(refs)
+                    out.append([a, len(x[0]), x[1], 'brlz', {'refs': refs}])
+    return out
+
+
 def scan_tables(rom, platform):
     if platform != 'md':
         return []
-    return (cz_scan(rom) + s2_scan(rom) + ga_scan(rom) + sh_scan(rom) + br_scan(rom) + nemw_scan(rom) + h2_scan(rom)
+    br = br_scan(rom)
+    eh = eh_scan(rom, br + _br_extra(rom, br)) if br else []
+    if eh:
+        eo = {e[0] for e in eh}
+        br = [e for e in br if e[0] not in eo]
+        al = sorted(br + eh, key=lambda e: e[0])
+        for a, c in zip(al, al[1:]):
+            if 0 < a[0] + a[2] - c[0] <= 2:
+                a[2] = c[0] - a[0]       # останнє слово потоку brlz — перше слово наступного блоку
+    return (cz_scan(rom) + s2_scan(rom) + ga_scan(rom) + sh_scan(rom) + br + eh + nemw_scan(rom) + h2_scan(rom)
             + kosp_scan(rom) + ps2_scan(rom))
 
 
@@ -3056,6 +3331,8 @@ def unpack(rom, e):
     if f == 'brlz':
         x = br_decode(rom, e[0])
         return (x[0], x[1]) if x else None
+    if f == 'ehsp':
+        return eh_unpack(rom, e)
     if f in ('h2rw', 'h2sp'):
         return h2_unpack(rom, e)
     if f == 'kosp':
@@ -3081,6 +3358,8 @@ def pack(data, kind, meta):
         return ga_rle_encode(data)
     if kind == 'brlz':
         return br_encode(data)
+    if kind == 'ehsp':
+        return eh_pack(data, meta)
     if kind == 'kosp':
         return kosp_encode(data)
     if kind == 'ps2t':
@@ -3128,4 +3407,4 @@ def probe_block(rom, off, kind, max_size, strict):
 BEHAVIORS = {'czl': ComixChainFmt, 'czm': ComixChainFmt, 'czb': ComixDictFmt,
              'kosw': KosTabFmt, 'nemw': KosTabFmt, 'garl': GaRleFmt, 'shr': ShinobiFmt, 'sht': ShinobiFmt, 'shl': ShinobiFmt,
              'brlz': BatmanReturnsFmt, 'shp': CrackersFmt, 'shc': CrackersFmt, 'h2rw': H2Fmt, 'h2sp': H2Fmt, 'kosp': MDGameBigFmt,
-             'ps2t': PS2Fmt}
+             'ps2t': PS2Fmt, 'ehsp': EHFmt}
