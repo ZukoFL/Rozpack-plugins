@@ -15,7 +15,8 @@ FORMATS = {'pucr': 'Griptonite: Pucrunch (LZ + RLE з гамма-кодами)',
            'hpgs': 'Griptonite: бітовий LZ без заголовка ресурсу (фони; лише заміна на місці)',
            'hpga': 'Griptonite: байтовий LZ/RLE (кадри спрайтів)',
            'hpfs': 'Griptonite: набір кадрів спрайта (байтовий LZ/RLE, RLE BIOS, сирі; The Return of the King, The Two Towers)',
-           'hpgt': 'Griptonite: набір тайлів з кодами Хаффмана (The Third Age)'}
+           'hpgt': 'Griptonite: набір тайлів з кодами Хаффмана (The Third Age)',
+           'hpec': 'Griptonite: кадри спрайтів поспіль (байтовий LZ/RLE, 007: Everything or Nothing)'}
 
 # ============================== Pucrunch (The Two Towers) ==============================
 # =====================================================================
@@ -1585,12 +1586,150 @@ def detect(rom, platform):
     return pu_detect(rom, platform) or hp_detect(rom, platform)
 
 
+# =====================================================================
+#  007: Everything or Nothing (BJBE). Кадри спрайтів — той самий байтовий LZ/RLE (decA; розпаковувач у IWRAM),
+#  записи анімацій [тип][кадр][дані анімації][0] або [кадр][дані][0][тип] вказують на перший кадр, наступні
+#  кадри лежать одразу за ним (вирівняні на 4, проміжок — нулі); гра знаходить їх не за довжиною потоку,
+#  тож кожен кадр перепаковується у своє місце (решта — нулі). Блок — ланцюжок кадрів; лише на місці.
+# =====================================================================
+def _ec_ok(r, o, minsz=32):
+    x = decA(r, o, 0x10000)
+    if x and len(x[0]) >= minsz and len(x[0]) % 32 == 0 and x[1] <= len(x[0]) * 0.9:
+        return x
+    return None
+
+
+_EC_CACHE = {}
+
+
+def ec_scan(rom, others=()):
+    r = bytes(rom)
+    if r[0xac:0xb0] not in (b'BJBE', b'BJBP') or r.find(_HP_SIG) < 0:
+        return []
+    import zlib
+    key = (len(r), zlib.crc32(r))
+    if _EC_CACHE.get('k') == key:
+        return [list(e[:4]) + [dict(e[4])] for e in _EC_CACHE['v']]
+    n = len(r)
+    A = array('I')
+    A.frombytes(r[:n & ~3])
+    if sys.byteorder != 'little':
+        A.byteswap()
+    N = len(A)
+    lo, hi = 0x8000000, 0x8000000 + n
+    bases = {}
+    for i in range(1, N - 3):
+        v = A[i]
+        if lo <= v < hi and not v & 3 and lo <= A[i + 1] < hi and A[i + 2] == 0 and (A[i - 1] < 16 or A[i + 3] < 16):
+            o = v - lo
+            if o in bases:
+                continue
+            x = _ec_ok(r, o)
+            if x:
+                bases[o] = x
+    ex = sorted(others)
+
+    def clash(a, b):
+        return any(x < b and a < y for x, y in ex)
+    res = []
+    used = set()
+    for o in sorted(bases):
+        if o in used or clash(o, o + bases[o][1]):
+            continue
+        fr = [(o, bases[o])]
+        while True:
+            p, x = fr[-1]
+            e = p + x[1]
+            a = (e + 3) & ~3
+            if any(r[e:a]) or a in bases or a in used:
+                break
+            y = _ec_ok(r, a, 64)
+            if not y or clash(a, a + y[1]):
+                break
+            fr.append((a, y))
+        # місце кожного кадру — до початку наступного (останнього — до вирівняного кінця)
+        meta = []
+        for k, (p, x) in enumerate(fr):
+            slot = (fr[k + 1][0] if k + 1 < len(fr) else ((p + x[1] + 3) & ~3)) - p
+            meta.append([p - o, len(x[0]), slot])
+            used.add(p)
+        tot = sum(m[1] for m in meta)
+        room = meta[-1][0] + meta[-1][2]
+        res.append([o, tot, room, 'hpec', {'fr': meta}])
+    # ланцюжки не повинні перетинатися
+    res.sort()
+    out = []
+    end = -1
+    for e in res:
+        if e[0] < end:
+            continue
+        out.append(e)
+        end = e[0] + e[2]
+    _EC_CACHE['k'] = key
+    _EC_CACHE['v'] = out
+    return [list(e[:4]) + [dict(e[4])] for e in out]
+
+
+def ec_unpack(rom, e):
+    r = bytes(rom)
+    out = bytearray()
+    for off, sz, slot in e[4]['fr']:
+        x = decA(r, e[0] + off, 0x10000)
+        if not x or len(x[0]) != sz:
+            return None
+        out += x[0]
+    return bytes(out), e[2]
+
+
+def ec_pack(data, meta):
+    fr = meta['fr']
+    if len(data) != sum(f[1] for f in fr):
+        raise ValueError('розмір даних має бути рівно %d байтів (кадри: %s)' % (
+            sum(f[1] for f in fr), ', '.join(str(f[1]) for f in fr)))
+    out = bytearray()
+    q = 0
+    for k, (off, sz, slot) in enumerate(fr):
+        z = decA_enc(bytes(data[q:q + sz]), 2)
+        q += sz
+        if len(z) > slot:
+            raise ValueError('кадр %d (з %d) після стиснення займає %d байтів, а місця лише %d — спростіть цей кадр'
+                             % (k + 1, len(fr), len(z), slot))
+        out += z + bytes(slot - len(z))
+    return bytes(out)
+
+
+class ECFmt(Fmt):
+    """Ланцюжок кадрів 007 EoN: кожен кадр — у своє місце, лише на місці."""
+
+    def in_place(self, dlg):
+        return True
+
+    def in_place_why(self, dlg):
+        return 'кадри лежать поспіль і гра знаходить їх за місцем, тож ланцюжок замінюється лише на місці'
+
+    def in_place_err(self, dlg):
+        return 'кадри лежать поспіль і гра знаходить їх за місцем, тож ланцюжок можна лише замінити на місці.'
+
+    def meta_lines(self, app, e):
+        fr = (e[4] or {}).get('fr', [])
+        return ['кадрів у ланцюжку: %d (розміри: %s байтів)' % (len(fr), ', '.join(str(f[1]) for f in fr[:12])
+                                                               + (' …' if len(fr) > 12 else ''))]
+
+    def pack_for(self, rom, e, data):
+        x = ec_unpack(rom, e)
+        if x and x[0] == bytes(data):
+            return bytes(rom[e[0]:e[0] + e[2]])
+        return ec_pack(data, e[4])
+
+
 def scan_tables(rom, platform):
     out = []
     if pu_detect(rom, platform):
         out += pu_scan_tables(rom, platform)
     if hp_detect(rom, platform):
         out += hp_scan_tables(rom, platform)
+        if bytes(rom[0xac:0xb0]) in (b'BJBE', b'BJBP'):
+            out += ec_scan(rom, [(e[0], e[0] + e[2]) for e in out])
     return out
 
 
@@ -1599,17 +1738,23 @@ def scan_full(rom, platform, opt):
 
 
 def unpack(rom, e):
+    if e[3] == 'hpec':
+        return ec_unpack(rom, e)
     return pu_unpack(rom, e) if e[3] == 'pucr' else hp_unpack_e(rom, e)
 
 
 def pack(data, kind, meta):
+    if kind == 'hpec':
+        return ec_pack(data, meta)
     return pu_pack(data, kind, meta) if kind == 'pucr' else hp_pack(data, kind, meta)
 
 
 def probe_block(rom, off, kind, max_size, strict):
+    if kind == 'hpec':
+        return None
     if kind == 'pucr':
         return pu_probe_block(rom, off, kind, max_size, strict)
     return hp_probe_block(rom, off, kind, max_size, strict)
 
 
-BEHAVIORS = {'pucr': PUFmt, 'hpgb': HPFmt, 'hpgs': HPFmt, 'hpga': HPFmt, 'hpfs': FSFmt, 'hpgt': HPFmt}
+BEHAVIORS = {'pucr': PUFmt, 'hpgb': HPFmt, 'hpgs': HPFmt, 'hpga': HPFmt, 'hpfs': FSFmt, 'hpgt': HPFmt, 'hpec': ECFmt}

@@ -379,7 +379,9 @@
                    (3766 наборів, байтовий LZ/RLE і RLE BIOS; можна переносити);
                    The Lord of the Rings: The Third Age і LEGO Star Wars — ті самі LZ (14,5 і 16 тис. блоків);
                    The Third Age (і Prisoner of Azkaban) — ще набори тайлів з кодами Хаффмана (тайли полів
-                   бою: 32 набори, 5 МБ; у Prisoner of Azkaban — 50). ROM з EEPROM не росте понад 16 МБ
+                   бою: 32 набори, 5 МБ; у Prisoner of Azkaban — 50). ROM з EEPROM не росте понад 16 МБ;
+                   007: Everything or Nothing — ті самі LZ плюс кадри спрайтів (Бонд, вороги; 940 ланцюжків,
+                   5807 кадрів, байтовий LZ/RLE): кожен кадр перепаковується у своє місце, лише заміна на місці
   torus.py         Torus Games: бітовий LZ (Duke Nukem, Spider-Man 2: The Sinister Six, The Lion King: Simba's Mighty Adventure, GBC)
                    GBA (раніше doom2_gba.py — старий файл видаліть): Doom II — ZW (LZW як у GIF — повноекранні
                    картинки, 42) і ZB (LZ з гамма-кодами — палітри, шрифти, дрібна графіка меню, 23);
