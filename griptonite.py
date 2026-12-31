@@ -7,7 +7,7 @@
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Griptonite Games (GBA): LOTR: The Two Towers, The Return of the King, Harry Potter and the Prisoner of Azkaban'
+NAME = 'Griptonite Games (GBA): LOTR: The Two Towers, The Return of the King, Harry Potter and the Prisoner of Azkaban, LEGO Star Wars'
 PLATFORMS = ('gba',)
 ORDER = 80
 FORMATS = {'pucr': 'Griptonite: Pucrunch (LZ + RLE з гамма-кодами)',
@@ -15,7 +15,7 @@ FORMATS = {'pucr': 'Griptonite: Pucrunch (LZ + RLE з гамма-кодами)',
            'hpgs': 'Griptonite: бітовий LZ без заголовка ресурсу (фони; лише заміна на місці)',
            'hpga': 'Griptonite: байтовий LZ/RLE (кадри спрайтів)',
            'hpfs': 'Griptonite: набір кадрів спрайта (байтовий LZ/RLE, RLE BIOS, сирі; The Return of the King, The Two Towers)',
-           'hpgt': 'Griptonite: набір тайлів з кодами Хаффмана (The Third Age)',
+           'hpgt': 'Griptonite: набір тайлів з кодами Хаффмана (The Third Age, LEGO Star Wars)',
            'hpec': 'Griptonite: кадри спрайтів поспіль (байтовий LZ/RLE, 007: Everything or Nothing)'}
 
 # ============================== Pucrunch (The Two Towers) ==============================
@@ -938,7 +938,8 @@ def hpga_pack(data, meta):
 
 
 # =====================================================================
-#  Набори тайлів з кодами Хаффмана (The Lord of the Rings: The Third Age — тайли полів бою).
+#  Набори тайлів з кодами Хаффмана (The Lord of the Rings: The Third Age — тайли полів бою; LEGO Star Wars —
+#  тайли рівнів, там кінець коду тайла часто спільний із початком наступного).
 #  Ресурс: [a, 2][N, 2][список довжин — ресурс hpgb, a байтів][4 байти][таблиця 124h][біти].
 #  Список: [N, 2] і для кожного тайла байт b — довжина коду тайла = b + 32 біти (FFh — далі
 #  16-бітна довжина, старший байт першим); гра за ним рахує, з якого біта починається кожен
@@ -998,7 +999,7 @@ def tp_decode(r, R, info=None):
     a, N, L, T, kind, par, nbits = p
     tab = r[T:T + 0x124]
     d0 = T + 0x124
-    bits = ''.join([_TP_REV[b] for b in r[d0:d0 + (nbits + 7) // 8 + 4]])
+    bits = ''.join([_TP_REV[b] for b in r[d0:d0 + (nbits + 7) // 8 + 64]])
     # таблиця кодів: рядок бітів → символ
     codes = {}
     code = 0
@@ -1009,9 +1010,10 @@ def tp_decode(r, R, info=None):
             k += 1
         code = (code + tab[l]) << 1
     out = bytearray()
-    pos = 0
+    st = 0
+    end = 0
     for t in range(N):
-        st = pos
+        pos = st
         for _ in range(32):
             l = 1
             while True:
@@ -1023,9 +1025,12 @@ def tp_decode(r, R, info=None):
                     return None
             out.append(c)
             pos += l
-        if pos - st != L[t]:
+        # LEGO Star Wars: кінець коду тайла може бути спільним із початком наступного (довжина в списку менша)
+        if pos - st < L[t]:
             return None
-    return bytes(out), (d0 - R) + (pos + 7) // 8
+        end = max(end, pos)
+        st += L[t]
+    return bytes(out), (d0 - R) + (max(end, st) + 7) // 8
 
 
 def _tp_lens(freq, maxlen=18):
@@ -1084,7 +1089,18 @@ def tp_pack(data, meta):
     parts = []
     lens = []
     for t in range(N):
-        sbits = ''.join([code[x] for x in d[32 * t:32 * t + 32]])
+        cur = d[32 * t:32 * t + 32]
+        k = 0
+        if t + 1 < N:
+            # кінець тайла, що збігається з початком наступного, не пишемо вдруге (так робить і LEGO Star Wars):
+            # розпаковувач дочитає ці символи з бітів наступного тайла
+            nx = d[32 * t + 32:32 * t + 64]
+            for kk in range(31, 0, -1):
+                # довжина в списку не може бути меншою за 32 біти
+                if cur[32 - kk:] == nx[:kk] and sum(len(code[x]) for x in cur[:32 - kk]) >= 32:
+                    k = kk
+                    break
+        sbits = ''.join([code[x] for x in cur[:32 - k]])
         parts.append(sbits)
         lens.append(len(sbits))
     bits = ''.join(parts)
