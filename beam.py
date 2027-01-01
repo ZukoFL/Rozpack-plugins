@@ -6,7 +6,7 @@ True Lies (Mega Drive).
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Beam Software (Shadowrun, MechWarrior 3050, Radical Rex, SNES; True Lies, MD)'
+NAME = 'Beam Software (Shadowrun, MechWarrior 3050, Radical Rex, WildC.A.T.S, SNES; True Lies, MD)'
 PLATFORMS = ('snes', 'md')
 ORDER = 72
 FORMATS = {'bmlz': 'Beam LZ (Shadowrun)', 'bmlt': 'Beam LZ, 128 байтів (Shadowrun)', 'tlsp': 'Beam RLE: банк кадрів спрайтів (True Lies)',
@@ -26,7 +26,18 @@ FORMATS = {'bmlz': 'Beam LZ (Shadowrun)', 'bmlt': 'Beam LZ, 128 байтів (Sh
 #  адресою, а переносити можна тільки в перший мегабайт ROM (банк вибирає таблиця MVN на 32 банки).
 # =====================================================================
 _BM_SIG = _re.compile(rb'\xc6\xef\x10\x12\x48\xa9\x0f\x00\x85\xef\xa4\xe5\xb7\xe1\xeb\x85\xf1', _re.S)
-_BM_SIG2 = bytes.fromhex('863a86368438b2388530c8c8843898187238852a')   # Radical Rex: інший розпаковувач, той самий формат
+_BM_SIG2 = _re.compile(rb'\x86(.)\x86.\x84(.)\xb2\2\x85.\xc8\xc8\x84\2\x98\x18\x72\2\x85.', _re.S)   # Radical Rex, WildC.A.T.S: інший розпаковувач
+_BM_MVN = _re.compile(rb'(?:\x54\x7e[\x80-\xff]\x4c..){8,}', _re.S)      # таблиця MVN: з яких банків розпаковувач уміє читати
+
+
+def _bm_limit(r):
+    """Межа ROM, з якої читає розпаковувач Radical Rex / WildC.A.T.S (за таблицею MVN), або None."""
+    sg = _BM_SIG2.search(r)
+    m = _BM_MVN.search(r, sg.start() if sg else 0)      # таблиця — одразу за розпаковувачем
+    if not m:
+        return 0x100000
+    top = max(m.group(0)[i + 2] for i in range(0, len(m.group(0)), 6))
+    return (top - 0x7F) * 0x8000
 _BM_TAB = _re.compile(rb'\x69(.)\x00\xa8.{0,16}?\xbf(..)(.)\xfa\x22', _re.S)
 
 
@@ -258,10 +269,12 @@ def _la(o):
 
 def bm_scan(rom):
     r = bytes(rom)
-    if snes_is_hirom(r) or not (_BM_SIG.search(r) or r.find(_BM_SIG2) >= 0):
+    if snes_is_hirom(r) or not (_BM_SIG.search(r) or _BM_SIG2.search(r)):
         return []
     hdr = snes_copier_header(r)
     b = r[hdr:] if hdr else r
+    rr = not _BM_SIG.search(r)             # Radical Rex / WildC.A.T.S: беремо лише блоки з адресою
+    wc = rr and _bm_limit(r) > 0x100000    # WildC.A.T.S: ще й записи сценаріїв [02][адреса][00]
     res = {}
     cov = bytearray(len(b))
     # 1) кадри по 128 байтів із таблиці слів
@@ -313,7 +326,7 @@ def bm_scan(rom):
         if nn < 16 or w1 < 3 or o + 2 + w1 >= len(b):
             continue
         refs = ptr.get(o, [])
-        if not refs and nn < 1024:       # такий блок однаково не взяли б — не розпаковуємо даремно
+        if not refs and (nn < 1024 or rr):   # такий блок однаково не взяли б — не розпаковуємо даремно
             continue
         x = bm_decode(b, o)
         if not x or any(cov[o:o + x[1]]):
@@ -340,6 +353,7 @@ def bm_scan(rom):
         good = []
         for t, p in e[4]:
             if t in ('i', 'j') or (p >= 3 and b[p - 3] == 3 and b[p - 2] == 0) or \
+                    (wc and p >= 1 and b[p - 1] == 2 and b[p + 3] == 0) or \
                     any(refpos.get(p + d, {o}) - {o} for d in (-6, -5, -4, -3, 3, 4, 5, 6)):
                 good.append([t, hdr + p])
         e[4] = {'refs': good}
@@ -381,8 +395,10 @@ class BeamFmt(Fmt):
 
     def target_problem(self, dlg, tgt):
         r = dlg.app.rom
-        if tgt - snes_copier_header(r) >= 0x100000 and bytes(r).find(_BM_SIG2) >= 0 and not _BM_SIG.search(bytes(r)):
-            return ('Розпаковувач Radical Rex уміє читати лише банки $80–$9F: блок має лежати в першому мегабайті ROM.', True)
+        if not _BM_SIG.search(bytes(r)) and _BM_SIG2.search(bytes(r)):
+            lim = _bm_limit(bytes(r))
+            if tgt - snes_copier_header(r) >= lim:
+                return ('Розпаковувач гри вміє читати лише перші 0x%X байтів ROM: блок має лежати там.' % lim, True)
         if tgt - snes_copier_header(r) >= 0x3F0000:
             return ('Блок має лежати в межах 4 МБ ROM (LoROM).', True)
         return None
@@ -835,7 +851,7 @@ def detect(rom, platform):
         return r.find(_TL_SIG, 0, min(len(r), 0x100000)) >= 0
     if platform == 'snes' and r.find(_MW_SIG) >= 0:
         return True
-    return platform == 'snes' and not snes_is_hirom(r) and (_BM_SIG.search(r) is not None or r.find(_BM_SIG2) >= 0)
+    return platform == 'snes' and not snes_is_hirom(r) and (_BM_SIG.search(r) is not None or _BM_SIG2.search(r) is not None)
 
 
 def scan_tables(rom, platform):
