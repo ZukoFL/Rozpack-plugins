@@ -194,6 +194,8 @@
                    Zombies Ate My Neighbors (MD: LZHUF — тайли й карти рівнів, з описів рівнів і коду);
                    Super Star Wars (SNES): ще й графіка з командами DMA у відеопам'ять (повтори, нулі, FF)
                    Metal Warriors (SNES): LZSS з кільцем 4 КБ; адреси в скриптах, записах рівнів і коді, блоки можна переносити
+                   Ghoul Patrol (SNES): той самий LZSS — 201 блок (тайли рівнів, спрайти, заставки, карти); адреси в коді й
+                   таблицях 4-байтових адрес; блоки можна переносити в межах 32-КБ банку
   rare.py          Donkey Kong Country 1–3, Battletoads & Double Dragon, Killer Instinct (SNES), Battletoads GB, карти DKC GBC,
                    Battletoads in Ragnarok's World, Donkey Kong Land 1–2 (GB): тайли і карти рівнів;
                    Perfect Dark (GBC): тайли 25 рівнів (словник рядків) — ресурс рівня вставляється цілком,

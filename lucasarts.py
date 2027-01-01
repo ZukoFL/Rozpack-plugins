@@ -2,13 +2,13 @@
 """Плагін Rozpack. LucasArts / Factor 5: «PH LZ» (Indiana Jones' Greatest Adventures, SNES);
 LucasArts / Sculptured: LZSS (Super Star Wars: Return of the Jedi, SNES);
 LucasArts: LZHUF (Zombies Ate My Neighbors, Mega Drive);
-LucasArts: LZSS (Metal Warriors, SNES).
+LucasArts: LZSS (Metal Warriors, Ghoul Patrol, SNES).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = "LucasArts (Indiana Jones' Greatest Adventures, Super Star Wars, Zombies Ate My Neighbors, Metal Warriors)"
+NAME = "LucasArts (Indiana Jones' Greatest Adventures, Super Star Wars, Zombies Ate My Neighbors, Metal Warriors, Ghoul Patrol)"
 PLATFORMS = ('snes', 'md')
 ORDER = 76
 FORMATS = {'phlz': 'LucasArts PH LZ', 'sswlz': 'LucasArts LZSS (Super Star Wars)',
@@ -1071,7 +1071,7 @@ class LucasLZHFmt(MDGameBigFmt):
 #  Адреси: у скриптах завантаження (команда 21h: [адреса][банк][00][куди]), у записах рівнів (банк $9F)
 #  і в коді (LDA #адреса / PHA / LDA #банк / … / JSL розпаковувач). Блоки лежать щільно один за одним.
 # =====================================================================
-_MW_SIG = _re.compile(rb'\xa9\x20\x20\x8f(..)\x7e\xa9\xed\x0f\xa2\1\xa0..\x54\x7e\x7e', _re.S)
+_MW_SIG = _re.compile(rb'\xa9\x20\x20\x8f(..)([\x7e\x7f])\xa9\xed\x0f\xa2\1\xa0..\x54\2\2', _re.S)
 
 def mw_decode(r, p, maxo=0x20000, strict=False):
     """(дані, кінець) або None. [u16 к-сть стиснених байтів] + LZSS (кільце 4 КБ, 20h, FEEh)."""
@@ -1178,10 +1178,12 @@ def mw_scan(rom):
     sig_a = ((sm.start() - hdr) >> 15) << 16 | 0x8000 | ((sm.start() - hdr) & 0x7FFF)
     cache = {}
 
+    gp = sm.group(2) == b'\x7f'                  # Ghoul Patrol: кільце в $7F, блоки не лише з тайлами
+
     def ok(o):
         if o not in cache:
             x = mw_decode(r, o, 0x10000) if o is not None and o + 2 < len(r) else None
-            cache[o] = x if x and len(x[0]) >= 32 and not len(x[0]) & 31 and \
+            cache[o] = x if x and len(x[0]) >= 32 and (gp or not len(x[0]) & 31) and \
                 (x[1] - 1 - hdr) >> 15 == (o - hdr) >> 15 else None
         return cache[o]
     refs = {}
@@ -1199,6 +1201,21 @@ def mw_scan(rom):
         if ok(o):
             refs.setdefault(o, []).append(('c', m.start() + 1, m.start() + 5))
             strong.add(o)
+    if gp:
+        # Ghoul Patrol: таблиці 4-байтових адрес [адреса][банк][00] — беремо записи, що стоять поруч
+        # з іншими такими ж записами, або адреси, які трапляються кілька разів
+        cand = {}
+        for m in _re.finditer(rb'(?=(..)([\x80-\x9f])\x00)', r, _re.S):
+            o = _mw_off(m.group(1)[0] | m.group(1)[1] << 8, m.group(2)[0], hdr)
+            if o is not None and ok(o):
+                cand[m.start()] = o
+        cnt = {}
+        for p, o in cand.items():
+            cnt[o] = cnt.get(o, 0) + 1
+        for p, o in cand.items():
+            if cnt[o] > 1 or p + 4 in cand or p - 4 in cand:
+                refs.setdefault(o, []).append(('t', p, 0))
+                strong.add(o)
     # записи рівнів у банку $9F: [адреса][банк][00]
     lo, hi = 0x1F * 0x8000 + hdr, 0x20 * 0x8000 + hdr
     for m in _re.finditer(rb'(?=(..)([\x80-\xbf])\x00)', r[lo:hi], _re.S):
