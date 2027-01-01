@@ -5,7 +5,7 @@
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Iguana Entertainment (SNES): Aero the Acro-Bat 1 і 2'
+NAME = 'Iguana Entertainment (SNES): Aero the Acro-Bat 1 і 2, Side Pocket'
 PLATFORMS = ('snes',)
 ORDER = 80
 FORMATS = {'igbl': 'Iguana: зворотний бітовий LZ (лише заміна на місці)'}
@@ -25,7 +25,7 @@ FORMATS = {'igbl': 'Iguana: зворотний бітовий LZ (лише за�
 #  (коротший блок доповнюється нулями після заголовка, їх розпаковувач не читає).
 # =====================================================================
 _SIG = bytes.fromhex('a5da85ea85edc23064e2a7d8a8b7d885e6')
-_SIG1 = bytes.fromhex('a5d28d2c058d2f05c2309c2405a7d0a8b7d08d28051865d3')    # Aero the Acro-Bat (той самий формат)
+_SIG1 = bytes.fromhex('a5d28d2c058d2f05c2309c2405a7d0a8b7d08d28051865d3')    # Aero the Acro-Bat, Side Pocket (той самий формат)
 
 
 def _has_sig(r):
