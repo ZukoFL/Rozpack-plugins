@@ -5,7 +5,7 @@
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Argonaut Games (SNES): Scooby-Doo Mystery, Star Fox'
+NAME = 'Argonaut Games (SNES): Scooby-Doo Mystery, Star Fox, Star Fox 2'
 PLATFORMS = ('snes',)
 ORDER = 66
 FORMATS = {'aglz': 'Argonaut LZ, 9-бітні коди (Scooby-Doo Mystery)',
@@ -300,7 +300,7 @@ class AgFmt(Fmt):
 
 
 # =====================================================================
-#  Star Fox (SNES, Super FX). 2D-графіка (заставки, портрети, шрифти, панелі) стиснута LZ, який читає потік
+#  Star Fox і Star Fox 2 (SNES, Super FX). 2D-графіка (заставки, портрети, шрифти, панелі) стиснута LZ, який читає потік
 #  з кінця назад і пише результат теж з кінця: розпаковувач — програма Super FX $01:B302. Блок закінчується
 #  [2 байти][розмір, 2 байти, старший першим]; перед ними 32-бітні слова (старший байт першим), біти беруться
 #  з молодшого, у першому слові верхній одиничний біт — межа. Команди: 3 біти n (7 — довше: біт 0 → 4 біти + 7,
@@ -492,48 +492,66 @@ def sf_enc(data, extra=b'\0\0'):
     return out+bytes(extra[:2])+N.to_bytes(2,'big')
 
 
-_SF_SIG = bytes.fromhex('ae31ee11efee213defeeeeee13efee233defee12efee223def3da91621593ea1')
+_SF_SIG = bytes.fromhex('ee11efee213defeeeeee13efee233defee12efee223def3da91621593ea1')   # Star Fox, Star Fox 2
 
 
 def sf_scan(rom):
+    """Адреси кінців потоків: JSR на допоміжну процедуру + 3 байти [адреса][банк] (Star Fox: $AB95/$ABCD,
+    Star Fox 2: $D674/$D6B1) або LDA #адреса / STA $70:00vv + LDA #банк / STA $70:00vv+2 (vv = 62 чи 68).
+    Процедури й змінні визначаються самі: ті, що дають ≥ 3 потоки, які розпаковуються."""
     r = bytes(rom)
     if r.find(_SF_SIG) < 0:
         return []
-    found = {}
-    for pat in (b'\x20\x95\xab', b'\x20\xcd\xab'):
-        for m in _re.finditer(_re.escape(pat), r):
-            p = m.start()
-            if p >> 15 != 3:
-                continue
-            a = r[p + 3] | r[p + 4] << 8
-            if a >= 0x8000:
-                found.setdefault((r[p + 5], a), set()).add((p + 3, p + 5))
-    for m in _re.finditer(rb'\x8f\x62\x00\x70', r):
+    n = len(r)
+    memo = {}
+
+    def ok(e):
+        if e in memo:
+            return memo[e]
+        v = None
+        if 8 < e <= n:
+            N = r[e - 2] << 8 | r[e - 1]
+            if 16 <= N < 0x10000:
+                x = sf_dec(r, e, 0x10000)
+                if x and len(x[0]) == N:
+                    v = x
+        memo[e] = v
+        return v
+    groups = {}
+    for m in _re.finditer(rb'\x20(..)(..)([\x00-\x3f])', r, _re.S):
         p = m.start()
-        if p < 3 or r[p - 3] != 0xA9:
-            continue
-        a = r[p - 2] | r[p - 1] << 8
+        a = r[p + 3] | r[p + 4] << 8
         if a < 0x8000:
             continue
-        lo = max(0, p - 40)
-        for m2 in _re.finditer(rb'\x8f\x64\x00\x70', r[lo:p + 40]):
-            q = lo + m2.start()
-            if r[q - 3] == 0xA9:
-                bp = q - 2
-            elif r[q - 2] == 0xA9:
-                bp = q - 1
-            else:
-                continue
-            found.setdefault((r[bp], a), set()).add((p - 2, bp))
-    out = []
-    for (b, a), refs in found.items():
-        e = b * 0x8000 + (a - 0x8000)
-        if not 8 < e <= len(r):
+        e = r[p + 5] * 0x8000 + (a - 0x8000)
+        if ok(e):
+            groups.setdefault(('j', p >> 15, r[p + 1] | r[p + 2] << 8), []).append((e, (p + 3, p + 5)))
+    for m in _re.finditer(rb'\xa9(..)\x8f(.)\x00\x70', r, _re.S):
+        p = m.start()
+        a = m.group(1)[0] | m.group(1)[1] << 8
+        v = m.group(2)[0]
+        if a < 0x8000:
             continue
-        x = sf_dec(r, e, 0x10000)
-        if x:
-            out.append([x[1], len(x[0]), e - x[1], 'sfxl',
-                        {'E': e, 'refs': sorted(refs), 'room': e - x[1], 'x': r[e - 4:e - 2].hex()}])
+        lo = max(0, p - 48)
+        bps = [lo + m2.start() + 1 for m2 in _re.finditer(rb'\xa9(.)(?:\x00)?\x8f' + _re.escape(bytes([(v + 2) & 0xFF])) +
+                                                          rb'\x00\x70', r[lo:p + 48], _re.S)]
+        if not bps:
+            continue
+        bp = min(bps, key=lambda q: abs(q - p))       # найближчий запис банку — цього ж потоку
+        e = r[bp] * 0x8000 + (a - 0x8000)
+        if ok(e):
+            groups.setdefault(('v', v), []).append((e, (p + 1, bp)))
+    found = {}
+    for g, lst in groups.items():
+        if len({e for e, _ in lst}) < 3:
+            continue
+        for e, ref in lst:
+            found.setdefault(e, set()).add(ref)
+    out = []
+    for e, refs in found.items():
+        x = ok(e)
+        out.append([x[1], len(x[0]), e - x[1], 'sfxl',
+                    {'E': e, 'refs': sorted(refs), 'room': e - x[1], 'x': r[e - 4:e - 2].hex()}])
     out.sort()
     res = []
     last = -1
