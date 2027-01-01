@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
-"""Плагін Rozpack. Iguana Entertainment (SNES): зворотний бітовий LZ (Aero the Acro-Bat 2).
+"""Плагін Rozpack. Iguana Entertainment (SNES): зворотний бітовий LZ (Aero the Acro-Bat 1 і 2).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Iguana Entertainment (SNES): Aero the Acro-Bat 2'
+NAME = 'Iguana Entertainment (SNES): Aero the Acro-Bat 1 і 2'
 PLATFORMS = ('snes',)
 ORDER = 80
 FORMATS = {'igbl': 'Iguana: зворотний бітовий LZ (лише заміна на місці)'}
@@ -25,6 +25,11 @@ FORMATS = {'igbl': 'Iguana: зворотний бітовий LZ (лише за�
 #  (коротший блок доповнюється нулями після заголовка, їх розпаковувач не читає).
 # =====================================================================
 _SIG = bytes.fromhex('a5da85ea85edc23064e2a7d8a8b7d885e6')
+_SIG1 = bytes.fromhex('a5d28d2c058d2f05c2309c2405a7d0a8b7d08d28051865d3')    # Aero the Acro-Bat (той самий формат)
+
+
+def _has_sig(r):
+    return r.find(_SIG) >= 0 or r.find(_SIG1) >= 0
 
 
 def ig_decode(r, p, strict=True, maxo=0x10000):
@@ -280,7 +285,7 @@ def ig_encode(data, room=None):
 
 def ig_scan(rom):
     r = bytes(rom)
-    if r.find(_SIG) < 0:
+    if not _has_sig(r):
         return []
     n = len(r)
     out = []
@@ -328,7 +333,7 @@ class IGFmt(Fmt):
 
 
 def detect(rom, platform):
-    return platform == 'snes' and bytes(rom).find(_SIG) >= 0
+    return platform == 'snes' and _has_sig(bytes(rom))
 
 
 def scan_tables(rom, platform):
