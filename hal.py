@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
-"""Плагін Rozpack. HAL Laboratory: Kirby's Dream Land 1/2 та інші ігри HAL (GB), Kirby Super Star (SNES).
+"""Плагін Rozpack. HAL Laboratory: Kirby's Dream Land 1/2 та інші ігри HAL (GB), Kirby Super Star, EarthBound,
+Kirby's Dream Land 3 і Alcahest (SNES).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
@@ -8,7 +9,7 @@ API = 1
 NAME = 'HAL Laboratory'
 PLATFORMS = ('gb', 'snes')
 ORDER = 76
-FORMATS = {'hal': 'HAL Laboratory'}
+FORMATS = {'hal': 'HAL Laboratory', 'halc': 'HAL Laboratory (Alcahest; лише заміна на місці)'}
 
 
 # дзеркальні байти (біти в зворотному порядку)
@@ -698,6 +699,105 @@ class HalSnesFmt(BigBufFmt):
         return [[target, len(r[0]), r[1], 'hal', entry[4] if len(entry) > 4 else None]] if r else []
 
 
+
+
+# =====================================================================
+#  Alcahest (SNES, LoROM): той самий формат HAL; розпаковувач $80:87C6 (A = банк, X = адреса, Y = куди).
+#  Адреси блоків: LDX #адреса / LDA #банк перед JSL, 24-бітні вказівники [адреса][банк 80–9F] у таблицях
+#  кімнат, пари таблиць «адреси / банки» (LDA табл1,X / TAY / LDA табл2,X / TYX), записи рівнів. Блоки
+#  лежать щільно — за прийнятим блоком перевіряємо наступний. Посилання різноманітні (частина — у записах
+#  рівнів), тож блоки замінюються лише на місці; пакувальник Rozpack стискає не гірше за оригінал.
+# =====================================================================
+_ALC_SIG = _re.compile(rb'\xb7(.)\xc9\xff\xd0\x03\x28\x2b\x60\x29\xe0\xc9\xe0', _re.S)
+
+
+def _alc_off(b, a):
+    return ((b & 0x7F) << 15) | (a & 0x7FFF) if a >= 0x8000 and 0x80 <= b <= 0xFF else None
+
+
+def alc_scan(rom):
+    r = bytes(rom)
+    n = len(r)
+    if snes_copier_header(r) or snes_is_hirom(r) or not _ALC_SIG.search(r, 0, min(n, 0x10000)):
+        return []
+    cache = {}
+
+    def ok(o):
+        if o is None or not 0 <= o < n:
+            return None
+        if o not in cache:
+            x = hal_stream(r, o, 0x10000, True)
+            cache[o] = (len(x[0]), x[1] - o) if x and len(x[0]) >= 64 and x[1] - o < len(x[0]) else None
+        return cache[o]
+    acc = set()
+    # 24-бітні вказівники
+    for m in _re.finditer(rb'[\x00-\xff][\x80-\xff][\x80-\x9f]', r):
+        p = m.start()
+        if ok(_alc_off(r[p + 2], r[p] | r[p + 1] << 8)):
+            acc.add(_alc_off(r[p + 2], r[p] | r[p + 1] << 8))
+    # LDX #адреса / LDA #банк (у будь-якому порядку) перед JSL розпаковувача
+    for m in _re.finditer(rb'\x22\xc6\x87\x80', r):
+        w = r[max(0, m.start() - 24):m.start()]
+        for mx in _re.finditer(rb'\xa2(..)', w, _re.S):
+            for ma in _re.finditer(rb'\xa9(.)\x00', w, _re.S):
+                o = _alc_off(ma.group(1)[0], mx.group(1)[0] | mx.group(1)[1] << 8)
+                if ok(o):
+                    acc.add(o)
+    # пари таблиць «адреси / банки»
+    for m in _re.finditer(rb'\xbf(..)([\x80-\x9f])\xa8(?:\xa6.)?\xbf(..)([\x80-\x9f])\xbb', r, _re.S):
+        t1 = _alc_off(m.group(2)[0], int.from_bytes(m.group(1), 'little'))
+        t2 = _alc_off(m.group(4)[0], int.from_bytes(m.group(3), 'little'))
+        if t1 is None or t2 is None:
+            continue
+        lim1 = t2 if t1 < t2 else t1 + 0x200
+        banks = {r[q] for q in range(t2, min(n, t2 + 0x200), 2) if 0x80 <= r[q] <= 0x9F}
+        for q in range(t1, min(n - 1, lim1), 2):
+            a = r[q] | r[q + 1] << 8
+            for b in banks:
+                if ok(_alc_off(b, a)):
+                    acc.add(_alc_off(b, a))
+    todo = list(acc)
+    while todo:                                  # блоки, що йдуть щільно за прийнятими
+        o = todo.pop()
+        e = o + ok(o)[1]
+        if e not in acc and ok(e):
+            acc.add(e)
+            todo.append(e)
+    res = []
+    last = -1
+    for o in sorted(acc):
+        if o < last:
+            continue
+        u, c = ok(o)
+        res.append([o, u, c, 'halc', None])
+        last = o + c
+    return res
+
+
+class HalAlcFmt(Fmt):
+    """Alcahest: лише заміна на місці."""
+    WARN_BIGGER = True
+
+    def pointers(self, app, e):
+        return []
+
+    def dialog_pointers(self, dlg):
+        return []
+
+    def target_problem(self, dlg, tgt):
+        if tgt != dlg.entry[0]:
+            return ('Адреси блоків лежать і в записах рівнів, тож блок можна замінити лише на тому ж місці.', True)
+        return None
+
+    def go_check(self, dlg, tgt, blob):
+        e = dlg.entry
+        if tgt != e[0]:
+            return ('Не можна перенести', 'Цей блок можна замінити лише на тому ж місці.')
+        if len(blob) > e[2]:
+            return ('Не поміщається', 'Стиснені дані на %d байт довші за місце оригінального блоку, а '
+                    'перенести його не можна. Спростіть графіку.' % (len(blob) - e[2]))
+        return None
+
 # =====================================================================
 #  Підключення до Rozpack
 # =====================================================================
@@ -706,7 +806,7 @@ def scan_tables(rom, platform):
 
 
 def scan_full(rom, platform, opt):
-    return hal_snes_scan(rom) if platform == 'snes' else []
+    return hal_snes_scan(rom) + alc_scan(rom) if platform == 'snes' else []
 
 
 def unpack(rom, e):
@@ -717,4 +817,4 @@ def pack(data, kind, meta):
     return hal_compress(data)
 
 
-BEHAVIORS = {'hal': HalSnesFmt}
+BEHAVIORS = {'hal': HalSnesFmt, 'halc': HalAlcFmt}

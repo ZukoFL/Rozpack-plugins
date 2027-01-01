@@ -286,6 +286,8 @@
   gamefreak.py     Pokémon Gen 1 і Gen 2
   hal.py           HAL Laboratory (Kirby's Dream Land 1/2, Kirby's Pinball Land, Ghostbusters II, Adventures of Lolo — GB; Kirby Super Star SNES; EarthBound SNES)
                    Kirby's Dream Land 3 (SNES, SA-1): той самий формат HAL, адреси з таблиць і з коду
+                   Alcahest (SNES): той самий формат HAL — 504 блоки (тайли, спрайти, заставки, карти); адреси
+                   блоків і в записах рівнів, тож лише заміна на місці (пакувальник стискає не гірше за оригінал)
   camelot.py       Golden Sun 1 і 2 (GBA): файли, архіви спрайтів і стиснені шматки у файлах-контейнерах
                    (карти, заставка; лише заміна на місці); обидві частини — кадри спрайтів героїв і NPC
                    (8 біт на піксель: дивитися в режимі GBA 8bpp, ширина = ширина спрайта / 8 тайлів; кольори 0…223;
