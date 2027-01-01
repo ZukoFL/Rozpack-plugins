@@ -1,20 +1,21 @@
 # -*- coding: utf-8 -*-
 """Плагін Rozpack. Sunsoft: LZ із читанням потоку від кінця (The Pirates of Dark Water, Mega Drive); LZSS (The Pirates of Dark Water, SNES);
 RLE з байтом прапорців (Batman, Trip World, Game Boy); тайли з масками (Batman, Mega Drive); RLE з прапорцями серій (Blaster Master: Enemy Below, GBC);
-LZSS з бітовим потоком (Batman: Revenge of the Joker, Mega Drive); LZ (Batman: Revenge of the Joker, SNES).
+LZSS з бітовим потоком (Batman: Revenge of the Joker, Mega Drive); LZ (Batman: Revenge of the Joker, SNES); тайловий кодек (Batman, SNES, прототип).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Sunsoft (The Pirates of Dark Water MD і SNES, Batman GB і MD, Batman: Revenge of the Joker MD і SNES, Trip World, Blaster Master: Enemy Below)'
+NAME = 'Sunsoft (The Pirates of Dark Water MD і SNES, Batman GB, MD і SNES (прототип), Batman: Revenge of the Joker MD і SNES, Trip World, Blaster Master: Enemy Below)'
 PLATFORMS = ('md', 'gb', 'snes')
 ORDER = 80
 FORMATS = {'snlz': 'Sunsoft LZ (від кінця)', 'snfr': 'Sunsoft RLE прапорців (GB)',
            'snrl': 'Sunsoft RLE серій (Blaster Master: Enemy Below)', 'snbt': 'Sunsoft: тайли з масками (Batman, MD)',
            'snsz': 'Sunsoft LZSS (The Pirates of Dark Water, SNES)',
            'snbj': 'Sunsoft LZSS бітовий (Batman: Revenge of the Joker, MD)',
-           'snbs': 'Sunsoft LZ (Batman: Revenge of the Joker, SNES)'}
+           'snbs': 'Sunsoft LZ (Batman: Revenge of the Joker, SNES)',
+           'snbq': 'Sunsoft: тайловий кодек (Batman, SNES, прототип; тайли 2bpp)'}
 
 
 # =====================================================================
@@ -1470,9 +1471,326 @@ class SNBSFmt(Fmt):
         return [[target, len(x[0]), x[1], 'snbs', entry[4]]] if x else []
 
 
+
+# =====================================================================
+#  Batman (SNES, прототип 1990-х, LoROM 512 КБ). Ресурси графіки — таблиця в банку 0: формат (слово),
+#  стиснений розмір (слово) і 32-бітний зсув від початку даних ($05:8000). Формат 6 — дані як є (Rozpack
+#  і так бачить ці тайли), формат 4 — тайловий кодек (тут), 8 і 10 — карти. Тайл 2bpp (16 байтів) —
+#  команда + дані: $40 — двоколірний тайл (кольори в бітах 0–3, маски нульових/повних рядків, рядки 1bpp);
+#  $10/$30 — посилання на тайл за зсувом від початку ресурсу (+ $20: маска й байти поверх, біт 0 —
+#  віддзеркалення по вертикалі, біт 1 — по горизонталі); інакше — маски байтів 00 / FF / байта-заповнювача
+#  й решта байтів як є. Біт 7 — поворот тайла. Кінець — за розміром із таблиці. Блок можна переносити
+#  куди завгодно (Rozpack перепише зсув і розмір у таблиці).
+# =====================================================================
+_SNBQ_LD = _re.compile(rb'\xb9(..)\x8d\xc8\x09\xb9(..)\x85\x8d\x98\x0a\xa8\xb9(..)\x18\x69\x00\x80\x09\x00\x80\x85\x81\x08\xb9..\x0a\x28\x69(.)\x00', _re.S)
+_SNBQ_REV = bytes(int('{:08b}'.format(i)[::-1], 2) for i in range(256))
+
+
+def _snbq_T(b):
+    nb = bytearray(16)
+    bit = 0x80
+    for i in range(8):
+        b0, b1 = b[2 * i], b[2 * i + 1]
+        for j in range(8):
+            row = 7 - j
+            if b0 & (0x80 >> j):
+                nb[2 * row] |= bit
+            if b1 & (0x80 >> j):
+                nb[2 * row + 1] |= bit
+        bit >>= 1
+    return bytes(nb)
+
+
+def _snbq_Ti(b):
+    return _snbq_T(_snbq_T(_snbq_T(b)))
+
+
+def _snbq_VF(b):
+    return b''.join(b[2 * i:2 * i + 2] for i in range(7, -1, -1))
+
+
+def _snbq_HF(b):
+    return bytes(_SNBQ_REV[x] for x in b)
+
+
+def snbq_decode(r, base, size):
+    end = base + size
+    out = bytearray()
+    buf = bytearray(16)
+
+    def tile(p, depth):
+        if depth > 64:
+            raise ValueError
+        cmd = r[p]
+        p += 1
+        if cmd & 0x40:
+            m95 = 0
+            if cmd & 0x20:
+                m = r[p]
+                p += 1
+                m95 |= m
+                for x in range(8):
+                    if m >> x & 1:
+                        buf[x] = 0
+            if cmd & 0x10:
+                m = r[p]
+                p += 1
+                m95 |= m
+                for x in range(8):
+                    if m >> x & 1:
+                        buf[x] = 0xFF
+            for x in range(8):
+                if not m95 >> x & 1:
+                    buf[x] = r[p]
+                    p += 1
+            c0, c1 = cmd & 3, (cmd >> 2) & 3
+            for x in range(7, -1, -1):
+                row = buf[x]
+                lo = hi = 0
+                for k in range(8):
+                    c = c1 if row >> k & 1 else c0
+                    lo |= (c & 1) << k
+                    hi |= (c >> 1 & 1) << k
+                buf[2 * x] = lo
+                buf[2 * x + 1] = hi
+        elif cmd & 0x30:
+            off = r[p] | r[p + 1] << 8
+            p += 2
+            tile(base + off, depth + 1)
+            if cmd & 0x20:
+                m = r[p] | r[p + 1] << 8
+                p += 2
+                for x in range(16):
+                    if m >> x & 1:
+                        buf[x] = r[p]
+                        p += 1
+            if cmd & 1:
+                buf[:] = _snbq_VF(bytes(buf))
+            if cmd & 2:
+                buf[:] = _snbq_HF(bytes(buf))
+        else:
+            mA = mB = mC = 0
+            fill = 0
+            if cmd & 4:
+                mA = r[p] | r[p + 1] << 8
+                p += 2
+            if cmd & 2:
+                mB = r[p] | r[p + 1] << 8
+                p += 2
+            if cmd & 1:
+                fill = r[p]
+                mC = r[p + 1] | r[p + 2] << 8
+                p += 3
+            for x in range(16):
+                if mA >> x & 1:
+                    buf[x] = 0
+                elif mB >> x & 1:
+                    buf[x] = 0xFF
+                elif mC >> x & 1:
+                    buf[x] = fill
+                else:
+                    buf[x] = r[p]
+                    p += 1
+        if cmd & 0x80:
+            buf[:] = _snbq_T(bytes(buf))
+        return p
+    p = base
+    try:
+        while p < end:
+            p = tile(p, 0)
+            out += buf
+    except (IndexError, ValueError):
+        return None
+    return bytes(out), p - base
+
+
+def _snbq_plain(t):
+    best = None
+    mA = sum(1 << x for x in range(16) if t[x] == 0)
+    mB = sum(1 << x for x in range(16) if t[x] == 0xFF)
+    cnt = {}
+    for x in range(16):
+        if t[x] not in (0, 0xFF):
+            cnt[t[x]] = cnt.get(t[x], 0) + 1
+    fills = [None] + sorted(cnt, key=lambda v: -cnt[v])[:2]
+    for useA in (0, 1):
+        for useB in (0, 1):
+            for fill in fills:
+                A = mA if useA else 0
+                B = mB if useB else 0
+                C = sum(1 << x for x in range(16) if fill is not None and t[x] == fill and not (A | B) >> x & 1)
+                o = bytearray([(4 if useA else 0) | (2 if useB else 0) | (1 if fill is not None else 0)])
+                if useA:
+                    o += bytes((A & 255, A >> 8))
+                if useB:
+                    o += bytes((B & 255, B >> 8))
+                if fill is not None:
+                    o += bytes((fill, C & 255, C >> 8))
+                for x in range(16):
+                    if not (A | B | C) >> x & 1:
+                        o.append(t[x])
+                if best is None or len(o) < len(best):
+                    best = bytes(o)
+    px = []
+    cols = set()
+    for i in range(8):
+        lo, hi = t[2 * i], t[2 * i + 1]
+        row = [(lo >> k & 1) | ((hi >> k & 1) << 1) for k in range(8)]
+        px.append(row)
+        cols |= set(row)
+    if len(cols) <= 2:
+        cl = sorted(cols)
+        pairs = [(cl[0], cl[-1]), (cl[-1], cl[0])] if len(cl) == 2 else \
+            [(cl[0], c) for c in range(4)] + [(c, cl[0]) for c in range(4)]
+        for c0, c1 in pairs:
+            rows = [0] * 8 if c0 == c1 else [sum(1 << k for k in range(8) if px[i][k] == c1) for i in range(8)]
+            z = sum(1 << i for i in range(8) if rows[i] == 0)
+            f = sum(1 << i for i in range(8) if rows[i] == 0xFF)
+            for useZ in (0, 1):
+                for useF in (0, 1):
+                    o = bytearray([0x40 | c0 | (c1 << 2) | (0x20 if useZ else 0) | (0x10 if useF else 0)])
+                    if useZ:
+                        o.append(z)
+                    if useF:
+                        o.append(f)
+                    m = (z if useZ else 0) | (f if useF else 0)
+                    for i in range(8):
+                        if not m >> i & 1:
+                            o.append(rows[i])
+                    if len(o) < len(best):
+                        best = bytes(o)
+    return best
+
+
+def _snbq_diff(a, b):
+    x = a ^ b
+    x |= x >> 4
+    x |= x >> 2
+    x |= x >> 1
+    return bin(x & 0x01010101010101010101010101010101).count('1')
+
+
+def snbq_encode(data):
+    data = bytes(data)
+    if len(data) % 16:
+        raise ValueError('Розмір даних має бути кратним 16 байтам (тайли 2bpp).')
+    out = bytearray()
+    seen = {}
+    hist = []
+    for k in range(0, len(data), 16):
+        t = data[k:k + 16]
+        pos = len(out)
+        ref = seen.get(t)
+        a = _snbq_plain(t)
+        b = _snbq_plain(_snbq_Ti(t))
+        b = bytes((b[0] | 0x80,)) + b[1:]
+        enc = a if len(a) <= len(b) else b
+        if ref is not None and len(enc) > 3:
+            p, fl = ref
+            enc = bytes((0x10 | fl, p & 255, p >> 8))
+        elif ref is None and len(enc) > 5 and hist:
+            bestc = len(enc) - 5
+            vs = []
+            for fl in range(8):
+                y = t
+                if fl & 4:
+                    y = _snbq_Ti(y)
+                if fl & 2:
+                    y = _snbq_HF(y)
+                if fl & 1:
+                    y = _snbq_VF(y)
+                vs.append((fl, y, int.from_bytes(y, 'little')))
+            bb = None
+            for hp, hi, hb in hist:
+                for fl, y, yi in vs:
+                    c = _snbq_diff(hi, yi)
+                    if c < bestc:
+                        bestc, bb = c, (hp, hb, fl, y)
+            if bb:
+                hp, hb, fl, y = bb
+                m = sum(1 << x for x in range(16) if hb[x] != y[x])
+                enc = bytes((0x30 | (fl & 3) | (0x80 if fl & 4 else 0), hp & 255, hp >> 8, m & 255, m >> 8)) + \
+                    bytes(y[x] for x in range(16) if m >> x & 1)
+        out += enc
+        if pos <= 0xFFFF:
+            hist.append((pos, int.from_bytes(t, 'little'), t))
+            for fl in range(8):
+                x = t
+                if fl & 1:
+                    x = _snbq_VF(x)
+                if fl & 2:
+                    x = _snbq_HF(x)
+                if fl & 4:
+                    x = _snbq_T(x)
+                seen.setdefault(x, (pos, (fl & 3) | (0x80 if fl & 4 else 0)))
+    return bytes(out)
+
+
+def snbq_scan(rom):
+    r = bytes(rom)
+    m = _SNBQ_LD.search(r, 0, min(len(r), 0x80000))
+    if not m:
+        return []
+    F = int.from_bytes(m.group(1), 'little') & 0x7FFF
+    S = int.from_bytes(m.group(2), 'little') & 0x7FFF
+    O = int.from_bytes(m.group(3), 'little') & 0x7FFF
+    base = m.group(4)[0] * 0x8000
+    if not F < O < S:
+        return []
+    res = []
+    for i in range((O - F) // 2):
+        f = r[F + 2 * i] | r[F + 2 * i + 1] << 8
+        sz = r[S + 2 * i] | r[S + 2 * i + 1] << 8
+        o = int.from_bytes(r[O + 4 * i:O + 4 * i + 4], 'little') + base
+        if f != 4 or not sz or o + sz > len(r):
+            continue
+        x = snbq_decode(r, o, sz)
+        if not x or x[1] != sz:
+            continue
+        res.append([o, len(x[0]), sz, 'snbq', {'fp': O + 4 * i, 'sp': S + 2 * i, 'base': base, 'n': len(x[0])}])
+    return res
+
+
+class SNBQFmt(Fmt):
+    """Batman (SNES, прототип): зсув і розмір — у таблиці ресурсів; переноситься куди завгодно."""
+    WARN_BIGGER = True
+
+    def _m(self, e):
+        return e[4] if len(e) > 4 and isinstance(e[4], dict) else {}
+
+    def pointers(self, app, e):
+        return [self._m(e)['fp']] if self._m(e) else []
+
+    def pack_for(self, rom, e, data):
+        return pack(data, 'snbq', self._m(e))
+
+    def update_tables(self, app, entry, blob, data_len):
+        self._blen = len(blob)
+
+    def update_table_entry(self, app, entry, target, data_len, mode2):
+        m = self._m(entry)
+        if not m:
+            return None
+        ln = getattr(self, '_blen', entry[2])
+        app.rom[m['fp']:m['fp'] + 4] = (target - m['base']).to_bytes(4, 'little')
+        app.rom[m['sp']] = ln & 0xFF
+        app.rom[m['sp'] + 1] = ln >> 8
+        return ', оновлено запис у таблиці ресурсів'
+
+    def target_problem(self, dlg, tgt):
+        if tgt < self._m(dlg.entry).get('base', 0):
+            return ('Блок має лежати після початку даних ресурсів.', True)
+        return None
+
+    def reprobe(self, app, e):
+        x = snbq_decode(app.rom, e[0], e[2])
+        return [e[0], len(x[0]), x[1], 'snbq', e[4]] if x else None
+
+
 def detect(rom, platform):
     if platform == 'snes':
-        return _SNS_DEC.search(bytes(rom), 0, 0x40200) is not None or bytes(rom).find(_SNBS_SIG) >= 0
+        return (_SNS_DEC.search(bytes(rom), 0, 0x40200) is not None or bytes(rom).find(_SNBS_SIG) >= 0 or
+                _SNBQ_LD.search(bytes(rom), 0, min(len(rom), 0x80000)) is not None)
     if platform == 'gb':
         r = bytes(rom)
         return r.find(_SNGB_SIG, 0, 0x4000) >= 0 or _SNRL_SIG.search(r, 0, min(len(r), 0x4000)) is not None
@@ -1482,7 +1800,7 @@ def detect(rom, platform):
 
 def scan_tables(rom, platform):
     if platform == 'snes':
-        return sns_scan(rom) + snbs_scan(rom)
+        return sns_scan(rom) + snbs_scan(rom) + snbq_scan(rom)
     if platform == 'gb':
         return snfr_scan(rom) + snrl_scan(rom)
     return sn_scan(rom) + snbt_scan(rom) + snbj_scan(rom) if platform == 'md' else []
@@ -1497,6 +1815,8 @@ def unpack(rom, e):
         return snbj_decode(rom, e[0])
     if e[3] == 'snbs':
         return snbs_decode(bytes(rom), e[0])
+    if e[3] == 'snbq':
+        return snbq_decode(bytes(rom), e[0], e[2])
     if e[3] == 'snsz':
         x = sns_decode(rom, e[0])
         return (x[0], max(x[1], e[2])) if x else None
@@ -1512,6 +1832,11 @@ def unpack(rom, e):
 def pack(data, kind, meta):
     if kind == 'snbj':
         return snbj_encode(data, (meta or {}).get('w', 12))
+    if kind == 'snbq':
+        n = (meta or {}).get('n')
+        if n is not None and len(data) > n:
+            raise ValueError('Даних має бути не більше %d байтів: більше не вміститься в пам\'ять гри.' % n)
+        return snbq_encode(data)
     if kind == 'snbs':
         n = (meta or {}).get('n')
         if n is not None and len(data) > n:
@@ -1538,4 +1863,4 @@ def probe_block(rom, off, kind, max_size, strict):
     return None
 
 
-BEHAVIORS = {'snlz': SNFmt, 'snfr': SNFRFmt, 'snrl': SNRLFmt, 'snbt': SNBTFmt, 'snsz': SNSFmt, 'snbj': SNBJFmt, 'snbs': SNBSFmt}
+BEHAVIORS = {'snlz': SNFmt, 'snfr': SNFRFmt, 'snrl': SNRLFmt, 'snbt': SNBTFmt, 'snsz': SNSFmt, 'snbj': SNBJFmt, 'snbs': SNBSFmt, 'snbq': SNBQFmt}
