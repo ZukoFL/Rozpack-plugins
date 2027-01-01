@@ -1,14 +1,16 @@
 # -*- coding: utf-8 -*-
-"""Плагін Rozpack. Takara: бітовий LZ Battle Arena Toshinden (GB), набори тайлів Samurai Shodown (MD).
+"""Плагін Rozpack. Takara: бітовий LZ Battle Arena Toshinden (GB), набори тайлів Samurai Shodown (MD),
+LZ Samurai Shodown (SNES).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Takara (Battle Arena Toshinden GB, Samurai Shodown MD)'
-PLATFORMS = ('gb', 'md')
+NAME = 'Takara (Battle Arena Toshinden GB, Samurai Shodown MD/SNES)'
+PLATFORMS = ('gb', 'md', 'snes')
 ORDER = 80
-FORMATS = {'tkbt': 'Takara LZ (GB)', 'tkss': 'Samurai Shodown: набір тайлів (маски)'}
+FORMATS = {'tkbt': 'Takara LZ (GB)', 'tkss': 'Samurai Shodown: набір тайлів (маски)',
+           'tksn': 'Samurai Shodown LZ (SNES)'}
 
 
 # =====================================================================
@@ -518,13 +520,245 @@ def tks_pack(data, meta):
     return tks_enc_set(bytes(data), meta['m'])
 
 
+# =====================================================================
+#  Samurai Shodown (SNES): LZ. Заголовок — u16 (старший байт першим): к-сть команд (біт 15 — інший
+#  режим, у грі не трапляється). Далі 16-бітні слова прапорців (молодший біт першим) і дані: k одиниць —
+#  k байтів як є (серія до кінця слова закінчує його), 0 — повтор: слово w, відстань (w>>4)+1,
+#  довжина (w&15)+3. Розпаковувач $C1:0010 пише у WRAM $7F:2000 (копіювання MVN), звідти — у VRAM.
+#  Адреси — у 4-байтових таблицях [lo hi банк|C0 00] (фони арен, картинки). ROM 4 МБ без вільного
+#  місця, тож лише заміна на місці.
+# =====================================================================
+_SN_SIG = b'\x8b\xa7\x40\x85\x5c\xa9\x10\x00\x85\x60\xa4\x3c\xa6\x40\xe8\xe8\xe4\x40'
+_SN_TAB = _re.compile(rb'(?:..[\xc0-\xff]\x00){8,}', _re.S)
+
+
+def sn_decode(r, o, maxout=0x10000):
+    n = len(r)
+    if o + 4 > n:
+        return None
+    cnt = (r[o] << 8 | r[o + 1]) & 0x7FFF
+    if not cnt or r[o] & 0x80:
+        return None
+    p = o + 2
+    out = bytearray()
+    while cnt:
+        if p + 2 > n:
+            return None
+        fl = r[p] | r[p + 1] << 8
+        p += 2
+        bits = 16
+        while True:
+            if fl & 1:
+                k = 0
+                while fl & 1:
+                    fl >>= 1
+                    k += 1
+                if p + k > n:
+                    return None
+                out += r[p:p + k]
+                p += k
+                cnt -= 1
+                if not cnt:
+                    break
+                bits -= k
+                if bits <= 0:
+                    break
+                fl >>= 1
+            else:
+                fl >>= 1
+            if p + 2 > n:
+                return None
+            w = r[p] | r[p + 1] << 8
+            p += 2
+            d = (w >> 4) + 1
+            if d > len(out):
+                return None
+            for _ in range((w & 15) + 3):
+                out.append(out[-d])
+            if len(out) > maxout:
+                return None
+            cnt -= 1
+            if not cnt or bits == 1:
+                break
+            bits -= 1
+    return bytes(out), p - o
+
+
+def sn_encode(data):
+    d = bytes(data)
+    n = len(d)
+    if not n or n > 0xE000:
+        raise ValueError('Розмір даних має бути від 1 до 57344 байтів.')
+    # найкоротший розбір (біти: байт як є ≈ 9, повтор ≈ 17)
+    head = {}
+    prev = [-1] * n
+    for i in range(n - 2):
+        k = d[i:i + 3]
+        prev[i] = head.get(k, -1)
+        head[k] = i
+    best = [None] * n
+    for i in range(n - 2):           # найдовший збіг для кожної позиції
+        j = prev[i]
+        bl, bd = 0, 0
+        t = 0
+        while j >= 0 and i - j <= 4096 and t < 256:
+            l = 3
+            while l < 18 and i + l < n and d[j + l] == d[i + l]:
+                l += 1
+            if l > bl:
+                bl, bd = l, i - j
+                if l == 18:
+                    break
+            j = prev[j]
+            t += 1
+        if bl >= 3:
+            best[i] = (bl, bd)
+    # prev тут шукає лише збіги, що починаються раніше; збіги з перекриттям (d < l) теж годяться
+    INF = 1 << 60
+    cost = [INF] * (n + 1)
+    how = [None] * (n + 1)
+    cost[n] = 0
+    for i in range(n - 1, -1, -1):
+        c, h = 9 + cost[i + 1], 0
+        b = best[i]
+        if b:
+            for l in range(3, b[0] + 1):
+                if i + l <= n and 17 + cost[i + l] < c:
+                    c, h = 17 + cost[i + l], l
+        cost[i], how[i] = c, h
+    toks = []
+    i = 0
+    while i < n:
+        l = how[i]
+        if l:
+            toks.append((l, best[i][1]))
+            i += l
+        else:
+            if toks and toks[-1][0] == 0:
+                toks[-1] = (0, toks[-1][1] + 1)
+            else:
+                toks.append((0, 1))
+            i += 1
+    # запис: слова прапорців
+    out = bytearray(2)
+    fpos = -1
+    rem = 0
+    fl = 0
+    cmds = 0
+    pos = 0
+
+    def newword():
+        nonlocal fpos, rem, fl
+        if fpos >= 0:
+            out[fpos] = fl & 0xFF
+            out[fpos + 1] = fl >> 8
+        fpos = len(out)
+        out.extend(b'\0\0')
+        rem = 16
+        fl = 0
+
+    for ti, (l, dist) in enumerate(toks):
+        if l == 0:
+            left = dist
+            while left:
+                if rem == 0:
+                    newword()
+                k = min(left, rem)
+                fl |= ((1 << k) - 1) << (16 - rem)
+                out += d[pos:pos + k]
+                pos += k
+                left -= k
+                cmds += 1
+                if k == rem:
+                    rem = 0
+                else:
+                    rem -= k          # далі нуль — це біт наступного повтору
+                    if not left:
+                        break
+        else:
+            if rem == 0:
+                newword()
+            rem -= 1
+            w = (dist - 1) << 4 | (l - 3)
+            out += bytes((w & 0xFF, w >> 8))
+            pos += l
+            cmds += 1
+    if fpos >= 0:
+        out[fpos] = fl & 0xFF
+        out[fpos + 1] = fl >> 8
+    if cmds >= 0x8000:
+        raise ValueError('Забагато команд.')
+    out[0] = cmds >> 8
+    out[1] = cmds & 0xFF
+    return bytes(out)
+
+
+def sn_scan(rom):
+    r = bytes(rom)
+    if _SN_SIG not in r:
+        return []
+    found = {}
+    for m in _SN_TAB.finditer(r):
+        ent = [(m.start() + 4 * i, (r[m.start() + 4 * i + 2] & 0x3F) << 16 | r[m.start() + 4 * i + 1] << 8 | r[m.start() + 4 * i])
+               for i in range((m.end() - m.start()) // 4)]
+        good = [(p, o) for p, o in ent if o in found or sn_decode(r, o) and len(sn_decode(r, o)[0]) >= 1024]
+        if len(good) < 8:
+            continue
+        for p, o in good:
+            if o not in found:
+                x = sn_decode(r, o)
+                found[o] = [o, len(x[0]), x[1], 'tksn', {'refs': []}]
+            found[o][4]['refs'].append(p)
+    return [found[o] for o in sorted(found)]
+
+
+class TKNFmt(Fmt):
+    """Samurai Shodown (SNES): ROM заповнений, лише заміна на місці."""
+    WARN_BIGGER = True
+
+    def in_place(self, dlg):
+        return True
+
+    def in_place_err(self, dlg):
+        return 'у ROM (4 МБ) немає вільного місця для перенесення.'
+
+    def meta_lines(self, app, e):
+        return ['адреса в таблицях: ' + ', '.join('0x%X' % p for p in e[4]['refs'])]
+
+    def go_check(self, dlg, tgt, blob):
+        e = dlg.entry
+        if tgt != e[0]:
+            return ('Не можна перенести', 'У ROM немає вільного місця: блок можна замінити лише на тому ж місці.')
+        if len(blob) > e[2]:
+            return ('Не поміщається', 'Стиснені дані на %d байт довші за оригінальний блок, а перенести його не можна.'
+                    % (len(blob) - e[2]))
+        return None
+
+    def pack_for(self, rom, e, data):
+        x = sn_decode(bytes(rom), e[0])
+        if x and x[0] == bytes(data):
+            return bytes(rom[e[0]:e[0] + x[1]])
+        return sn_encode(data)
+
+    def reprobe(self, app, e):
+        x = sn_decode(bytes(app.rom), e[0])
+        return [e[0], len(x[0]), max(e[2], x[1]), 'tksn', e[4]] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        return []
+
+
 def detect(rom, platform):
+    if platform == 'snes':
+        return _SN_SIG in bytes(rom)
     if platform == 'md':
         return tks_tables(rom) is not None
     return platform == 'gb' and _TK_SIG.search(bytes(rom), 0, 0x4000) is not None
 
 
 def scan_tables(rom, platform):
+    if platform == 'snes':
+        return sn_scan(rom)
     if platform == 'md':
         return tks_scan(rom)
     return tk_scan(rom) if platform == 'gb' else []
@@ -535,6 +769,9 @@ def scan_full(rom, platform, opt):
 
 
 def unpack(rom, e):
+    if e[3] == 'tksn':
+        x = sn_decode(bytes(rom), e[0])
+        return (x[0], x[1]) if x else None
     if e[3] == 'tkss':
         try:
             return tks_dec_set(bytes(rom), e[0], e[4]['m'], e[4]['n'])
@@ -545,16 +782,21 @@ def unpack(rom, e):
 
 
 def pack(data, kind, meta):
+    if kind == 'tksn':
+        return sn_encode(data)
     if kind == 'tkss':
         return tks_pack(data, meta)
     return tk_encode(data)
 
 
 def probe_block(rom, off, kind, max_size, strict):
+    if kind == 'tksn':
+        x = sn_decode(bytes(rom), off)
+        return (len(x[0]), x[1]) if x else None
     if kind == 'tkss':
         return None
     x = tk_decode(rom, off)
     return (len(x[0]), x[1]) if x else None
 
 
-BEHAVIORS = {'tkbt': TKFmt, 'tkss': TKSFmt}
+BEHAVIORS = {'tkbt': TKFmt, 'tkss': TKSFmt, 'tksn': TKNFmt}
