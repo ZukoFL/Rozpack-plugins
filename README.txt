@@ -550,10 +550,11 @@
   hitech.py        Hi Tech Expressions: LZ з гамма-кодами (Tom and Jerry: Frantic Antics, Mega Drive);
                    Blades of Vengeance (MD): ще й тайли шарів групами по 8 (256 байтів) за таблицею, блок можна переносити
   softcreations.py Software Creations: таблиця ресурсів Maximum Carnage (Mega Drive і SNES), Separation Anxiety (SNES, 125 блоків),
-                   Double Dragon 3: The Rosetta Stone
+                   Double Dragon 3: The Rosetta Stone, Beauty and the Beast: Roar of the Beast (128 блоків)
                    і Blaster Master 2 (Mega Drive; дві таблиці — загальна й рівнів, 121 блок): три види RLE,
-                   кодек блоків тайлів по 16 байтів, кодек карт; LZ тайлів кімнат The Simpsons: Night of
-                   the Living Treehouse of Horror (GBC)
+                   кодек блоків тайлів по 16 байтів (кодер шукає латки серед усіх попередніх блоків і дає
+                   розмір як в оригіналі чи менший; транспонування — лише в іграх, що його вживають, як Double
+                   Dragon 3), кодек карт; LZ тайлів кімнат The Simpsons: Night of the Living Treehouse of Horror (GBC)
   chuanpu.py       ChuanPu Technology: тайлсети з масками повторів Brave Battle Saga — Legend of the Magic Warrior
                    (Mega Drive) — 20 тайлсетів місць; блок можна переносити (Rozpack перепише вказівники), але
                    лише нижче $200000 — далі картридж відображає SRAM збережень

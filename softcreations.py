@@ -8,7 +8,7 @@ Horror (GBC).
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Software Creations (Maximum Carnage, Separation Anxiety, Double Dragon 3, Blaster Master 2, Simpsons Treehouse of Horror)'
+NAME = 'Software Creations (Maximum Carnage, Separation Anxiety, Double Dragon 3, Blaster Master 2, Beauty and the Beast: Roar of the Beast, Simpsons Treehouse of Horror)'
 PLATFORMS = ('md', 'gb', 'snes')
 ORDER = 80
 FORMATS = {'scb': 'SC RLE (набір маркерів)', 'scr': 'SC RLE (маркер)', 'scw': 'SC RLE слів',
@@ -326,37 +326,89 @@ def _lit_tok(B):
                 if len(tok)<len(bb): bb=tok
     return bytes(bb)
 
-def enc4b(d, maxcand=64):
+def _tr(A1):
+    """Транспонування (прапорець $80), як у розпаковувачі."""
+    T=bytearray(16);D6=0x80
+    for j in range(8):
+        D3=A1[2*j];D4=A1[2*j+1]
+        for D1 in range(14,-1,-2):
+            if D3&0x80: T[D1]|=D6
+            D3=(D3<<1)&0xFF
+            if D4&0x80: T[D1+1]|=D6
+            D4=(D4<<1)&0xFF
+        D6>>=1
+    return bytes(T)
+
+
+def _mk_itr():
+    src={}
+    for b in range(128):
+        x=bytearray(16); x[b>>3]=0x80>>(b&7)
+        y=_tr(x)
+        for k in range(128):
+            if y[k>>3]&(0x80>>(k&7)): src[k]=b
+    return src
+_ITR=_mk_itr()
+
+
+def _itr(B):
+    """Обернене до _tr: A1, з якого транспонування дасть B."""
+    A=bytearray(16)
+    for k in range(128):
+        if B[k>>3]&(0x80>>(k&7)):
+            b=_ITR[k]; A[b>>3]|=0x80>>(b&7)
+    return bytes(A)
+
+
+def _ndiff(x):
+    """Скільки ненульових байтів у 128-бітному числі."""
+    x |= x >> 4
+    x |= x >> 2
+    x |= x >> 1
+    return bin(x & 0x01010101010101010101010101010101).count('1')
+
+
+def enc4b(d, maxcand=64, tr=False):
+    """Кодер блоків по 16 байтів: для кожного блоку — найкоротше з «байти як є», 1 біт/піксель, виклику вже
+    записаного блоку (з перевертанням) і виклику з латками; кандидати для латок — усі різні попередні блоки."""
     d=bytes(d)
     if not d or len(d)%16: raise ValueError('Розмір даних має бути кратним 16 байтам.')
-    out=bytearray();seen={};idx={};blocks=[]
+    out=bytearray();seen={}
+    uniq=[]            # (ціле, позиція, глибина, блок) — різні попередні блоки, до яких можна звернутися
     for j in range(0,len(d),16):
         B=d[j:j+16]
         best=_lit_tok(B);bdep=0
-        for t in range(4):
+        IB=_itr(B)
+        tb=_lit_tok(IB)                      # байти, які після транспонування ($80) дадуть блок
+        if tr and len(tb)<len(best):
+            best=bytes((tb[0]|0x80,))+tb[1:]
+        for t in range(4):                   # виклики — без транспонування
             X=B
             if t&2: X=_h(X)
             if t&1: X=_v(X)
+            fl=t
             k=seen.get(X)
-            if k is not None and k[0]<0x10000 and k[1]<20 and 3<len(best):
-                best=bytes((0x10|t,k[0]&0xFF,k[0]>>8));bdep=k[1]+1
-            # near matches
-            cands={}
-            for s in range(8):
-                for kk in idx.get((s,X[2*s:2*s+2]),())[-maxcand:]:
-                    cands[kk]=cands.get(kk,0)+1
-            for kk in cands:
-                pos,dep,Bk=blocks[kk]
-                if pos>=0x10000 or dep>=20: continue
+            if k is not None and 3<len(best):
+                best=bytes((0x10|fl,k[0]&0xFF,k[0]>>8));bdep=k[1]+1
+            if len(best)<=6:
+                continue
+            xi=int.from_bytes(X,'big')
+            lim=len(best)-6                  # латка вигідна, лише якщо різних байтів не більше
+            bk=None
+            for vi,pos,dep,Bk in uniq:
+                n=_ndiff(vi^xi)
+                if n<=lim and (bk is None or n<bk[0]):
+                    bk=(n,pos,dep,Bk)
+                    if n==0: break
+            if bk is not None:
+                n,pos,dep,Bk=bk
                 diff=[i for i in range(16) if Bk[i]!=X[i]]
-                c=5+len(diff)
-                if c<len(best):
-                    m=sum(1<<i for i in diff)
-                    best=bytes((0x20|t,pos&0xFF,pos>>8,m&0xFF,m>>8))+bytes(X[i] for i in diff);bdep=dep+1
+                m=sum(1<<i for i in diff)
+                best=bytes((0x20|fl,pos&0xFF,pos>>8,m&0xFF,m>>8))+bytes(X[i] for i in diff);bdep=dep+1
         pos=len(out);out+=best
-        kk=len(blocks);blocks.append((pos,bdep,B))
-        if B not in seen: seen[B]=(pos,bdep)
-        for s in range(8): idx.setdefault((s,B[2*s:2*s+2]),[]).append(kk)
+        if B not in seen and pos<0x10000 and bdep<20:
+            seen[B]=(pos,bdep)
+            uniq.append((int.from_bytes(B,'big'),pos,bdep,B))
     return bytes(out)
 
 
@@ -381,6 +433,49 @@ def sc_decode(r, kind, o, s):
     if kind == 'scm':
         return dec10(r, o, s)
     return dec(r, {'scb': 0, 'scr': 2, 'scw': 8}[kind], o, s)
+
+
+def _uses_tr(r, ents):
+    """Чи є в потоках блоків гри транспонування ($80): без нього розпаковувач гри (Maximum Carnage MD,
+    Beauty and the Beast) цей біт не підтримує, тож і кодер його не вживає."""
+    for e in ents:
+        if e[3] not in ('sct', 'scts'):
+            continue
+        o = e[0]
+        end = o + e[2]
+        A0 = o
+        while A0 < end:
+            F = r[A0]
+            A0 += 1
+            if F & 0x80:
+                return True
+            if F & 0x40:
+                D = 0
+                if F & 0x20:
+                    D |= r[A0]
+                    A0 += 1
+                if F & 0x10:
+                    D |= r[A0]
+                    A0 += 1
+                A0 += 8 - bin(D).count('1')
+            elif F & 0x30:
+                A0 += 2
+                if F & 0x20:
+                    mm = r[A0] | r[A0 + 1] << 8
+                    A0 += 2 + bin(mm).count('1')
+            else:
+                msk = 0
+                if F & 4:
+                    msk |= r[A0] | r[A0 + 1] << 8
+                    A0 += 2
+                if F & 2:
+                    msk |= r[A0] | r[A0 + 1] << 8
+                    A0 += 2
+                if F & 1:
+                    msk |= r[A0 + 2] << 8 | r[A0 + 1]
+                    A0 += 3
+                A0 += 16 - bin(msk).count('1')
+    return False
 
 
 def sc_scan(rom):
@@ -414,6 +509,9 @@ def sc_scan(rom):
                     m['base'] = base
                 res.append([p, len(x), s, kind, m])
                 seen.add(p)
+    if _uses_tr(r, res):
+        for e in res:
+            e[4]['tr'] = True
     return sorted(res)
 
 
@@ -563,6 +661,9 @@ def scs_scan(rom):
             x = None
         if x:
             res.append([p, len(x), s, kind, {'ids': tuple(ids), 'tabs': (tm, tp, ts), 'base': base}])
+    if _uses_tr(r, res):
+        for e in res:
+            e[4]['tr'] = True
     return res
 
 
@@ -872,7 +973,7 @@ def pack(data, kind, meta):
     if kind == 'scgb':
         return sg_encode(data)
     if kind == 'sct':
-        return enc4b(data)
+        return enc4b(data, tr=bool((meta or {}).get('tr')))
     if kind == 'scm':
         return enc10(data)
     if kind == 'scms':
@@ -880,7 +981,7 @@ def pack(data, kind, meta):
             raise ValueError('Розмір карти має бути парним.')
         return enc10(_swap16(data))
     if kind == 'scts':
-        return enc4b(data)
+        return enc4b(data, tr=bool((meta or {}).get('tr')))
     if kind in ('scbs', 'scrs', 'scws'):
         return {'scbs': enc0, 'scrs': enc2, 'scws': enc8}[kind](data)
     return {'scb': enc0, 'scr': enc2, 'scw': enc8}[kind](data)
