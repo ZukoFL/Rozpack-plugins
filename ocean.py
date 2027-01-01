@@ -1,17 +1,19 @@
 # -*- coding: utf-8 -*-
 """Плагін Rozpack. Ocean: LZW The Addams Family (Game Boy); Хаффман Hook (Game Boy); LZ Jurassic Park (SNES);
-тайли Amiga в RNC The Addams Family (Mega Drive); LZ The Addams Family (SNES).
+тайли Amiga в RNC The Addams Family (Mega Drive); LZ The Addams Family (SNES);
+RNC з таблицями банків у Pugsley's Scavenger Hunt (SNES).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Ocean (The Addams Family GB, MD і SNES, Hook GB, Jurassic Park SNES)'
+NAME = "Ocean (The Addams Family GB, MD і SNES, Pugsley's Scavenger Hunt SNES, Hook GB, Jurassic Park SNES)"
 PLATFORMS = ('gb', 'snes', 'md')
 ORDER = 80
 FORMATS = {'oclzw': 'Ocean LZW', 'jplz': 'Ocean LZ (Jurassic Park)', 'hkhf': 'Ocean Хаффман (Hook, GB)', 'rrrl': 'Ocean RLE (Road Rash, GB)',
            'afpl': 'RNC: тайли Amiga (The Addams Family, MD; показано як тайли MD)',
-           'oadl': 'Ocean LZ (The Addams Family, SNES)'}
+           'oadl': 'Ocean LZ (The Addams Family, SNES)',
+           'pgrn': "RNC (The Addams Family: Pugsley's Scavenger Hunt, SNES)"}
 
 
 # =====================================================================
@@ -1045,12 +1047,121 @@ class ADFmt(Fmt):
         return []
 
 
+
+# =====================================================================
+#  The Addams Family: Pugsley's Scavenger Hunt (SNES): графіка в RNC ProPack (метод 1). Ядро ці блоки
+#  знаходить, але не бачить більшості посилань: таблиці на початку банків з записами [банк][адреса lo][hi]
+#  по три на рівень (перший — 35-байтовий опис рівня, за яким одразу йде RNC: код бере адресу + $23),
+#  і таблицю в $92:8000. PEA-виклики розпаковувача ядро знаходить саме.
+#  Блоки переносяться в межах 32-КБ банку; RNC, що йде за описом рівня, переноситься разом з описом
+#  (блок починається з опису, Rozpack показує розпаковану графіку).
+# =====================================================================
+_PG_SIG = bytes.fromhex('bd01801869230048bd008029ff0048')
+
+
+def _pg_off(b, a):
+    return ((b & 0x7F) << 15) | (a & 0x7FFF)
+
+
+def pg_scan(rom):
+    r = bytes(rom)
+    if r.find(_PG_SIG) < 0 or snes_copier_header(r) or snes_is_hirom(r):
+        return []
+    cache = {}
+
+    def dec(o):
+        if o not in cache:
+            cache[o] = rnc_decompress(r, o) if r[o:o + 3] == b'RNC' else None
+        return cache[o]
+    tab, fix = {}, {}
+    for bk in range(len(r) // 0x8000):
+        p = bk * 0x8000
+        while p + 3 <= len(r):
+            b, a = r[p], r[p + 1] | r[p + 2] << 8
+            if not (0x80 <= b < 0x80 + len(r) // 0x8000 and a >= 0x8000):
+                break
+            o = _pg_off(b, a)
+            if dec(o):
+                tab.setdefault(o, []).append(p)
+            elif o + 0x23 < len(r) and dec(o + 0x23):
+                fix.setdefault(o + 0x23, []).append(p)
+            else:
+                break
+            p += 3
+    res = []
+    for o in sorted(set(tab) | set(fix)):
+        x = dec(o)
+        m = {'n': len(x[0]), 'm': r[o + 3]}
+        if o in fix:                      # опис рівня + RNC — одне ціле: переноситься разом
+            m.update(tab=tuple(fix[o]), fix=True, hdr=r[o - 0x23:o].hex())
+            res.append([o - 0x23, len(x[0]), x[1] + 0x23, 'pgrn', m])
+        if o in tab:
+            m = dict(m, tab=tuple(tab[o]), fix=False)
+            res.append([o, len(x[0]), x[1], 'pgrn', m])
+    return res
+
+
+def pg_unpack(rom, e):
+    m = e[4] if len(e) > 4 and isinstance(e[4], dict) else {}
+    k = 0x23 if m.get('fix') else 0
+    x = rnc_decompress(bytes(rom), e[0] + k)
+    return (x[0], x[1] + k) if x else None
+
+
+class PGFmt(_RNCFmt):
+    """Pugsley's Scavenger Hunt: RNC з таблицями [банк][адреса] на початку банків."""
+    WARN_BIGGER = True
+
+    def _m(self, e):
+        return e[4] if len(e) > 4 and isinstance(e[4], dict) else {}
+
+    def pointers(self, app, e):
+        core = [] if self._m(e).get('fix') else (_RNCFmt.pointers(self, app, e) or [])
+        return sorted(set(core) | {p + 1 for p in self._m(e).get('tab', ())})
+
+    def target_problem(self, dlg, tgt):
+        e = dlg.entry
+        if tgt != e[0] and not self.pointers(dlg.app, e):
+            return ('Вказівника на блок не знайдено: замінити можна лише на тому ж місці.', True)
+        return None
+
+    def repoint(self, app, entry, target, ptrs):
+        tabs = {p + 1 for p in self._m(entry).get('tab', ())}
+        n = 0
+        a = 0x8000 | (target & 0x7FFF)
+        for p in ptrs:
+            if p in tabs:
+                app.rom[p - 1] = 0x80 | (target >> 15)
+                app.rom[p] = a & 0xFF
+                app.rom[p + 1] = a >> 8
+                n += 1
+        rest = [p for p in ptrs if p not in tabs]
+        if rest:
+            n += _RNCFmt.repoint(self, app, entry, target, rest) or 0
+        return n
+
+    def pack_for(self, rom, e, data):
+        return pack(data, 'pgrn', self._m(e))
+
+    def reprobe(self, app, e):
+        x = pg_unpack(app.rom, e)
+        return [e[0], len(x[0]), x[1], 'pgrn', e[4]] if x else None
+
+    REPROBE_KEEP_OFF = False
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        x = pg_unpack(app.rom, [target, 0, 0, 'pgrn', entry[4]])
+        return [[target, len(x[0]), x[1], 'pgrn', entry[4]]] if x else []
+
+
 def detect(rom, platform):
     r = bytes(rom)
     if platform == 'md':
         return r.find(_AF_CONV) >= 0
     if platform == 'snes':
-        return _JP_SIG.search(r, 0, min(len(r), 0x80000)) is not None or r.find(_AD_SIG) >= 0
+        return _JP_SIG.search(r, 0, min(len(r), 0x80000)) is not None or r.find(_AD_SIG) >= 0 or r.find(_PG_SIG) >= 0
     return platform == 'gb' and ((r.find(_OC_SIG, 0, 0x4000) >= 0 and r.find(_OC_SIG2, 0, 0x4000) >= 0)
                                  or r.find(_HK_DEC, 0, 0x4000) >= 0 or r.find(_RR_DEC, 0, 0x4000) >= 0)
 
@@ -1059,7 +1170,7 @@ def scan_tables(rom, platform):
     if platform == 'md':
         return af_scan(rom)
     if platform == 'snes':
-        return jp_scan(rom) + ad_scan(rom)
+        return jp_scan(rom) + ad_scan(rom) + pg_scan(rom)
     return oc_scan(rom) + hk_scan(rom) + rr_scan(rom) if platform == 'gb' else []
 
 
@@ -1078,6 +1189,8 @@ def unpack(rom, e):
         return hk_decode(rom, e[0], m['n'], m['root'])
     if e[3] == 'oadl':
         return ad_decode(rom, e[0])
+    if e[3] == 'pgrn':
+        return pg_unpack(rom, e)
     if e[3] == 'jplz':
         x = jp_decode(rom, e[0])
         return (x[0], x[1] - e[0]) if x else None
@@ -1091,6 +1204,12 @@ def pack(data, kind, meta):
         return rnc1_compress(raw) if (meta or {}).get('m') == 1 else rnc_compress(raw)
     if kind == 'jplz':
         return jp_encode(data)
+    if kind == 'pgrn':
+        n = (meta or {}).get('n')
+        if n is not None and len(data) > n:
+            raise ValueError('Даних має бути не більше %d байтів: більше не вміститься в буфер гри.' % n)
+        z = rnc1_compress(data) if (meta or {}).get('m', 1) == 1 else rnc_compress(data)
+        return bytes.fromhex(meta['hdr']) + z if (meta or {}).get('fix') else z
     if kind == 'oadl':
         n = (meta or {}).get('n')
         if n is not None and len(data) != n:
@@ -1115,4 +1234,4 @@ def probe_block(rom, off, kind, max_size, strict):
     return None
 
 
-BEHAVIORS = {'oclzw': OCFmt, 'jplz': JPFmt, 'hkhf': HKFmt, 'rrrl': RRFmt, 'afpl': AFFmt, 'oadl': ADFmt}
+BEHAVIORS = {'oclzw': OCFmt, 'jplz': JPFmt, 'hkhf': HKFmt, 'rrrl': RRFmt, 'afpl': AFFmt, 'oadl': ADFmt, 'pgrn': PGFmt}
