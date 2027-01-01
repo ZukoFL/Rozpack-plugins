@@ -387,6 +387,9 @@
                    в межах банку 32 КБ, решту — лише заміна на місці; ще 77 блоків RLE слів (карти, частина графіки);
                    Gundam W Endless Duel (SNES) — 146 блоків LZSS + 23 блоки RLE слів (бійці, фони, заставки, меню),
                    переносити можна в межах банку 32 КБ і лише в перших 2 МБ рому
+                   Mighty Morphin Power Rangers: The Movie (SNES): той самий LZSS, що й у Wild Guns — 167 блоків (заставки,
+                   тайли рівнів, спрайти); адреси й у записах по 8 байтів (банк, адреса, куди у VRAM); блоки з адресою
+                   можна переносити в межах 32-КБ банку, решту (ланцюжки без адреси) — лише на місці
   tose.py          Tose LZ (Dragon Warrior I & II, Dragon Warrior III, Dragon Warrior Monsters 1–2, GBC)
   griptonite.py    Griptonite Games (GBA) (раніше ще й harry_potter_gba.py — старий файл видаліть):
                    The Lord of the Rings: The Two Towers — стиснення Pucrunch (фони, екрани, портрети, 1091 блок;

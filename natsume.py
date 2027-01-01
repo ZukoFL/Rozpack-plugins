@@ -6,7 +6,7 @@ from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, до
 import bisect as _bisect
 
 API = 1
-NAME = 'Natsume (Action Man: Search for Base X, Croc 2, Gundam W Endless Duel, Ninja Gaiden Shadow, The Ninja Warriors, Wild Guns)'
+NAME = 'Natsume (Action Man: Search for Base X, Croc 2, Gundam W Endless Duel, Ninja Gaiden Shadow, The Ninja Warriors, Wild Guns, Power Rangers: The Movie)'
 PLATFORMS = ('gb', 'snes')
 ORDER = 79
 FORMATS = {'natlz': 'Natsume LZSS', 'ngsc': 'Natsume: повтори з 7 відстаней (Ninja Gaiden Shadow)',
@@ -976,6 +976,9 @@ class NinjaWarriorsFmt(Fmt):
                 continue
             if x[0] == 't':
                 app.rom[x[1]:x[1] + 3] = bytes((a & 0xFF, a >> 8 & 0xFF, a >> 16))
+            elif x[0] == 'r':                     # запис Power Rangers: банк без старшого біта
+                app.rom[x[1]:x[1] + 2] = bytes((a & 0xFF, a >> 8 & 0xFF))
+                app.rom[x[2]] = a >> 16 & 0x7F
             else:
                 app.rom[x[1]:x[1] + 2] = bytes((a & 0xFF, a >> 8 & 0xFF))
                 app.rom[x[2]] = a >> 16
@@ -1149,6 +1152,19 @@ def wg_scan(rom):
         o = _nw_f2s(b << 16 | a)
         if r[o] == 1 and dec(o):
             code.setdefault(o, []).append(('c', m.start() + 1, m.start() + 6))
+    # Power Rangers: The Movie — записи по 8 байтів [00 00][банк][00][адреса lo hi][куди у VRAM], кілька поспіль
+    rec = {}
+    for m in _re.finditer(rb'(?=\x00\x00([\x00-\x3f])\x00(.)([\x80-\xff]))', r, _re.S):
+        i = m.start()
+        b = m.group(1)[0]
+        if b >= nb:
+            continue
+        o = _nw_f2s(b << 16 | m.group(2)[0] | m.group(3)[0] << 8)
+        if r[o] == 1 and dec(o):
+            rec[i] = o
+    for i, o in rec.items():
+        if i - 8 in rec or i + 8 in rec:
+            code.setdefault(o, []).append(('r', i + 4, i + 2))
     blocks = set(ptr.values()) | set(code)
     spans = sorted((o, o + dec(o)[1]) for o in blocks)
     starts = [a for a, _b in spans]
