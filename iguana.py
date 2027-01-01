@@ -5,7 +5,7 @@
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Iguana Entertainment (SNES): Aero the Acro-Bat 1 і 2, Side Pocket'
+NAME = 'Iguana Entertainment (SNES): Aero the Acro-Bat 1 і 2, Zero the Kamikaze Squirrel, Side Pocket'
 PLATFORMS = ('snes',)
 ORDER = 80
 FORMATS = {'igbl': 'Iguana: зворотний бітовий LZ (лише заміна на місці)'}
