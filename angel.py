@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-"""Плагін Rozpack. Angel (SNES): Bishoujo Senshi Sailor Moon — тайли з масками й кодами та Kosinski.
+"""Плагін Rozpack. Angel (SNES): Bishoujo Senshi Sailor Moon — тайли з масками й кодами та Kosinski;
+Sailor Moon: Another Story — Kosinski.
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Angel (SNES): Bishoujo Senshi Sailor Moon'
+NAME = 'Angel (SNES): Bishoujo Senshi Sailor Moon, Sailor Moon: Another Story'
 PLATFORMS = ('snes',)
 ORDER = 80
 FORMATS = {'agtl': 'Angel: тайли з кодами й масками байтів',
@@ -294,13 +295,70 @@ class AgFmt(Fmt):
         return [x] if x else []
 
 
+
+# =====================================================================
+#  Bishoujo Senshi Sailor Moon: Another Story (SNES): той самий Kosinski (розпаковувач $80:9BD5, джерело
+#  [$10], ціль у WRAM). Адреси блоків: записи по 6 байтів [джерело][ціль у WRAM $7E/$7F] (списки
+#  завантаження й скрипти) і таблиці 3-байтових адрес. Блок читається в межах банку 64 КБ.
+# =====================================================================
+_SIG_AS = bytes.fromhex('a51648abc230a710e610e610850aa01000460a88d00ba710e610')
+
+
+def as_scan(rom):
+    r = bytes(rom)
+    if r.find(_SIG_AS) < 0:
+        return []
+    n = len(r)
+    top = 0xC0 + ((n - 1) >> 16)
+    cache = {}
+
+    def ok(p):
+        if p >= n:
+            return None
+        if p not in cache:
+            x = ag_kos(r, p)
+            cache[p] = (len(x[0]), x[1]) if x and x[1] <= len(x[0]) + 16 else None
+        return cache[p]
+    refs = {}
+    for m in _re.finditer(rb'(?=[\x00-\xff][\x00-\xff][\xc0-\xff][\x00-\xff][\x00-\xff][\x7e\x7f])', r):
+        i = m.start()
+        if r[i + 2] > top:
+            continue
+        p = ((r[i + 2] - 0xC0) << 16) | r[i] | r[i + 1] << 8
+        if ok(p):
+            refs.setdefault(p, set()).add(i)
+    for ph in range(3):
+        seq = []
+        q = ph
+        while q <= n - 3:
+            b = r[q + 2]
+            o = ((b - 0xC0) << 16) | r[q] | r[q + 1] << 8 if 0xC0 <= b <= top else None
+            if o is not None and ok(o):
+                seq.append((q, o))
+            else:
+                if len(seq) >= 3:                 # таблиці: щонайменше три адреси поспіль
+                    for a, oo in seq:
+                        refs.setdefault(oo, set()).add(a)
+                seq = []
+            q += 3
+    out = []
+    last = -1
+    for p in sorted(refs):
+        if p < last:
+            continue
+        ln, cl = cache[p]
+        out.append([p, ln, cl, 'agkos', {'refs': tuple(sorted(refs[p]))}])
+        last = p + cl
+    return out
+
+
 def detect(rom, platform):
     r = bytes(rom)
-    return platform == 'snes' and r.find(_SIG_T) >= 0 and r.find(_SIG_K) >= 0
+    return platform == 'snes' and (r.find(_SIG_T) >= 0 and r.find(_SIG_K) >= 0 or r.find(_SIG_AS) >= 0)
 
 
 def scan_tables(rom, platform):
-    return ag_scan(rom) if platform == 'snes' else []
+    return ag_scan(rom) + as_scan(rom) if platform == 'snes' else []
 
 
 def scan_full(rom, platform, opt):

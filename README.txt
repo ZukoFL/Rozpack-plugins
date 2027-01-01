@@ -9,6 +9,9 @@
   angel.py         Angel (SNES): Bishoujo Senshi Sailor Moon — тайли з кодами й масками байтів і Kosinski
                    (167 блоків: портрети, заставки, рівні); блоки зі списків завантаження (149) можна
                    переносити в межах банку 64 КБ, решту — лише на місці
+                   Bishoujo Senshi Sailor Moon: Another Story (SNES): Kosinski — 393 блоки (фони, персонажі, портрети,
+                   шрифти, заставки) зі списків завантаження й таблиць адрес; блок можна переносити в межах банку 64 КБ;
+                   розмір розпакованих даних має лишитися тим самим
   capcom.py        Capcom LZ, Capcom MMX, Breath of Fire, Capcom 8, Final Fight 3, Capcom GB, Zelda Oracle, Darkwing Duck,
                    Adventure Island, Duck Tales (GB, той самий RLE з маркером; у Duck Tales ще й карти рівнів)
                    Demon's Crest (SNES: тайли фонів і спрайти, блоки по 16 байт з байтом заповнення)
