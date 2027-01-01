@@ -1,19 +1,20 @@
 # -*- coding: utf-8 -*-
 """Плагін Rozpack. Sunsoft: LZ із читанням потоку від кінця (The Pirates of Dark Water, Mega Drive); LZSS (The Pirates of Dark Water, SNES);
 RLE з байтом прапорців (Batman, Trip World, Game Boy); тайли з масками (Batman, Mega Drive); RLE з прапорцями серій (Blaster Master: Enemy Below, GBC);
-LZSS з бітовим потоком (Batman: Revenge of the Joker, Mega Drive).
+LZSS з бітовим потоком (Batman: Revenge of the Joker, Mega Drive); LZ (Batman: Revenge of the Joker, SNES).
 
 Інтерфейс плагінів описано в README.txt у цій теці."""
 from rozpack_api import *    # усе ядро Rozpack: struct, _re, array, допоміжні функції, Fmt…
 
 API = 1
-NAME = 'Sunsoft (The Pirates of Dark Water MD і SNES, Batman GB і MD, Batman: Revenge of the Joker, Trip World, Blaster Master: Enemy Below)'
+NAME = 'Sunsoft (The Pirates of Dark Water MD і SNES, Batman GB і MD, Batman: Revenge of the Joker MD і SNES, Trip World, Blaster Master: Enemy Below)'
 PLATFORMS = ('md', 'gb', 'snes')
 ORDER = 80
 FORMATS = {'snlz': 'Sunsoft LZ (від кінця)', 'snfr': 'Sunsoft RLE прапорців (GB)',
            'snrl': 'Sunsoft RLE серій (Blaster Master: Enemy Below)', 'snbt': 'Sunsoft: тайли з масками (Batman, MD)',
            'snsz': 'Sunsoft LZSS (The Pirates of Dark Water, SNES)',
-           'snbj': 'Sunsoft LZSS бітовий (Batman: Revenge of the Joker, MD)'}
+           'snbj': 'Sunsoft LZSS бітовий (Batman: Revenge of the Joker, MD)',
+           'snbs': 'Sunsoft LZ (Batman: Revenge of the Joker, SNES)'}
 
 
 # =====================================================================
@@ -1284,9 +1285,194 @@ class SNBJFmt(SNFmt):
         return [[target, len(x[0]), x[1], 'snbj', entry[4]]] if x else []
 
 
+
+# =====================================================================
+#  Batman: Revenge of the Joker (SNES, прототип; LoROM, хоча заголовок — як у HiROM). Розпаковувач $82:F66C
+#  (джерело [$DB], вивід у $7E:2000): байт c < $80 — c+1 байтів як є; c ≥ $80 і байт L — копія L байтів
+#  з відстані 256 − c (1..128); L = 0 — кінець. Розміру в блоці немає.
+#  Адреси: LDX #адреса / STX $DB / LDA #банк / STA $DD (і варіанти), LDX # / LDA # / JSL $82:F6CA і пара
+#  таблиць слів «адреси / банки» ($82:A081). Блок можна переносити в межах 32-КБ банку.
+# =====================================================================
+_SNBS_SIG = bytes.fromhex('a00000bbb7db30131a8d2a11c8b7db9d0020e8ce2a11d0f4c880e9c8')
+
+
+def snbs_decode(r, p, maxo=0x10000):
+    out = bytearray()
+    y = p
+    n = len(r)
+    try:
+        while True:
+            c = r[y]
+            if c < 0x80:
+                L = c + 1
+                if y + 1 + L > n:
+                    return None
+                out += r[y + 1:y + 1 + L]
+                y += 1 + L
+            else:
+                L = r[y + 1]
+                y += 2
+                if not L:
+                    break
+                s = len(out) - (256 - c)
+                if s < 0:
+                    return None
+                for i in range(L):
+                    out.append(out[s + i])
+            if len(out) > maxo:
+                return None
+    except IndexError:
+        return None
+    return bytes(out), y - p
+
+
+def snbs_encode(data):
+    d = bytes(data)
+    n = len(d)
+    head = {}
+    prev = [-1] * n
+    best = [None] * n
+    for x in range(n):
+        if x + 3 <= n:
+            k = d[x:x + 3]
+            y = head.get(k, -1)
+            bl, bd = 2, 0
+            top = min(255, n - x)
+            while y >= 0 and x - y <= 128:
+                if bl < top and d[y + bl] == d[x + bl]:
+                    l = 0
+                    while l < top and d[y + l] == d[x + l]:
+                        l += 1
+                    if l > bl:
+                        bl, bd = l, x - y
+                        if l == top:
+                            break
+                y = prev[y]
+            prev[x] = head.get(k, -1)
+            head[k] = x
+            if bl >= 3:
+                best[x] = (bl, bd)
+    INF = 1 << 60
+    cost = [INF] * (n + 1)
+    ch = [None] * (n + 1)
+    cost[n] = 0
+    for x in range(n - 1, -1, -1):
+        c, b = INF, None
+        if best[x]:
+            L, dd = best[x]
+            for l in range(3, L + 1):
+                v = 2 + cost[x + l]
+                if v < c:
+                    c, b = v, ('m', l, dd)
+        for l in range(1, min(128, n - x) + 1):
+            v = 1 + l + cost[x + l]
+            if v < c:
+                c, b = v, ('l', l)
+        cost[x], ch[x] = c, b
+    out = bytearray()
+    x = 0
+    while x < n:
+        t = ch[x]
+        if t[0] == 'm':
+            out += bytes((256 - t[2], t[1]))
+            x += t[1]
+        else:
+            out.append(t[1] - 1)
+            out += d[x:x + t[1]]
+            x += t[1]
+    return bytes(out + b'\xff\x00')
+
+
+def snbs_scan(rom):
+    r = bytes(rom)
+    n = len(r)
+    if n & 0x7FFF or r.find(_SNBS_SIG) < 0:
+        return []
+
+    def off(b, a):
+        return ((b & 0x7F) << 15) | (a & 0x7FFF) if a >= 0x8000 else None
+    refs = {}
+    cache = {}
+
+    def add(o, lp, bp):
+        if o is None or o >= n:
+            return
+        if o not in cache:
+            x = snbs_decode(r, o)
+            cache[o] = x if x and len(x[0]) >= 32 and x[1] <= len(x[0]) + 16 and (o & 0x7FFF) + x[1] <= 0x8000 else None
+        if cache[o]:
+            refs.setdefault(o, []).append((lp, bp))
+    for p in (rb'\xa2(..)\x86\xdb\xa9(.)\x00?\x85\xdd', rb'\xa9(..)\x85\xdb\xa2(.)\x86\xdd',
+              rb'\xa2(..)\xa9(.)\x22\xca\xf6\x82'):
+        for m in _re.finditer(p, r, _re.S):
+            add(off(m.group(2)[0], int.from_bytes(m.group(1), 'little')), m.start(1), m.start(2))
+    for m in _re.finditer(rb'\xbf(..)([\x80-\xff])\x85\xdb', r, _re.S):
+        m2 = _re.search(rb'\xbf(..)([\x80-\xff])\x85\xdd', r[m.end():m.end() + 48], _re.S)
+        if not m2:
+            continue
+        T = off(m.group(2)[0], int.from_bytes(m.group(1), 'little'))
+        B = off(m2.group(2)[0], int.from_bytes(m2.group(1), 'little'))
+        if T is None or B is None or not T < B <= T + 0x100:
+            continue
+        for i in range((B - T) // 2):
+            add(off(r[B + 2 * i], r[T + 2 * i] | r[T + 2 * i + 1] << 8), T + 2 * i, B + 2 * i)
+    res = []
+    last = -1
+    for o in sorted(refs):
+        if o < last:
+            continue
+        x = cache[o]
+        res.append([o, len(x[0]), x[1], 'snbs', {'refs': tuple(refs[o]), 'n': len(x[0])}])
+        last = o + x[1]
+    return res
+
+
+class SNBSFmt(Fmt):
+    """Batman: Revenge of the Joker (SNES): адреса й банк — у коді й таблиці; переноситься в межах банку."""
+    WARN_BIGGER = True
+
+    def _m(self, e):
+        return e[4] if len(e) > 4 and isinstance(e[4], dict) else {}
+
+    def pointers(self, app, e):
+        return sorted(lp for lp, _bp in self._m(e).get('refs', ()))
+
+    def bank_size(self, dlg):
+        return 0x8000
+
+    def pack_for(self, rom, e, data):
+        return pack(data, 'snbs', self._m(e))
+
+    def target_problem(self, dlg, tgt):
+        if tgt != dlg.entry[0] and not self._m(dlg.entry).get('refs'):
+            return ('Вказівника на блок не знайдено: замінити можна лише на тому ж місці.', True)
+        return None
+
+    def repoint(self, app, entry, target, ptrs):
+        a = 0x8000 | (target & 0x7FFF)
+        k = 0
+        for lp, bp in self._m(entry).get('refs', ()):
+            if lp in ptrs:
+                app.rom[lp] = a & 0xFF
+                app.rom[lp + 1] = a >> 8
+                app.rom[bp] = 0x80 | (target >> 15)
+                k += 1
+        return k
+
+    def reprobe(self, app, e):
+        x = snbs_decode(app.rom, e[0])
+        return [e[0], len(x[0]), x[1], 'snbs', e[4]] if x else None
+
+    def reprobe_new(self, app, entry, target, end, compressed, data_len, ptrs, found):
+        if any(f[0] == target for f in found):
+            return []
+        x = snbs_decode(app.rom, target)
+        return [[target, len(x[0]), x[1], 'snbs', entry[4]]] if x else []
+
+
 def detect(rom, platform):
     if platform == 'snes':
-        return _SNS_DEC.search(bytes(rom), 0, 0x40200) is not None
+        return _SNS_DEC.search(bytes(rom), 0, 0x40200) is not None or bytes(rom).find(_SNBS_SIG) >= 0
     if platform == 'gb':
         r = bytes(rom)
         return r.find(_SNGB_SIG, 0, 0x4000) >= 0 or _SNRL_SIG.search(r, 0, min(len(r), 0x4000)) is not None
@@ -1296,7 +1482,7 @@ def detect(rom, platform):
 
 def scan_tables(rom, platform):
     if platform == 'snes':
-        return sns_scan(rom)
+        return sns_scan(rom) + snbs_scan(rom)
     if platform == 'gb':
         return snfr_scan(rom) + snrl_scan(rom)
     return sn_scan(rom) + snbt_scan(rom) + snbj_scan(rom) if platform == 'md' else []
@@ -1309,6 +1495,8 @@ def scan_full(rom, platform, opt):
 def unpack(rom, e):
     if e[3] == 'snbj':
         return snbj_decode(rom, e[0])
+    if e[3] == 'snbs':
+        return snbs_decode(bytes(rom), e[0])
     if e[3] == 'snsz':
         x = sns_decode(rom, e[0])
         return (x[0], max(x[1], e[2])) if x else None
@@ -1324,6 +1512,11 @@ def unpack(rom, e):
 def pack(data, kind, meta):
     if kind == 'snbj':
         return snbj_encode(data, (meta or {}).get('w', 12))
+    if kind == 'snbs':
+        n = (meta or {}).get('n')
+        if n is not None and len(data) > n:
+            raise ValueError('Даних має бути не більше %d байтів: більше не вміститься в буфер гри.' % n)
+        return snbs_encode(data)
     if kind == 'snsz':
         n = (meta or {}).get('n')
         if n is not None and len(data) != n:
@@ -1345,4 +1538,4 @@ def probe_block(rom, off, kind, max_size, strict):
     return None
 
 
-BEHAVIORS = {'snlz': SNFmt, 'snfr': SNFRFmt, 'snrl': SNRLFmt, 'snbt': SNBTFmt, 'snsz': SNSFmt, 'snbj': SNBJFmt}
+BEHAVIORS = {'snlz': SNFmt, 'snfr': SNFRFmt, 'snrl': SNRLFmt, 'snbt': SNBTFmt, 'snsz': SNSFmt, 'snbj': SNBJFmt, 'snbs': SNBSFmt}
